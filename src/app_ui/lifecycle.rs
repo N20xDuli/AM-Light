@@ -643,6 +643,7 @@ impl AppUi {
             lyrics_fetched_with_dur: 0.0,
             lyrics_manual_override_key: String::new(),
             lyrics_req_seq: 0,
+            lyrics_task_abort: None,
             eq_bars_smooth: [0.0; 5],
             hover_alphas: HashMap::with_capacity(64),
             hover_backdrop_bands: HashMap::with_capacity(64),

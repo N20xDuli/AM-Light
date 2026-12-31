@@ -2995,6 +2995,7 @@ impl OverlayRenderer {
             loaded_fonts.languages.apply(&layout, text, language, spans);
             let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = layout.SetTextAlignment(align.as_dwrite());
+            crate::d2d_renderer::lyrics_glyphs::set_reading_direction(&layout, text);
             let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let mut m = DWRITE_TEXT_METRICS::default();
             let _ = layout.GetMetrics(&mut m);

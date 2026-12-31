@@ -32,7 +32,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8, DWRITE_GLYPH_IMAGE_FORMATS_SVG,
     DWRITE_GLYPH_IMAGE_FORMATS_TIFF, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
     DWRITE_HIT_TEST_METRICS, DWRITE_MATRIX, DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_STRIKETHROUGH, DWRITE_UNDERLINE,
+    DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_UNDERLINE,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -822,9 +823,76 @@ pub fn draw_color_glyph_cluster_monochrome(
     }
 }
 
+/// A letter of a script that is written from the right.
+pub(crate) fn is_rtl_char(c: char) -> bool {
+    matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+/// Lays text whose first letter is Hebrew or Arabic out from the right, so that its punctuation and
+/// foreign words stand where they are read. It stays on the side it is aligned to.
+pub fn set_reading_direction(layout: &IDWriteTextLayout, text: &str) {
+    let first = text.chars().find(|c| c.is_alphabetic());
+    if !first.is_some_and(is_rtl_char) {
+        return;
+    }
+    // SAFETY: plain property calls on a live layout.
+    unsafe {
+        let side = match layout.GetTextAlignment() {
+            DWRITE_TEXT_ALIGNMENT_LEADING => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_TEXT_ALIGNMENT_TRAILING => DWRITE_TEXT_ALIGNMENT_LEADING,
+            other => other,
+        };
+        let turned = layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+        if turned.is_ok() {
+            let _ = layout.SetTextAlignment(side);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_to_left_text_keeps_its_side_and_ends_on_the_left() {
+        use windows::core::w;
+        use windows::Win32::Graphics::DirectWrite::*;
+        let dwrite: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.expect("dwrite");
+        // Where the first letter and the full stop at the end stand.
+        let ends = |text: &str, align| {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let layout = unsafe {
+                let format = dwrite
+                    .CreateTextFormat(
+                        w!("Segoe UI"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        20.0,
+                        w!("en-US"),
+                    )
+                    .unwrap();
+                format.SetTextAlignment(align).unwrap();
+                dwrite.CreateTextLayout(&wide, &format, 600.0, 100.0).unwrap()
+            };
+            set_reading_direction(&layout, text);
+            let left = |at: u32| {
+                let mut m = DWRITE_HIT_TEST_METRICS::default();
+                let (mut x, mut y) = (0.0, 0.0);
+                unsafe { layout.HitTestTextPosition(at, false, &mut x, &mut y, &mut m) }.unwrap();
+                m.left
+            };
+            (left(0), left(wide.len() as u32 - 1))
+        };
+        let (first, last) = ends("שלום.", DWRITE_TEXT_ALIGNMENT_TRAILING);
+        assert!(last < first && first > 500.0, "{first} {last}");
+        let (first, last) = ends("שלום.", DWRITE_TEXT_ALIGNMENT_LEADING);
+        assert!(last < first && last < 5.0, "{first} {last}");
+        let (first, last) = ends("Say שלום.", DWRITE_TEXT_ALIGNMENT_LEADING);
+        assert!(first < 5.0 && last > first, "{first} {last}");
+    }
 
     #[test]
     fn clusters_ascii_one_to_one() {

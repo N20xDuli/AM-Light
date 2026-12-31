@@ -495,17 +495,17 @@ pub struct LyricLine {
     pub language_spans: Vec<(u32, u32, String)>,
     pub syllables: Vec<LyricSyllable>,
     /// CJK per-character (`字`) + Latin/English per-word (`word`) units (default mode!)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub word_cjk_units: Vec<LyricCharUnit>,
     /// All-scripts per-character units (used when English per-word switch is turned OFF)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub char_units: Vec<LyricCharUnit>,
     pub has_word_sync: bool,
     pub bg_text: Option<String>,
     pub bg_syllables: Vec<LyricSyllable>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bg_word_cjk_units: Vec<LyricCharUnit>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bg_char_units: Vec<LyricCharUnit>,
     pub translation: Option<String>,
     /// BCP-47 language for the translation when supplied by the source.
@@ -633,6 +633,28 @@ pub struct ParsedLyrics {
 }
 
 impl ParsedLyrics {
+    /// Drops the per-character and per-word units, most of the size of a word-synced
+    /// song. They follow from the syllables; see [`Self::unpack`].
+    fn pack(&mut self) {
+        for l in &mut self.lines {
+            l.word_cjk_units = Vec::new();
+            l.char_units = Vec::new();
+            l.bg_word_cjk_units = Vec::new();
+            l.bg_char_units = Vec::new();
+        }
+    }
+
+    /// Brings back what [`Self::pack`] dropped.
+    fn unpack(mut self) -> Self {
+        for l in self.lines.iter_mut().filter(|l| l.char_units.is_empty() && l.bg_char_units.is_empty()) {
+            l.word_cjk_units = build_word_cjk_units_from_syllables(&l.syllables);
+            l.char_units = build_char_units_from_syllables(&l.syllables);
+            l.bg_word_cjk_units = build_word_cjk_units_from_syllables(&l.bg_syllables);
+            l.bg_char_units = build_char_units_from_syllables(&l.bg_syllables);
+        }
+        self
+    }
+
     /// `true` for lyrics that came without timing: [`parse_unsynced_plain_lyrics`] spreads such
     /// lines evenly from 0.5 s, and an LRC file can stamp every line 0. Told by the stamps, not by
     /// a stored flag, so that lyrics cached on disk by older versions are recognised too.
@@ -644,7 +666,7 @@ impl ParsedLyrics {
         if self.lines.iter().any(|l| l.has_word_sync) {
             return false;
         }
-        if self.lines.iter().all(|l| l.start_sec == 0.0) {
+        if self.lacks_times() {
             return true;
         }
         let step = first.end_sec - first.start_sec;
@@ -654,6 +676,11 @@ impl ParsedLyrics {
                 (l.start_sec - (0.5 + i as f64 * step)).abs() < 1e-6
                     && (l.end_sec - l.start_sec - step).abs() < 1e-6
             })
+    }
+
+    /// `true` when every line is stamped 0, so that none of them can be told to be the current one.
+    pub fn lacks_times(&self) -> bool {
+        self.lines.len() >= 2 && self.lines.iter().all(|l| l.start_sec == 0.0)
     }
 
     /// Serializes parsed lyrics to standard LRC text (or plain text if `self.is_plain_text()`).
@@ -1219,6 +1246,10 @@ impl LyricsAnimator {
             self.user_scroll_vel = 0.0;
             self.user_scroll_until = None;
             self.browse_anchor = None;
+        } else if !self.plain_text {
+            // The hold of a text without timing never ends; timed lyrics of the same song follow it.
+            let hold = Instant::now() + Self::BROWSE_HOLD;
+            self.user_scroll_until = self.user_scroll_until.map(|t| t.min(hold));
         }
         self.pressed_line = None;
         self.hovered_line = None;
@@ -1309,6 +1340,10 @@ impl LyricsAnimator {
     /// zeros cascade stagger delays and manual scroll state, and resets monotonic word clamps so
     /// the next `step()` immediately glides to the newly seeked playhead instead of stalling 3.2s.
     pub fn release_user_scroll_for_seek(&mut self) {
+        // Text without timing does not follow the song, so it stays where it was left.
+        if self.plain_text {
+            return;
+        }
         let offset = self.user_scroll_offset;
         let had_manual_scroll = offset.abs() > 1e-4
             || self.user_scroll_target.abs() > 1e-4
@@ -1442,6 +1477,14 @@ impl LyricsAnimator {
             Self::BROWSE_HOLD
         };
         self.user_scroll_until = Some(Instant::now() + hold);
+    }
+
+    /// Whoever has scrolled and now moves the pointer over the text is looking for a line: the
+    /// column does not leave from under it.
+    pub fn keep_browsing(&mut self) {
+        if self.user_scroll_until.is_some() && !self.plain_text {
+            self.user_scroll_until = Some(Instant::now() + Self::BROWSE_HOLD);
+        }
     }
 
     /// `true` while another frame would draw the column differently, playback aside.
@@ -1775,7 +1818,10 @@ impl LyricsAnimator {
         }
 
         // 3. Anchor line index (`Specs.selectedLinePosition` at ~24% of viewport height on iPad)
-        let anchor_idx = if interlude_vis {
+        // Text without timing has no sung line: it stands still from its top.
+        let anchor_idx = if self.plain_text {
+            0
+        } else if interlude_vis {
             match interlude_after {
                 None => 0,
                 Some(i) => (i + 1).min(lyrics.lines.len() - 1),
@@ -2210,20 +2256,41 @@ pub fn parse_timestamp_str(raw: &str) -> Option<f64> {
     val.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
+/// Decodes the five named XML entities and numeric references (`&#8217;`, `&#xA0;`), each once.
 fn unescape_xml_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest.find(';').and_then(|semi| {
+            let ch = match &rest[1..semi] {
+                "amp" => '&',
+                "apos" => '\'',
+                "quot" => '"',
+                "lt" => '<',
+                "gt" => '>',
+                name => {
+                    let num = name.strip_prefix('#')?;
+                    let code = match num.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => num.parse(),
+                    };
+                    code.ok().and_then(char::from_u32).filter(|c| *c != '\0')?
+                }
+            };
+            Some((ch, semi + 1))
+        });
+        let (ch, len) = decoded.unwrap_or(('&', 1));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn contains_rtl_chars(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+    s.chars().any(crate::d2d_renderer::lyrics_glyphs::is_rtl_char)
 }
 
 fn extract_xml_attr<'a>(tag_head: &'a str, attr_name: &str) -> Option<&'a str> {
@@ -2335,17 +2402,53 @@ fn strip_all_xml_tags(raw: &str) -> String {
     unescape_xml_entities(&out)
 }
 
+/// Marks that are drawn on the character before them.
 fn is_combining_or_modifier(c: char) -> bool {
+    let u = c as u32;
     matches!(
-        c as u32,
+        u,
         0x0300..=0x036F
+            | 0x0591..=0x05BD // Hebrew points
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A // Arabic marks
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0E31 // Thai vowels and tones
+            | 0x0E33..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1 // Lao
+            | 0x0EB3..=0x0EBC
+            | 0x0EC8..=0x0ECE
+            | 0x1160..=0x11FF // Hangul vowels and finals written apart
             | 0x1AB0..=0x1AFF
             | 0x1DC0..=0x1DFF
+            | 0x200C..=0x200D
             | 0x20D0..=0x20FF
+            | 0x3099..=0x309A // Kana voicing marks written apart
             | 0xFE00..=0xFE0F
             | 0xFE20..=0xFE2F
-            | 0x200D
+            | 0x1F3FB..=0x1F3FF // Emoji skin tones
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
     )
+    // Indic vowel signs and viramas stand at the same places in each block of 128.
+        || ((0x0900..=0x0D7F).contains(&u)
+            && matches!(u & 0x7F, 0x00..=0x03 | 0x3C | 0x3E..=0x4D | 0x51..=0x57 | 0x62..=0x63))
+}
+
+/// `true` when `c` belongs to the same visible character as `cluster` before it.
+fn extends_cluster(cluster: &str, c: char) -> bool {
+    let is_flag_half = |c: char| matches!(c as u32, 0x1F1E6..=0x1F1FF);
+    is_combining_or_modifier(c)
+        || (cluster.ends_with('\u{200D}') && !c.is_alphanumeric())
+        || (is_flag_half(c) && cluster.chars().all(is_flag_half) && cluster.chars().count() == 1)
 }
 
 pub use crate::viz_support::is_cjk_char;
@@ -2372,13 +2475,14 @@ pub fn build_char_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<Lyric
                 rel_u16 += cu16;
                 continue;
             }
-            if is_combining_or_modifier(ch) {
-                if let Some(last) = clusters.last_mut() {
-                    last.1 += cu16;
-                    last.2.push(ch);
-                    rel_u16 += cu16;
-                    continue;
-                }
+            if let Some(last) = clusters
+                .last_mut()
+                .filter(|last| last.0 + last.1 == rel_u16 && extends_cluster(&last.2, ch))
+            {
+                last.1 += cu16;
+                last.2.push(ch);
+                rel_u16 += cu16;
+                continue;
             }
             let cjk = is_cjk_char(ch);
             let w = if ch.is_alphanumeric() || cjk {
@@ -2515,13 +2619,14 @@ pub fn build_word_cjk_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<L
                 rel_u16 += cu16;
                 continue;
             }
-            if is_combining_or_modifier(ch) {
-                if let Some(last) = clusters.last_mut() {
-                    last.1 += cu16;
-                    last.2.push(ch);
-                    rel_u16 += cu16;
-                    continue;
-                }
+            if let Some(last) = clusters
+                .last_mut()
+                .filter(|last| last.0 + last.1 == rel_u16 && extends_cluster(&last.2, ch))
+            {
+                last.1 += cu16;
+                last.2.push(ch);
+                rel_u16 += cu16;
+                continue;
             }
             let cjk = is_cjk_char(ch);
             let punct = !cjk && !ch.is_alphanumeric();
@@ -2989,8 +3094,8 @@ pub fn synthesize_natural_syllables(text: &str, start_sec: f64, end_sec: f64) ->
     out
 }
 
-/// Strips nested `<span ttm:role="x-translation">` and `<span ttm:role="x-roman">` blocks from a TTML fragment.
-fn strip_ttml_aux_role_spans(fragment: &str) -> String {
+/// Strips the `<span>` blocks whose `ttm:role` is one of `roles` from a TTML fragment.
+fn strip_ttml_role_spans(fragment: &str, roles: &[&str]) -> String {
     let mut cleaned = String::with_capacity(fragment.len());
     let mut cursor = 0usize;
     while let Some(rel_open) = fragment[cursor..].find("<span") {
@@ -3005,7 +3110,7 @@ fn strip_ttml_aux_role_spans(fragment: &str) -> String {
         let role = extract_xml_attr(head, "ttm:role")
             .or_else(|| extract_xml_attr(head, "role"))
             .unwrap_or("");
-        if role == "x-translation" || role == "x-roman" {
+        if roles.contains(&role) {
             if head.ends_with("/>") {
                 cursor = open_idx + rel_gt + 1;
                 continue;
@@ -3071,6 +3176,13 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
     });
 
     let ttml = ttml.trim_start_matches('\u{feff}');
+
+    static AGENT_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?s)<ttm:agent\b([^>]*)>").expect("valid agent regex"));
+    static TRANSLITERATION_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?s)<transliteration(?:\s([^>]*?[^/]))?>(.*?)</transliteration>")
+            .expect("valid transliteration regex")
+    });
 
     // Reject unsynced static TTML (`itunes:timing="None"`) and capture root `<tt xml:lang="...">`
     let mut source_lang: Option<String> = None;
@@ -3157,6 +3269,32 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         any_header_translations
     };
 
+    // `<transliterations>` spell the lines in Latin letters. Pinyin under a Mandarin song is left out:
+    // the readers of such lyrics do not need it.
+    let mut pronunciations: HashMap<String, String> = HashMap::new();
+    for cap in TRANSLITERATION_RE.captures_iter(ttml) {
+        let tag = cap.get(1).and_then(|m| ttml_language(m.as_str())).unwrap_or("").to_ascii_lowercase();
+        let is_pinyin = ["zh", "cmn"].contains(&tag.split('-').next().unwrap_or(""));
+        if is_pinyin || !tag.contains("latn") {
+            continue;
+        }
+        for text in TRANS_BLOCK_RE.captures_iter(&cap[2]) {
+            let spoken = strip_all_xml_tags(&strip_ttml_role_spans(&text[2], &["x-bg", "x-translation"]));
+            let spoken = spoken.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !spoken.is_empty() {
+                pronunciations.entry(text[1].trim().to_string()).or_insert(spoken);
+            }
+        }
+    }
+
+    // Both voices of a duet singing together (`type="group"`, `v1000`) stand with the first one.
+    let group_agents: Vec<&str> = AGENT_RE
+        .captures_iter(ttml)
+        .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
+        .filter(|attrs| extract_xml_attr(attrs, "type") == Some("group"))
+        .filter_map(|attrs| extract_xml_attr(attrs, "xml:id"))
+        .collect();
+
     let mut primary_agent: Option<String> = None;
     let mut any_word_sync = false;
     let mut lines = Vec::new();
@@ -3174,7 +3312,9 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         let agent = extract_xml_attr(p_attrs, "ttm:agent").map(|s| s.to_string());
 
         let is_duet_secondary = if let Some(ref ag) = agent {
-            if ag == "v2" || ag == "v2000" {
+            if ag == "v1000" || group_agents.contains(&ag.as_str()) {
+                false
+            } else if ag == "v2" || ag == "v2000" {
                 true
             } else if let Some(ref prim) = primary_agent {
                 prim != ag
@@ -3190,6 +3330,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
 
         let mut inline_translation: Option<String> = None;
         let mut inline_translation_language: Option<String> = None;
+        let mut inline_romaji = String::new();
         let mut bg_syllables: Vec<LyricSyllable> = Vec::new();
         let mut bg_open_end_indices: Vec<usize> = Vec::new();
         let mut bg_untimed_parts: Vec<String> = Vec::new();
@@ -3267,6 +3408,11 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                             inline_translation = Some(tr);
                             inline_translation_language = ttml_language(head).map(str::to_owned);
                         }
+                    } else if role == "x-roman" {
+                        if !inline_romaji.is_empty() {
+                            inline_romaji.push(' ');
+                        }
+                        inline_romaji.push_str(strip_all_xml_tags(inner).trim());
                     } else if role == "x-bg" {
                         let inherited_bg_emph = p_outer_emph
                             || outer_emph_stack.last().copied().unwrap_or(false)
@@ -3287,7 +3433,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
                             bg_explicit_end =
                                 Some(bg_explicit_end.map_or(te, |prev| prev.max(te)));
                         }
-                        let bg_vocal_only = strip_ttml_aux_role_spans(inner);
+                        let bg_vocal_only = strip_ttml_role_spans(inner, &["x-translation", "x-roman"]);
                         let mut bg_syls = parse_ttml_inline_spans_ex(
                             &bg_vocal_only,
                             inherited_bg_emph,
@@ -3348,7 +3494,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         p_body = cleaned_body;
 
         let mut syllables = parse_ttml_inline_spans_ex(&p_body, p_outer_emph, &emph_style_ids);
-        let has_word = !syllables.is_empty();
+        let mut has_word = !syllables.is_empty();
         if has_word {
             // Normalize `<p>`-relative span timestamps if authored relative to `p_begin`
             if let Some(pb) = p_begin.filter(|&v| v > 1.0) {
@@ -3459,6 +3605,13 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
             .reduce(f64::max);
 
         let mut main_text = String::new();
+        // A line of background vocals alone stands as a line of its own.
+        if !has_word && strip_all_xml_tags(&p_body).trim().is_empty() {
+            p_body = bg_text_opt.take().unwrap_or_default().replace('&', "&amp;").replace('<', "&lt;");
+            syllables = std::mem::take(&mut bg_syllables);
+            has_word = !syllables.is_empty();
+            any_word_sync |= has_word;
+        }
         let (start_sec, end_sec) = if has_word {
             mark_ttml_melisma_explicit_emphasis(&mut syllables);
             recompute_utf16_offsets(&mut main_text, &mut syllables);
@@ -3492,6 +3645,11 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
         let line_language = ttml_language(p_attrs).map(str::to_owned);
         let language_spans = ttml_language_spans(&p_body, &main_text);
 
+        let romaji = Some(inline_romaji)
+            .filter(|s| !s.is_empty())
+            .or_else(|| itunes_key.as_ref().and_then(|k| pronunciations.get(k)).cloned())
+            .filter(|s| s != main_text.trim());
+
         let is_rtl = contains_rtl_chars(&main_text);
         let (word_cjk_units, char_units) = if has_word {
             (
@@ -3519,7 +3677,7 @@ pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics>
             bg_char_units,
             translation,
             translation_language,
-            romaji: None,
+            romaji,
             is_duet_secondary,
             is_rtl,
         });
@@ -4587,9 +4745,69 @@ fn fill_translations_from_version(
     }
 }
 
+/// The least time a line without an end is given.
+const LINE_MIN_SEC: f64 = 4.0;
+/// The most time it is given.
+const LINE_MAX_SEC: f64 = 16.0;
+
+/// About how many syllables a line has when sung.
+fn sung_syllables(text: &str, japanese: bool) -> f64 {
+    let mut count = 0.0;
+    let mut after_vowel = false;
+    for c in text.chars() {
+        let vowel = matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+        count += match c {
+            // Sung together with the kana before them.
+            'ゃ' | 'ゅ' | 'ょ' | 'ャ' | 'ュ' | 'ョ' => 0.0,
+            '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fc}' | '\u{ac00}'..='\u{d7a3}' => 1.0,
+            _ if is_cjk_char(c) => if japanese { 2.0 } else { 1.0 },
+            _ if vowel && !after_vowel => 1.0,
+            _ => 0.0,
+        };
+        after_vowel = vowel;
+    }
+    count
+}
+
+/// LRC says when a line begins, not when it ends, and a fixed length would end the lines of a
+/// slow song while they are still sung, with the dots of an interlude after them. So each line
+/// gets the time its words take at the pace of the song. `clear_times` are the stamps of empty lines.
+fn give_lines_their_length(lyrics: &mut ParsedLyrics, clear_times: &[f64]) {
+    if lyrics.is_plain_text() {
+        return;
+    }
+    let lines = &mut lyrics.lines;
+    let japanese = lines.iter().any(|l| l.text.chars().any(|c| matches!(c, '\u{3041}'..='\u{3096}')));
+    let sung: Vec<f64> = lines.iter().map(|l| sung_syllables(&l.text, japanese)).collect();
+    // Seconds for each syllable up to the next line. Few lines are followed by an interlude.
+    let mut pace: Vec<f64> = (1..lines.len())
+        .filter(|&i| sung[i - 1] >= 4.0 && lines[i].start_sec - lines[i - 1].start_sec > 0.5)
+        .map(|i| (lines[i].start_sec - lines[i - 1].start_sec) / sung[i - 1])
+        .collect();
+    pace.sort_by(f64::total_cmp);
+    // One of the slower lines, and a little more: dots over a line that is still sung are worse
+    // than dots that come late. Both numbers were chosen with songs whose words are timed.
+    // A few lines do not show the pace.
+    let pace = if pace.len() < 4 { 0.0 } else { pace[pace.len() * 3 / 4].min(1.0) * 1.15 };
+    for i in 0..lines.len() {
+        let start = lines[i].start_sec;
+        // Only those that were given the fixed length.
+        if lines[i].has_word_sync || (lines[i].end_sec - start - LINE_MIN_SEC).abs() > 1e-6 {
+            continue;
+        }
+        let next = lines.get(i + 1).map_or(f64::MAX, |l| l.start_sec);
+        let clear = clear_times.iter().copied().find(|&t| t > start + 0.02).unwrap_or(f64::MAX);
+        let end = start + (sung[i] * pace).clamp(LINE_MIN_SEC, LINE_MAX_SEC);
+        let latest = next.min(clear);
+        // What is left is too short for an interlude: the line stays lit until the next one.
+        let end = if latest - end < LyricsAnimator::INTERLUDE_MIN_SEC { latest } else { end };
+        lines[i].end_sec = end;
+    }
+}
+
 /// Parses standard or enhanced LRC (`[mm:ss.xx]` + optional `<mm:ss.xx>` word tags) + optional `tlyric`.
-/// Plain line-synced LRC sets `has_word_sync = false` (zero fake slow-motion karaoke!) and caps
-/// `end_sec = next_start.min(start_sec + 4.0)` (`0x229cb4`) so >= 7.0s interludes trigger cleanly.
+/// Plain line-synced LRC sets `has_word_sync = false` (zero fake slow-motion karaoke!), and
+/// [`give_lines_their_length`] finds out where its lines end.
 pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> Option<ParsedLyrics> {
     let (raw_pairs, clear_times, lrc_offset_sec) =
         parse_lrc_timestamp_map_with_clears_and_offset(lrc, 0.0);
@@ -4627,14 +4845,24 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         group_left -= take;
     }
 
+    // Enhanced LRC names the singer in front of each line: `[00:12.00]v2: <00:12.00>Hello`.
+    let voice_of = |txt: &str| -> Option<(u8, usize)> {
+        let b = txt.as_bytes();
+        (b.len() > 3 && b[0] == b'v' && matches!(b[1], b'1'..=b'9') && b[2] == b':')
+            .then(|| (b[1], 3 + txt[3..].len() - txt[3..].trim_start().len()))
+    };
+    let has_voices = merged.iter().filter(|m| voice_of(&m.1).is_some()).count() * 2 > merged.len();
+
     let mut any_word = false;
     let mut lines = Vec::with_capacity(merged.len());
     for i in 0..merged.len() {
         let (start_sec, ref raw_txt, ref tr, ref romaji) = merged[i];
+        let voice = voice_of(raw_txt).filter(|_| has_voices);
+        let raw_txt = &raw_txt[voice.map_or(0, |(_, skip)| skip)..];
         let next_line_start = if i + 1 < merged.len() {
             merged[i + 1].0
         } else {
-            start_sec + 4.0
+            start_sec + LINE_MIN_SEC
         };
         let clear_idx = clear_times.partition_point(|&ct| ct <= start_sec + 0.02);
         let clear_bound = clear_times
@@ -4643,7 +4871,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
             .filter(|&ct| ct < next_line_start);
         let next_start = clear_bound.unwrap_or(next_line_start);
         let min_dur = if clear_bound.is_some() { 0.10 } else { 0.25 };
-        let mut end_sec = next_start.min(start_sec + 4.0).max(start_sec + min_dur);
+        let mut end_sec = next_start.min(start_sec + LINE_MIN_SEC).max(start_sec + min_dur);
 
         let mut syllables = Vec::new();
         let mut main_text = String::new();
@@ -4763,7 +4991,7 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
             translation: tr.clone(),
             translation_language: None,
             romaji: romaji.clone(),
-            is_duet_secondary: false,
+            is_duet_secondary: voice.is_some_and(|(v, _)| v == b'2'),
             is_rtl,
         });
     }
@@ -4772,13 +5000,15 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         return None;
     }
 
-    Some(ParsedLyrics {
+    let mut parsed = ParsedLyrics {
         source_name: source_label.to_string(),
         is_syllable_synced: any_word,
         lines,
         songwriters: Vec::new(),
         source_lang: None,
-    })
+    };
+    give_lines_their_length(&mut parsed, &clear_times);
+    Some(parsed)
 }
 
 /// Auto-detects `.ttml`, `.yrc`, or `.lrc` from a local file string
@@ -4888,8 +5118,69 @@ fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
     crate::local_media::find_local_track_path(id)
 }
 
+/// The code page of a text file without an encoding mark, as far as its bytes tell: Shift-JIS by its
+/// kana, Big5 by the second bytes below 0x7F that GB2312 never has, Western text by its lone high
+/// bytes. Korean looks like GB2312, so it is only assumed on a Korean computer.
 #[cfg(target_os = "windows")]
-fn decode_gbk_win32(bytes: &[u8]) -> Option<String> {
+fn guess_legacy_codepage(bytes: &[u8]) -> u32 {
+    // Walks the text as double bytes; `single` tells which high bytes stand alone.
+    let pairs = |single: fn(u8) -> bool| {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] < 0x80 || single(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            out.push((bytes[i], bytes.get(i + 1).copied().unwrap_or(0)));
+            i += 2;
+        }
+        out
+    };
+
+    // In Western text the high bytes are single letters between plain ones. A character of Big5 or GBK
+    // with a low second byte looks like that too, but Chinese text always has others next to it.
+    let runs = bytes.split(|b| *b < 0x80).map(<[u8]>::len).filter(|n| *n > 0);
+    let (mut lone, mut all, mut longest) = (0usize, 0usize, 0usize);
+    for run in runs {
+        lone += usize::from(run == 1);
+        all += run;
+        longest = longest.max(run);
+    }
+    if longest <= 3 && lone * 2 >= all {
+        return 1252;
+    }
+
+    let sjis = pairs(|b| matches!(b, 0xA0..=0xDF));
+    let kana = sjis
+        .iter()
+        .filter(|(a, b)| matches!((a, b), (0x82, 0x9F..=0xF1) | (0x83, 0x40..=0x96)))
+        .count();
+    if kana >= 2 && kana * 4 >= sjis.len() {
+        return 932;
+    }
+
+    let double = pairs(|_| false);
+    let low = double
+        .iter()
+        .filter(|(a, b)| matches!(a, 0xA4..=0xC6) && matches!(b, 0x40..=0x7E))
+        .count();
+    let foreign = double
+        .iter()
+        .filter(|(a, b)| *a < 0xA1 || matches!(b, 0..=0x3F | 0x7F..=0xA0))
+        .count();
+    if low >= 2 && low * 5 >= double.len() && foreign * 50 <= double.len() {
+        return 950;
+    }
+    // SAFETY: no arguments, no preconditions.
+    if unsafe { windows::Win32::Globalization::GetACP() } == 949 {
+        return 949;
+    }
+    936
+}
+
+#[cfg(target_os = "windows")]
+fn decode_legacy_win32(bytes: &[u8]) -> Option<String> {
     use windows::Win32::Globalization::{
         MultiByteToWideChar, MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
     };
@@ -4897,6 +5188,7 @@ fn decode_gbk_win32(bytes: &[u8]) -> Option<String> {
         return None;
     }
     for &(cp, flags) in &[
+        (guess_legacy_codepage(bytes), MB_ERR_INVALID_CHARS),
         (936u32, MB_ERR_INVALID_CHARS),
         (54936u32, MB_ERR_INVALID_CHARS),
         (936u32, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0)),
@@ -4917,7 +5209,8 @@ fn decode_gbk_win32(bytes: &[u8]) -> Option<String> {
 /// Decodes raw sidecar or lyrics-library bytes:
 /// 1. UTF-16LE / UTF-16BE BOM fast paths,
 /// 2. Strict UTF-8 fast path (stripping optional UTF-8 BOM),
-/// 3. Win32 `MultiByteToWideChar(936 / 54936)` GBK/GB18030 decoding for legacy Chinese `.lrc` files,
+/// 3. Win32 `MultiByteToWideChar`: the code page the bytes point to (Shift-JIS, Big5, Western),
+///    else GBK/GB18030 for legacy Chinese `.lrc` files,
 /// 4. `String::from_utf8_lossy` fallback.
 pub fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
@@ -4943,8 +5236,8 @@ pub fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
         return utf8.to_string();
     }
     #[cfg(target_os = "windows")]
-    if let Some(gbk) = decode_gbk_win32(body) {
-        return gbk;
+    if let Some(text) = decode_legacy_win32(body) {
+        return text;
     }
     String::from_utf8_lossy(body).into_owned()
 }
@@ -4963,24 +5256,32 @@ pub fn parse_sidecar_lyrics_for_audio_path_ex(
     artist: &str,
 ) -> Option<ParsedLyrics> {
     const SIDECAR_EXTS: &[&str] = &["ttml", "yrc", "lrc"];
-    for ext in SIDECAR_EXTS {
-        let candidate = audio_path.with_extension(ext);
-        let Ok(bytes) = std::fs::read(&candidate) else {
-            continue;
-        };
-        if bytes.is_empty() {
-            continue;
-        }
-        let text = decode_sidecar_lyrics_bytes(&bytes);
-        if let Some(parsed) = parse_any_lyrics_file(&text) {
-            if !parsed.lines.is_empty() {
-                return Some(parsed);
+    let parent = audio_path.parent()?;
+    // Next to the song, then in the lyrics folder of its album: the library index knows only one file
+    // of a name, and "01 Intro" stands in many albums.
+    let beside = std::iter::once(audio_path.to_path_buf());
+    let in_album = audio_path.file_name().into_iter().flat_map(|name| {
+        let folders = crate::local_media::LYRICS_SUBFOLDER_NAMES.iter().map(|sub| parent.join(sub));
+        folders.filter(|folder| folder.is_dir()).map(move |folder| folder.join(name))
+    });
+    for place in beside.chain(in_album) {
+        for ext in SIDECAR_EXTS {
+            let Ok(bytes) = std::fs::read(place.with_extension(ext)) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let text = decode_sidecar_lyrics_bytes(&bytes);
+            if let Some(parsed) = parse_any_lyrics_file(&text) {
+                if !parsed.lines.is_empty() {
+                    return Some(parsed);
+                }
             }
         }
     }
 
     // Sibling normalized fallback within the exact parent folder (bounded to 1024 entries)
-    let parent = audio_path.parent()?;
     let read_dir = std::fs::read_dir(parent).ok()?;
     let mut sibling_index = LyricsLibraryIndex::default();
     let mut scanned = 0usize;
@@ -5199,6 +5500,17 @@ fn strip_leading_track_num_from_stem(stem: &str) -> &str {
     crate::local_media::strip_leading_track_number(stem).1
 }
 
+/// `true` for the names a CD copy gives to files without a title ("01", "Track 7"). They tell
+/// nothing about the song, only about its place on some disc.
+fn is_track_number_stem(stem: &str) -> bool {
+    let low = stem.trim().to_lowercase();
+    let named = ["track", "音轨", "音軌", "曲目"].iter().find_map(|word| low.strip_prefix(word));
+    let number = named.unwrap_or(&low).trim_matches(|c: char| !c.is_alphanumeric());
+    !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit())
+        && (named.is_some() || number.starts_with('0'))
+}
+
 fn split_lyrics_stem_pair(stem: &str) -> Option<(&str, &str)> {
     for sep in [" - ", " – ", " — ", " － "] {
         if let Some((l, r)) = stem.split_once(sep) {
@@ -5319,6 +5631,7 @@ impl LyricsLibraryIndex {
         if let Some(stem) = audio_path
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
+            .filter(|s| !is_track_number_stem(s))
         {
             let raw_k = normalize_lyrics_index_key(stem);
             if let Some(hit) = self.by_stem.get(&raw_k) {
@@ -5394,7 +5707,7 @@ impl LyricsLibraryIndex {
         }
 
         // 4. `<title>` (prefer bare-title files when artist is known so another artist's song never collides)
-        for tv in &title_variants {
+        for tv in title_variants.iter().filter(|tv| !is_track_number_stem(tv)) {
             let tk = normalize_lyrics_index_key(tv);
             if let Some(hit) = self.by_bare_title.get(&tk) {
                 return Some(hit.path.clone());
@@ -5649,7 +5962,8 @@ static FORGOTTEN_MANUAL_LYRICS: Lazy<Mutex<std::collections::HashSet<String>>> =
 
 fn read_manual_lyrics_entry(dir: &std::path::Path, key: &str) -> Option<ManualLyricsEntry> {
     let raw = std::fs::read(online_lyrics_cache_file_path(dir, key)).ok()?;
-    let entry: ManualLyricsEntry = serde_json::from_slice(&raw).ok()?;
+    let mut entry: ManualLyricsEntry = serde_json::from_slice(&raw).ok()?;
+    give_lines_their_length(&mut entry.lyrics, &[]);
     (entry.key == key && !entry.lyrics.lines.is_empty()).then_some(entry)
 }
 
@@ -5793,10 +6107,13 @@ impl LyricsLruCache {
         let entry = self.entries.get_mut(key)?;
         self.clock = self.clock.wrapping_add(1);
         entry.1 = self.clock;
-        Some(entry.0.clone())
+        Some(entry.0.clone().map(ParsedLyrics::unpack))
     }
 
-    fn insert(&mut self, key: String, val: Option<ParsedLyrics>) {
+    fn insert(&mut self, key: String, mut val: Option<ParsedLyrics>) {
+        if let Some(lyrics) = val.as_mut() {
+            lyrics.pack();
+        }
         self.clock = self.clock.wrapping_add(1);
         let stamp = self.clock;
         if let Some(existing) = self.entries.get_mut(&key) {
@@ -5896,7 +6213,8 @@ pub fn invalidate_local_lyrics_cache() {
 // (`%LOCALAPPDATA%\AMLight\lyrics_online_cache\`, bounded LRU <= 2000 files)
 // ============================================================================
 
-const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 5;
+/// Version 6 leaves out what `ParsedLyrics::unpack` works out again.
+const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 6;
 const LOCAL_ONLINE_LYRICS_CACHE_MAX_FILES: usize = 2_000;
 /// Strict duration tolerance (seconds) enforced when upgrading Local Music tracks to online
 /// word-by-word lyrics so mismatched remasters / radio edits / intro-shifted masters are rejected.
@@ -5957,6 +6275,7 @@ struct TestOnlineLyricsMock {
     am_line_json: HashMap<String, Value>,
     amll_ttml: HashMap<String, String>,
     lrclib_items: Vec<Value>,
+    unreachable: bool,
 }
 
 #[cfg(test)]
@@ -6069,6 +6388,13 @@ fn load_local_online_lyrics_disk_cache_entry(key: &str) -> Option<DiskOnlineLyri
     if !valid_version || entry.key != key || entry.lyrics.lines.is_empty() {
         return None;
     }
+    if entry.version < 6 && !entry.is_outdated() {
+        // Word-synced songs of these versions take several times the room.
+        save_local_online_lyrics_disk_cache_ex(key, &entry.lyrics, entry.syllable_upgrade_checked);
+    }
+    entry.lyrics = entry.lyrics.unpack();
+    // Saved while every line was given the same length.
+    give_lines_their_length(&mut entry.lyrics, &[]);
     sanitize_parsed_lyrics_transliteration(&mut entry.lyrics);
     Some(entry)
 }
@@ -6118,13 +6444,14 @@ fn save_local_online_lyrics_disk_cache_ex(
     let Some(dir) = online_lyrics_cache_dir() else {
         return;
     };
-    let entry = DiskOnlineLyricsEntry {
+    let mut entry = DiskOnlineLyricsEntry {
         version: LOCAL_ONLINE_LYRICS_CACHE_VERSION,
         key: key.to_string(),
         saved_unix_secs: unix_now_secs_lyrics(),
         syllable_upgrade_checked,
         lyrics: parsed.clone(),
     };
+    entry.lyrics.pack();
     let Ok(bytes) = serde_json::to_vec(&entry) else {
         return;
     };
@@ -6421,6 +6748,9 @@ fn parse_best_amp_ttml_pair(
                         idx += 1;
                     }
                     if let Some((_, idx)) = best_tr {
+                        if bl.romaji.is_none() {
+                            bl.romaji = loc.lines[idx].romaji.take();
+                        }
                         used[idx] = true;
                         while cursor < loc.lines.len() && used[cursor] {
                             cursor += 1;
@@ -6784,6 +7114,8 @@ async fn fetch_lyrics_with_pref_ex_inner(
         storefront.trim().to_ascii_lowercase()
     };
 
+    let failures_before = search_failures();
+
     let try_am = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::AppleMusic);
     let try_amll = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::AmllDb);
     let try_ne = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::NetEase);
@@ -6837,14 +7169,6 @@ async fn fetch_lyrics_with_pref_ex_inner(
         if crate::local_media::is_generic_album_name(&album) {
             album.clear();
         }
-    }
-
-    if bypass_cache && is_local_track {
-        let k_rm = key.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            remove_local_online_lyrics_disk_cache_key(&k_rm);
-        })
-        .await;
     }
 
     let mut local_offline_line_fallback: Option<ParsedLyrics> = None;
@@ -7045,7 +7369,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
             && matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::Kugou)
         {
             if let Some(parsed) =
-                crate::kugou_api::fetch_lyrics(Some(raw_aid), &title, &artist, duration_sec).await
+                crate::kugou_api::fetch_lyrics(Some(raw_aid), &title, &artist, None, duration_sec).await
             {
                 if parsed.is_syllable_synced || pref == LyricsSourcePref::Kugou {
                     if can_cache {
@@ -7391,10 +7715,12 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
     }
 
+    // The artist of a video is who uploaded it; its title often names the singer.
+    let video_title = is_bili_track.then_some(raw_title.as_str());
     // Tier 1F: KuGou Word-by-Word KRC / LRC (skip under strict_local_mode when user didn't pick Kugou)
     if try_kg && (!strict_local_mode || pref == LyricsSourcePref::Kugou) && !title.trim().is_empty() {
         if let Some(parsed) =
-            crate::kugou_api::fetch_lyrics(None, &title, &artist, duration_sec).await
+            crate::kugou_api::fetch_lyrics(None, &title, &artist, video_title, duration_sec).await
         {
             if parsed.is_syllable_synced || pref == LyricsSourcePref::Kugou {
                 cache_and_persist_online_lyrics_ex(
@@ -7576,6 +7902,19 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
     }
 
+    // What was found before the song's length was known does not fit it: do not show it again.
+    // While a service cannot be reached nothing is known, and the lyrics may be all there is.
+    if bypass_cache && search_failures() == failures_before {
+        if let Ok(mut g) = LYRICS_CACHE.lock() {
+            g.entries.remove(&key);
+        }
+        if is_local_track {
+            let _ = tokio::task::spawn_blocking(move || {
+                remove_local_online_lyrics_disk_cache_key(&key);
+            })
+            .await;
+        }
+    }
     // Never store `None` permanently in `LYRICS_CACHE` so transient misses or 0.0s early fetches can retry!
     None
 }
@@ -7789,6 +8128,86 @@ fn compact_title_key(s: &str) -> String {
         .collect()
 }
 
+/// `true` when `long` is the title `short` with an addition set apart from it by a dash, a colon,
+/// brackets or the like, guest artists, or the same title in the other script: "Title - From the
+/// Film", "作品名「Title」", "Title feat. X", "Title 2009 Remaster", "晴天 Sunny Day".
+fn is_title_with_subtitle(long: &str, short: &str) -> bool {
+    let Some(at) = long.find(short) else {
+        return false;
+    };
+    let (before, after) = (&long[..at], &long[at + short.len()..]);
+    let addition = if before.is_empty() { after } else { before };
+    if (before.is_empty() && after.starts_with(' ')) || (after.is_empty() && before.ends_with(' ')) {
+        let all_letters = |s: &str, cjk: bool| {
+            s.chars().any(char::is_alphabetic)
+                && s.chars().filter(|c| c.is_alphanumeric()).all(|c| !c.is_numeric() && is_cjk_char(c) == cjk)
+        };
+        if [true, false].into_iter().any(|cjk| all_letters(short, cjk) && all_letters(addition, !cjk))
+            || contains_edition_keyword(addition, "remaster")
+        {
+            return true;
+        }
+    }
+    let sets_apart = |next: Option<char>, spaced: bool| match next {
+        None => true,
+        Some('-') => spaced,
+        Some(c) => {
+            !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '&' | '+' | '.' | ',' | '，' | '、' | '!' | '?')
+        }
+    };
+    sets_apart(before.trim_end().chars().next_back(), before.ends_with(' ') || before.ends_with(" -"))
+        && (["feat.", "feat ", "ft.", "ft ", "featuring "].iter().any(|guest| after.trim_start().starts_with(guest))
+            || sets_apart(after.trim_start().chars().next(), after.starts_with(' ') || after.starts_with("- ")))
+}
+
+/// `true` for titles that differ in nothing but upper case, marks and brackets such as "(feat. X)".
+pub(crate) fn is_same_title(a: &str, b: &str) -> bool {
+    let key = |s: &str| compact_title_key(&strip_non_edition_brackets(s));
+    !key(a).is_empty() && key(a) == key(b)
+}
+
+/// `true` for titles that name their edition in other words: "Title (Live at the Park)" and
+/// "Title (现场)", "Title (Album Version)" and "Title". Only the length tells whether it is the same one.
+pub(crate) fn is_same_title_of_an_edition(a: &str, b: &str) -> bool {
+    const LIVE: &[&str] = &["live", "现场", "演唱会", "音乐节", "concert"];
+    let low = |s: &str| trad_to_simp(s.trim()).to_lowercase();
+    let (a, b) = (low(a), low(b));
+    let bare = |s: &str| {
+        let title = match s.rsplit_once(" - ") {
+            Some((title, edition))
+                if BRACKET_EDITION_KEYWORDS.iter().any(|kw| contains_edition_keyword(edition, kw)) =>
+            {
+                title
+            }
+            _ => s,
+        };
+        let mut depth = 0usize;
+        let mut out = String::new();
+        for c in title.chars() {
+            match c {
+                '(' | '[' | '【' | '（' | '［' => depth += 1,
+                ')' | ']' | '】' | '）' | '］' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        compact_title_key(&out)
+    };
+    let has = |s: &str, tag: &str| contains_edition_keyword(s, tag);
+    !bare(&a).is_empty()
+        && bare(&a) == bare(&b)
+        && LIVE.iter().any(|tag| has(&a, tag)) == LIVE.iter().any(|tag| has(&b, tag))
+        && TIMING_SHIFT_EDITION_TAGS.iter().filter(|tag| !LIVE.contains(tag)).all(|tag| has(&a, tag) == has(&b, tag))
+}
+
+/// `true` when `text`, the title of a video say, names one of the artists of `artist`.
+pub(crate) fn names_an_artist(text: &str, artist: &str) -> bool {
+    let text = trad_to_simp(text).to_lowercase();
+    split_artist_tokens(artist)
+        .iter()
+        .any(|a| a.chars().count() >= 2 && contains_edition_keyword(&text, a))
+}
+
 fn split_artist_tokens(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     let mut norm = if trimmed.bytes().any(|b| b >= 0x80) {
@@ -7879,6 +8298,15 @@ pub fn strict_catalog_match_score_with_tol(
         if min_chars < 2 && max_chars > 2 {
             return None;
         }
+        // "Love" and "Love Story" of the same artist are two songs, unless they last equally long.
+        let (long, short) =
+            if c_norm.len() >= q_norm.len() { (&c_norm, &q_norm) } else { (&q_norm, &c_norm) };
+        let names_artist = [query_artist, cand_artist].into_iter().flat_map(split_artist_tokens).any(|a| {
+            !crate::local_media::is_unknown_artist_name(&a) && residual.contains(&a)
+        });
+        if !names_artist && !is_title_with_subtitle(long, short) && dur_diff.is_none_or(|d| d > 1.5) {
+            return None;
+        }
         32.0
     } else {
         return None;
@@ -7964,6 +8392,22 @@ pub fn strict_catalog_match_score(
     )
 }
 
+static SEARCH_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many searches for lyrics have failed since the start because a service did not answer. When
+/// it grew during a fetch without a result, the song may have lyrics all the same.
+pub fn search_failures() -> u64 {
+    SEARCH_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The result of a search, counted when it failed.
+fn searched<T>(result: Option<T>) -> Option<T> {
+    if result.is_none() {
+        SEARCH_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    result
+}
+
 async fn fetch_netease_candidates(
     query: &str,
     limit: usize,
@@ -7975,17 +8419,16 @@ async fn fetch_netease_candidates(
         mock.netease_search_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         mock.record("netease_search");
-        return mock.netease_candidates.clone();
+        let found = (!mock.unreachable).then(|| mock.netease_candidates.clone());
+        return searched(found).unwrap_or_default();
     }
     let ne_ck = crate::app_ui::active_netease_cookie();
-    tokio::time::timeout(
+    let found = tokio::time::timeout(
         Duration::from_millis(timeout_ms),
         crate::netease_api::search_song_candidates_for_match(query, limit, ne_ck.as_deref()),
     )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default()
+    .await;
+    searched(found.ok().and_then(Result::ok)).unwrap_or_default()
 }
 
 async fn fetch_netease_lyrics_by_song_id(raw_song_id: &str, timeout_ms: u64) -> Option<ParsedLyrics> {
@@ -8005,13 +8448,12 @@ async fn fetch_netease_lyrics_by_song_id(raw_song_id: &str, timeout_ms: u64) -> 
         return crate::netease_api::parse_netease_lyrics_json(json);
     }
     let ne_ck = crate::app_ui::active_netease_cookie();
-    tokio::time::timeout(
+    let answer = tokio::time::timeout(
         Duration::from_millis(timeout_ms),
         crate::netease_api::fetch_lyrics_by_id(raw_song_id, ne_ck.as_deref()),
     )
-    .await
-    .ok()
-    .flatten()
+    .await;
+    searched(answer.ok()).flatten()
 }
 
 async fn fetch_qq_candidates(query: &str, limit: usize) -> Vec<crate::am_agent::AgentTrackInput> {
@@ -8024,9 +8466,9 @@ async fn fetch_qq_candidates(query: &str, limit: usize) -> Vec<crate::am_agent::
         return mock.qq_candidates.clone();
     }
     let qq_ck = crate::app_ui::active_qq_cookie();
-    crate::qq_api::search_song_candidates_for_match(query, limit, qq_ck.as_deref())
-        .await
-        .unwrap_or_default()
+    let found =
+        crate::qq_api::search_song_candidates_for_match(query, limit, qq_ck.as_deref()).await;
+    searched(found.ok()).unwrap_or_default()
 }
 
 async fn fetch_qq_lyrics_by_mid(qq_id: &str) -> Option<ParsedLyrics> {
@@ -8527,6 +8969,10 @@ pub fn is_effectively_instrumental_or_empty(lyrics: Option<&ParsedLyrics>) -> bo
             credit_lines += 1;
         } else {
             vocal_lines += 1;
+            // Enough to sing, whatever the other lines are. This is asked for every frame.
+            if vocal_lines > 2 {
+                return false;
+            }
         }
         if let Some(ref tr) = line.translation {
             if is_instrumental_marker_line(tr) {
@@ -9986,6 +10432,65 @@ mod tests {
         assert!(parsed_yrc.lines[0].end_sec.is_finite());
     }
 
+    /// A slow song: 12 s from line to line, sung throughout, with one interlude of 24 s.
+    const SLOW: &str = "[00:10.00]あさのひかりがまどにさしてことりがうたいはじめる\n\
+        [00:22.00]とおいまちからてがみがとどいてなつかしいこえがする\n\
+        [00:34.00]あめのあとのみちをあるいてちいさなはなをみつけた\n\
+        [00:46.00]だれもいないえきのベンチでつぎのでんしゃをまっている\n\
+        [00:58.00]ゆうぐれのそらをみあげてきみのなまえをよんでみた\n\
+        [01:34.00]またあしたここであおうとゆびきりをしてわかれた\n";
+
+    #[test]
+    fn slow_lines_last_until_they_are_sung() {
+        let song = parse_lrc_lyrics(SLOW, None, "t").unwrap();
+        let pause = |i: usize| song.lines[i + 1].start_sec - song.lines[i].end_sec;
+        for i in 0..4 {
+            assert!(pause(i) < 2.0, "line {i} is still sung: {}", pause(i));
+        }
+        assert!(pause(4) > LyricsAnimator::INTERLUDE_MIN_SEC, "an interlude: {}", pause(4));
+        assert!(song.lines[5].end_sec > song.lines[5].start_sec + 8.0, "the last line too");
+        // An empty line says where the one before it ends.
+        let cleared = SLOW.replace("[01:34", "[01:05.00]\n[01:34");
+        let song = parse_lrc_lyrics(&cleared, None, "t").unwrap();
+        assert!((song.lines[4].end_sec - 65.0).abs() < 1e-6);
+        // Short lines far apart keep the least length, and so do songs of a few lines.
+        let sparse: String = (0..6).map(|i| format!("[{:02}:00.00]あさひ\n", i)).collect();
+        let few = "[00:10.00]あさのひかりがまどにさして\n[00:40.00]とおいまちから\n";
+        for lrc in [sparse.as_str(), few] {
+            for line in parse_lrc_lyrics(lrc, None, "t").unwrap().lines {
+                assert!((line.end_sec - line.start_sec - LINE_MIN_SEC).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn lines_saved_with_one_length_get_their_own() {
+        let new = parse_lrc_lyrics(SLOW, None, "t").unwrap();
+        let ends = |l: &ParsedLyrics| l.lines.iter().map(|l| l.end_sec).collect::<Vec<_>>();
+        let mut saved = new.clone();
+        for line in &mut saved.lines {
+            line.end_sec = line.start_sec + LINE_MIN_SEC;
+        }
+        give_lines_their_length(&mut saved, &[]);
+        assert_eq!(ends(&saved), ends(&new));
+        give_lines_their_length(&mut saved, &[]);
+        assert_eq!(ends(&saved), ends(&new), "once is enough");
+        // Text without times is spread evenly and stays so.
+        let mut plain = parse_unsynced_plain_lyrics(&"あさのひかりがさして\n".repeat(8), 33.0, "t").unwrap();
+        let before = ends(&plain);
+        give_lines_their_length(&mut plain, &[]);
+        assert_eq!(ends(&plain), before);
+    }
+
+    #[test]
+    fn syllables_are_counted_as_sung() {
+        assert_eq!(sung_syllables("きょうもしゃべる", true), 6.0);
+        assert_eq!(sung_syllables("明日の空", true), 7.0);
+        assert_eq!(sung_syllables("明天的天空", false), 5.0);
+        assert_eq!(sung_syllables("안녕하세요", false), 5.0);
+        assert_eq!(sung_syllables("sing it again", false), 4.0);
+    }
+
     #[test]
     fn lrc_supports_100_plus_minutes_and_clearing_end_timestamps() {
         let lrc = "\
@@ -10295,6 +10800,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_lyrics_outlive_a_search_that_could_not_be_made() {
+        let dir = crate::paths::ScopedTestDataDir::temp_unique("lyrics_offline_search");
+        set_test_online_lyrics_cache_dir_override(Some(dir.root().to_path_buf()));
+        let id = "local:offline_search";
+        let key = make_lyrics_cache_key(Some(id), "朝の手紙", "試験");
+        let saved = parse_lrc_lyrics("[00:10.00]朝の手紙\n", None, "网易云歌词 (LRC)").unwrap();
+        save_local_online_lyrics_disk_cache(&key, &saved);
+        put_cache_bounded(&key, Some(saved));
+        for unreachable in [true, false] {
+            let mock = TestOnlineLyricsMock { unreachable, ..Default::default() };
+            let _g = install_test_online_lyrics_mock(std::sync::Arc::new(mock));
+            let found = fetch_lyrics_with_pref_ex(
+                LyricsSourcePref::Auto,
+                Some(id.to_string()),
+                "朝の手紙".to_string(),
+                "試験".to_string(),
+                String::new(),
+                200.0,
+                "cn".to_string(),
+                None,
+                true,
+                false,
+            )
+            .await;
+            assert!(found.is_none());
+            let on_disk = load_local_online_lyrics_disk_cache_entry(&key).is_some();
+            let in_memory = get_cached_lyrics(&key).flatten().is_some();
+            assert_eq!((on_disk, in_memory), (unreachable, unreachable));
+        }
+        set_test_online_lyrics_cache_dir_override(None);
+    }
+
+    #[tokio::test]
     async fn saved_translations_from_before_version_3_are_fetched_again() {
         use std::sync::atomic::Ordering;
         use std::sync::Arc;
@@ -10469,6 +11007,237 @@ mod tests {
         assert!(!cache.map.contains_key("local:a"));
         assert!(cache.map.contains_key("local:b"));
         assert!(cache.map.contains_key("local:c"));
+    }
+
+    #[test]
+    fn lyrics_files_in_big5_shift_jis_and_western_code_pages_are_readable() {
+        let encode = |cp: u32, text: &str| -> Vec<u8> {
+            use windows::Win32::Globalization::WideCharToMultiByte;
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut out = vec![0u8; text.len() * 2];
+            let n = unsafe {
+                WideCharToMultiByte(cp, 0, &wide, Some(&mut out), windows::core::PCSTR::null(), None)
+            };
+            out.truncate(n as usize);
+            out
+        };
+        for (cp, text) in [
+            (950, "[00:01.00]你說把愛漸漸 放下會走更遠\n[00:05.00]又何必去改變 已錯過的時間\n[00:09.00]一二三四"),
+            (936, "[00:01.00]你说把爱渐渐 放下会走更远\n[00:05.00]又何必去改变 已错过的时间"),
+            (936, "[00:01.00]你說把愛漸漸 放下會走更遠\n[00:05.00]又何必去改變 已錯過的時間"),
+            (932, "[00:01.00]夜空の中を漂って\n[00:05.00]サクラ咲く季節に"),
+            (1252, "[00:01.00]Déjà vu à l’été\n[00:05.00]Für dich – schöne Grüße"),
+        ] {
+            assert_eq!(decode_sidecar_lyrics_bytes(&encode(cp, text)), text, "code page {cp}");
+        }
+    }
+
+    #[test]
+    fn one_visible_character_is_one_unit() {
+        for (text, expected) in [
+            ("か\u{3099}き", &["か\u{3099}", "き"][..]),
+            ("👩\u{200D}🚀👍🏽🇯🇵🇹🇼", &["👩\u{200D}🚀", "👍🏽", "🇯🇵", "🇹🇼"]),
+            ("नमि", &["न", "मि"]),
+            ("ที่", &["ที่"]),
+            ("שָׁ", &["שָׁ"]),
+            ("e\u{301}a", &["e\u{301}", "a"]),
+        ] {
+            let syl = LyricSyllable {
+                text: text.to_string(),
+                start_sec: 0.0,
+                end_sec: 1.0,
+                utf16_start: 0,
+                utf16_len: text.encode_utf16().count() as u32,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            };
+            let units = build_char_units_from_syllables(&[syl]);
+            let got: Vec<&str> = units.iter().map(|u| u.ch_str.as_str()).collect();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn enhanced_lrc_voices_set_the_side_of_a_duet() {
+        let lrc = "[00:01.00]v1: <00:01.00>Hello <00:01.50>there\n[00:03.00]v2: <00:03.00>General\n[00:05.00]v1:<00:05.00>Bye";
+        let parsed = parse_lrc_lyrics(lrc, None, "t").unwrap();
+        let lines: Vec<(&str, bool)> =
+            parsed.lines.iter().map(|l| (l.text.as_str(), l.is_duet_secondary)).collect();
+        assert_eq!(lines, [("Hello there", false), ("General", true), ("Bye", false)]);
+        // A single line that happens to begin like that keeps its words.
+        let parsed = parse_lrc_lyrics("[00:01.00]v2: remix\n[00:02.00]A\n[00:03.00]B", None, "t").unwrap();
+        assert_eq!(parsed.lines[0].text, "v2: remix");
+    }
+
+    #[test]
+    fn a_slow_line_of_an_lrc_stays_lit_until_the_next_one() {
+        let lrc = "[00:01.00]Slow\n[00:09.00]Slower\n[00:21.00]After a break";
+        let parsed = parse_lrc_lyrics(lrc, None, "t").unwrap();
+        let ends = |p: &ParsedLyrics| p.lines.iter().map(|l| l.end_sec).collect::<Vec<f64>>();
+        assert_eq!(ends(&parsed), [9.0, 13.0, 25.0]);
+        // An empty line tells where the one before it ends.
+        let marked = "[00:01.00]Slow\n[00:08.00]\n[00:20.00]Next\n[00:22.00]\n[00:40.00]Last";
+        assert_eq!(ends(&parse_lrc_lyrics(marked, None, "t").unwrap()), [8.0, 22.0, 44.0]);
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("k", &parsed);
+        for i in 0..50 {
+            anim.step(&parsed, 2.0 + i as f64 * 0.12, 720.0, 0.12);
+        }
+        assert_eq!(anim.primary_active_idx, Some(0));
+        anim.step(&parsed, 9.0, 720.0, 0.12);
+        assert_eq!(anim.primary_active_idx, Some(1));
+        anim.step(&parsed, 15.0, 720.0, 0.12);
+        assert!(anim.interlude.visible);
+    }
+
+    #[test]
+    fn ttml_entities_are_decoded_once() {
+        assert_eq!(
+            unescape_xml_entities("Don&#8217;t &#x2014; R&amp;B &amp;lt; &lt;3 AT&T &nope; &#0;"),
+            "Don\u{2019}t \u{2014} R&B &lt; <3 AT&T &nope; &#0;"
+        );
+    }
+
+    #[test]
+    fn ttml_group_agent_stands_with_the_first_voice() {
+        let ttml = r#"<tt xmlns:ttm="x"><head><metadata><ttm:agent type="group" xml:id="v1000"/><ttm:agent type="person" xml:id="v1"/><ttm:agent type="person" xml:id="v2"/></metadata></head><body><div>
+            <p begin="1" end="2" ttm:agent="v1000">Both</p>
+            <p begin="3" end="4" ttm:agent="v1">First</p>
+            <p begin="5" end="6" ttm:agent="v2">Second</p>
+            <p begin="7" end="8" ttm:agent="v1000">Both again</p>
+        </div></body></tt>"#;
+        let parsed = parse_ttml_lyrics(ttml, "t").unwrap();
+        let sides: Vec<bool> = parsed.lines.iter().map(|l| l.is_duet_secondary).collect();
+        assert_eq!(sides, [false, false, true, false]);
+    }
+
+    #[test]
+    fn ttml_transliterations_become_the_pronunciation() {
+        let song = |tag: &str| {
+            let ttml = format!(
+                r#"<tt xmlns:ttm="x" xml:lang="ja"><head><metadata><iTunesMetadata><transliterations><transliteration xml:lang="{tag}"><text for="L1"><span begin="1" end="2">yozora</span> <span begin="2" end="3">no</span><span ttm:role="x-bg"> <span>(aa)</span></span></text></transliteration></transliterations></iTunesMetadata></metadata></head><body><div>
+                <p begin="1" end="3" itunes:key="L1"><span begin="1" end="2">夜空</span><span begin="2" end="3">の</span></p>
+                <p begin="4" end="6" itunes:key="L2"><span begin="4" end="6">星<span ttm:role="x-roman">hoshi</span></span></p>
+                </div></body></tt>"#
+            );
+            let lines = parse_ttml_lyrics(&ttml, "t").unwrap().lines;
+            lines.into_iter().map(|l| (l.text, l.romaji)).collect::<Vec<_>>()
+        };
+        let hoshi = ("星".to_string(), Some("hoshi".to_string()));
+        assert_eq!(song("ja-Latn"), [("夜空の".into(), Some("yozora no".into())), hoshi.clone()]);
+        assert_eq!(song("zh-Latn-pinyin"), [("夜空の".into(), None), hoshi]);
+    }
+
+    #[test]
+    fn ttml_line_with_background_vocals_alone_is_kept() {
+        let ttml = r#"<tt xmlns:ttm="x"><body><div>
+            <p begin="1" end="3"><span begin="1" end="3">Main</span></p>
+            <p begin="4" end="6"><span ttm:role="x-bg"><span begin="4" end="5">(Ooh</span> <span begin="5" end="6">ah)</span></span></p>
+            <p begin="7" end="9"><span ttm:role="x-bg">(R&amp;B)</span></p>
+        </div></body></tt>"#;
+        let parsed = parse_ttml_lyrics(ttml, "t").unwrap();
+        let texts: Vec<&str> = parsed.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["Main", "(Ooh ah)", "(R&B)"]);
+        assert!(parsed.lines[1].has_word_sync && parsed.lines[1].bg_text.is_none());
+        assert_eq!(parsed.lines[1].word_cjk_units.len(), 2);
+        assert!(!parsed.lines[2].has_word_sync);
+    }
+
+    #[test]
+    fn a_title_inside_another_one_is_not_the_same_song() {
+        let fits = |q: &str, c: &str, c_dur: f64| {
+            strict_catalog_match_score_with_tol(q, "Some Band", 200.0, c, "Some Band", c_dur, 6.0).is_some()
+        };
+        for (q, c) in [("Love", "Love Story"), ("Hello Again", "Hello"), ("Star", "Start"), ("晴天", "晴天娃娃")] {
+            assert!(!fits(q, c, 202.0), "{q} / {c}");
+            // The same recording under a longer name.
+            assert!(fits(q, c, 200.6), "{q} / {c}");
+        }
+        for (q, c) in [
+            ("Love", "Love - From the Film"),
+            ("Love: The Theme", "Love"),
+            ("晴天", "剧场版「晴天」主题歌"),
+            ("Some Band - Hello", "Hello"),
+            ("Hello Some Band", "Hello"),
+            ("Hello (feat. Someone)", "Hello"),
+            ("Hello feat. Someone", "Hello"),
+            ("Hello ft Someone", "Hello"),
+            ("HELLO", "Hello (2009 Remaster)"),
+            ("Hello 2009 Remastered", "Hello"),
+            ("Hello - Remastered 2009", "Hello"),
+            ("晴天", "晴天 Sunny Day"),
+            ("Sunny Day", "晴天 Sunny Day"),
+            ("青い鳥", "青い鳥 (TVアニメ「空」主題歌)"),
+            ("聽風的歌", "听风的歌（电影《风》主题曲）"),
+        ] {
+            assert!(fits(q, c, 204.0), "{q} / {c}");
+        }
+        for (q, c) in [
+            ("Hello (Live)", "Hello"),
+            ("Hello", "Hello (伴奏)"),
+            ("Hello", "Hello 2"),
+            ("Hello", "Hello, Goodbye"),
+            ("晴天", "我的晴天"),
+        ] {
+            assert!(!fits(q, c, 204.0), "{q} / {c}");
+        }
+        // Without a length there is nothing else to go by.
+        assert!(!fits("Love", "Love Story", 0.0));
+    }
+
+    #[test]
+    fn songs_of_the_same_file_name_take_the_lyrics_of_their_own_album() {
+        let root = std::env::temp_dir().join(format!("amlight_album_lyrics_{}", std::process::id()));
+        let mut index = LyricsLibraryIndex::default();
+        for album in ["a", "b", "c"] {
+            let folder = root.join(album).join("Lyrics");
+            std::fs::create_dir_all(&folder).unwrap();
+            for name in ["01 Intro", "02"].iter().filter(|_| album != "c") {
+                let file = folder.join(format!("{name}.lrc"));
+                std::fs::write(&file, format!("[00:01.00]{name} of {album}")).unwrap();
+                index.insert_file(file);
+            }
+        }
+        let first = |album: &str, song: &str| {
+            let song = root.join(album).join(format!("{song}.flac"));
+            parse_sidecar_lyrics_for_audio_path(&song).map(|l| l.lines[0].text.clone())
+        };
+        assert_eq!(first("a", "01 Intro").as_deref(), Some("01 Intro of a"));
+        assert_eq!(first("b", "01 Intro").as_deref(), Some("01 Intro of b"));
+        assert_eq!(first("b", "02").as_deref(), Some("02 of b"));
+        assert_eq!(first("c", "02"), None);
+        // Nor does the library take a bare number for the name of a song.
+        let find = |name: &str| index.lookup_best_path(Some(&root.join("c").join(name)), "", "");
+        assert!(find("02.flac").is_none());
+        assert!(find("01 Intro.flac").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+
+        for (stem, number) in
+            [("01", true), ("Track 7", true), ("音轨 12", true), ("22", false), ("1999", false), ("Track", false)]
+        {
+            assert_eq!(is_track_number_stem(stem), number, "{stem}");
+        }
+    }
+
+    #[test]
+    fn lyrics_come_back_from_the_cache_as_they_were() {
+        let ttml = r#"<tt xmlns:ttm="x"><body><div>
+            <p begin="1" end="6"><span begin="1" end="2">Hel</span><span begin="2" end="4">lo</span> <span begin="4" end="5">夜空</span><span ttm:role="x-bg"><span begin="5" end="6">(ooh</span> <span begin="6" end="7">ah)</span></span></p>
+            <p begin="8" end="9">Line only</p>
+        </div></body></tt>"#;
+        let songs = [
+            parse_ttml_lyrics(ttml, "t"),
+            parse_yrc_lyrics("[1000,3000](1000,500,0)One (1500,2000,0)two(3500,500,0)光", None),
+            parse_lrc_lyrics("[00:01.00]<00:01.00>One <00:01.50>two<00:02.00>\n[00:03.00]Plain", None, "t"),
+        ];
+        for song in songs.map(Option::unwrap) {
+            let json = |l: &ParsedLyrics| serde_json::to_string(l).unwrap();
+            let mut cache = LyricsLruCache::new();
+            cache.insert("k".into(), Some(song.clone()));
+            let held = cache.entries["k"].0.as_ref().unwrap();
+            assert!(json(held).len() * 2 < json(&song).len());
+            assert_eq!(json(&cache.get("k").flatten().unwrap()), json(&song));
+        }
     }
 
     #[test]
@@ -12419,10 +13188,32 @@ mod column_motion_tests {
             assert_eq!(st.blur_spring.value, 0.0);
             assert!((st.rest_alpha.value - LyricsAnimator::PLAIN_ALPHA).abs() < 0.003);
         }
+        let top = an.line_states[0].y_spring.value;
+        run(&mut an, &lyr, 90.0, 5.0);
+        assert_eq!(an.line_states[0].y_spring.value, top, "nobody knows which line is sung");
         an.on_user_wheel(-90.0);
-        run(&mut an, &lyr, 60.0, 5.0);
+        run(&mut an, &lyr, 95.0, 5.0);
         assert!((an.user_scroll_offset - 90.0).abs() < 0.1);
         assert!(!an.is_moving(), "a resting page must not ask for frames");
+        an.release_user_scroll_for_seek();
+        run(&mut an, &lyr, 20.0, 1.0);
+        assert!((an.user_scroll_offset - 90.0).abs() < 0.1, "a seek leaves the page alone");
+        an.bind_lyrics("song", &song(14));
+        let until = an.user_scroll_until.expect("still browsing");
+        assert!(until <= Instant::now() + LyricsAnimator::BROWSE_HOLD, "timed lyrics come back");
+    }
+
+    #[test]
+    fn a_moving_pointer_keeps_the_scrolled_column_in_place() {
+        let lyr = song(14);
+        let mut an = bound(&lyr, 13.0);
+        an.keep_browsing();
+        assert!(an.user_scroll_until.is_none(), "nothing was scrolled");
+        an.on_user_wheel(-120.0);
+        an.user_scroll_until = Some(Instant::now() + Duration::from_millis(20));
+        an.keep_browsing();
+        let left = an.user_scroll_until.expect("held").saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(3));
     }
 
     #[test]

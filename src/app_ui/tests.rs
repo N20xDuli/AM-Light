@@ -12503,6 +12503,30 @@ fn desktop_lyrics_actions_commands_and_bridge_sync() {
     assert_eq!(ui.settings.desktop_lyrics_pos, None);
     assert!(ui.desktop_lyrics.push_count() > before_move);
 
+    // The offset set for a song moves the desktop lyrics too.
+    let anchor = |ui: &AppUi| ui.desktop_lyrics.last_pushed().unwrap().anchor_sec;
+    ui.sync_desktop_lyrics();
+    let before_offset = anchor(&ui);
+    ui.set_lyrics_offset(-1.5);
+    assert!(ui.sync_desktop_lyrics());
+    assert!((anchor(&ui) - before_offset + 1.5).abs() < 1e-6);
+
+    // It stays with that song when another one is started, also while the lyrics page is closed.
+    let song = |id: &str| AgentTrackInput {
+        id: format!("local:{id}"),
+        name: id.to_string(),
+        artist_name: "Artist".to_string(),
+        duration_sec: 200.0,
+        ..Default::default()
+    };
+    ui.begin_optimistic_playback_loading(Some(&song("one")), None);
+    assert_eq!(ui.lyrics_view.sync_offset_sec, 0.0);
+    ui.set_lyrics_offset(0.8);
+    ui.begin_optimistic_playback_loading(Some(&song("two")), None);
+    assert_eq!(ui.lyrics_view.sync_offset_sec, 0.0);
+    ui.begin_optimistic_playback_loading(Some(&song("one")), None);
+    assert_eq!(ui.lyrics_view.sync_offset_sec, 0.8);
+
     ui.handle_desktop_lyrics_command(DesktopLyricsCommand::Close, 0);
     assert!(!ui.settings.desktop_lyrics_enabled);
     assert!(ui.desktop_lyrics.last_pushed().is_none());

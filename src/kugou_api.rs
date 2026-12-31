@@ -4706,11 +4706,69 @@ pub fn decode_krc_base64(b64: &str) -> Option<String> {
     decode_krc_bytes(&raw)
 }
 
+/// The candidates of a search by name that are this song, best first. The service always answers with
+/// something, also when it does not have the song. The singer may be unsure: `video_title` is given
+/// when `artist` only uploaded a video, and other names are written in another script here. Then the
+/// singer has to stand in the title of the video, or title and length have to be the very same.
+fn matching_lyric_candidates<'a>(
+    cands: &'a [Value],
+    title: &str,
+    artist: &str,
+    video_title: Option<&str>,
+    duration_sec: f64,
+) -> Vec<&'a Value> {
+    const MAX_DURATION_DIFF_SEC: f64 = 6.0;
+    const SAME_DURATION_DIFF_SEC: f64 = 2.0;
+    let has_cjk = |s: &str| s.chars().any(lyrics::is_cjk_char);
+    let mut fits: Vec<(f64, &Value)> = cands
+        .iter()
+        .filter_map(|cand| {
+            let song = first_non_empty_str(cand, &["song"])?;
+            let singer = first_non_empty_str(cand, &["singer"]).unwrap_or_default();
+            let ms = cand.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+            let sec = ms / 1000.0;
+            let lengths_known = duration_sec > 5.0 && sec > 5.0;
+            let score_of = |title: &str, artist: &str, max_diff_sec: f64| {
+                lyrics::strict_catalog_match_score_with_tol(
+                    title,
+                    artist,
+                    duration_sec,
+                    &song,
+                    &singer,
+                    sec,
+                    max_diff_sec,
+                )
+            };
+            let score_by = |artist: &str| {
+                score_of(title, artist, MAX_DURATION_DIFF_SEC).or_else(|| {
+                    (lengths_known && lyrics::is_same_title_of_an_edition(title, &song))
+                        .then(|| score_of(&song, artist, SAME_DURATION_DIFF_SEC))?
+                })
+            };
+            let score = score_by(artist)
+                .or_else(|| {
+                    video_title
+                        .is_some_and(|t| lyrics::names_an_artist(t, &singer))
+                        .then(|| score_by(&singer))?
+                })
+                .or_else(|| {
+                    let unsure = video_title.is_some() || has_cjk(artist) != has_cjk(&singer);
+                    (unsure && lengths_known && lyrics::is_same_title(title, &song))
+                        .then(|| score_of(title, "", SAME_DURATION_DIFF_SEC))?
+                })?;
+            Some((score, cand))
+        })
+        .collect();
+    fits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    fits.into_iter().map(|(_, cand)| cand).collect()
+}
+
 /// Fetches word-by-word KRC (with translation & romaji) or LRC lyrics from `lyrics.kugou.com`.
 pub async fn fetch_lyrics(
     raw_track_id: Option<&str>,
     title: &str,
     artist: &str,
+    video_title: Option<&str>,
     duration_sec: f64,
 ) -> Option<ParsedLyrics> {
     let (hash, mut mix) = raw_track_id
@@ -4745,7 +4803,7 @@ pub async fn fetch_lyrics(
             ("appid".to_string(), KG_APPID.to_string()),
             ("clientver".to_string(), KG_CLIENTVER.to_string()),
             ("duration".to_string(), dur_ms.to_string()),
-            ("hash".to_string(), hash),
+            ("hash".to_string(), hash.clone()),
             ("keyword".to_string(), keyword),
             ("lrctxt".to_string(), "1".to_string()),
             ("man".to_string(), "no".to_string()),
@@ -4763,7 +4821,12 @@ pub async fn fetch_lyrics(
     .ok()?;
 
     let cands = search_j.get("candidates").and_then(Value::as_array)?;
-    for cand in cands.iter().take(3) {
+    let cands = if hash.is_empty() {
+        matching_lyric_candidates(cands, title, artist, video_title, duration_sec)
+    } else {
+        cands.iter().collect()
+    };
+    for cand in cands.into_iter().take(3) {
         let Some(id) = first_non_empty_str(cand, &["id"]) else {
             continue;
         };
@@ -4823,6 +4886,65 @@ pub async fn fetch_lyrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_searched_by_name_are_those_of_the_song() {
+        let cands = [
+            json!({"id": "1", "song": "Other Song", "singer": "Some Band", "duration": 200_000}),
+            json!({"id": "2", "song": "Hello", "singer": "Some Band", "duration": 203_000}),
+            json!({"id": "3", "song": "Hello", "singer": "Someone Else", "duration": 200_000}),
+            json!({"id": "4", "song": "Hello (Live)", "singer": "Some Band", "duration": 200_000}),
+            json!({"id": "5", "song": "Hello", "singer": "Some Band", "duration": 200_400}),
+            json!({"id": "6", "song": "Hello", "singer": "Some Band", "duration": 260_000}),
+            json!({"id": "7"}),
+        ];
+        let ids = |title: &str, artist: &str| -> Vec<&str> {
+            matching_lyric_candidates(&cands, title, artist, None, 200.0)
+                .into_iter()
+                .map(|c| c["id"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(ids("Hello", "Some Band"), ["5", "2"]);
+        assert!(ids("Unheard", "Nobody").is_empty());
+    }
+
+    #[test]
+    fn lyrics_are_found_under_other_spellings_of_the_song() {
+        let fits = |title: &str, artist: &str, video: Option<&str>, song: &str, singer: &str, sec: f64| {
+            let cand = [json!({"id": "1", "song": song, "singer": singer, "duration": sec * 1000.0})];
+            !matching_lyric_candidates(&cand, title, artist, video, 200.0).is_empty()
+        };
+        // Names in another script, editions in other words.
+        for (title, artist, song, singer) in [
+            ("Hello", "Lin Xiaoyu", "Hello", "林小雨"),
+            ("聽風的歌", "林小雨", "听风的歌", "林小雨、Some Band"),
+            ("Hello (feat. Someone)", "Some Band", "Hello", "Some Band、Someone"),
+            ("Hello (Live at the Park)", "Some Band", "Hello (Live)", "Some Band"),
+            ("听风的歌 (Live)", "林小雨", "听风的歌 (2013演唱会现场)", "林小雨"),
+            ("Hello - Live / 2013", "Some Band", "Hello (Live)", "Some Band"),
+            ("Hello (Album Version)", "Some Band", "Hello", "Some Band"),
+            ("Hello - 2009 Remaster", "Some Band", "Hello", "Some Band"),
+        ] {
+            assert!(fits(title, artist, None, song, singer, 201.0), "{title} / {song}");
+        }
+        for (title, artist, song, singer) in [
+            ("Hello", "Some Band", "Hello", "Someone Else"),
+            ("Hello (Live)", "Some Band", "Hello", "Some Band"),
+            ("Hello (Instrumental)", "Some Band", "Hello", "Some Band"),
+            ("Hello Again", "Lin Xiaoyu", "Hello", "林小雨"),
+        ] {
+            assert!(!fits(title, artist, None, song, singer, 200.0), "{title} / {song}");
+        }
+        assert!(!fits("Hello", "Lin Xiaoyu", None, "Hello", "林小雨", 204.0));
+
+        // A video belongs to who uploaded it.
+        let video = Some("【4K】林小雨《听风的歌》官方MV");
+        assert!(fits("听风的歌", "音乐搬运工", video, "听风的歌", "林小雨", 204.0));
+        assert!(fits("听风的歌 - 林小雨", "音乐搬运工", video, "听风的歌", "林小雨", 204.0));
+        assert!(!fits("听风的歌", "音乐搬运工", video, "听风的歌", "Someone Else", 204.0));
+        assert!(fits("听风的歌", "音乐搬运工", video, "听风的歌", "Someone Else", 201.0));
+        assert!(!fits("我的一天", "音乐搬运工", Some("我的一天"), "听风的歌", "林小雨", 200.0));
+    }
 
     #[test]
     fn rsa1024_matches_node_bigint_golden_vectors() {

@@ -3129,6 +3129,7 @@ impl AppUi {
         } else {
             (self.smtc.position_sec.max(0.0), self.playhead_anchor_inst)
         };
+        let anchor_sec = anchor_sec + self.lyrics_view.clock_shift_sec();
         let accent = self
             .settings
             .desktop_lyrics_sung_color

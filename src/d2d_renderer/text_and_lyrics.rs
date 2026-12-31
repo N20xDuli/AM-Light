@@ -2040,6 +2040,7 @@ impl D2DRenderer {
                 has_custom_cjk,
             );
             self.language_fonts.apply(&layout, text, language, spans);
+            lyrics_glyphs::set_reading_direction(&layout, text);
             // Apply 3-tier optical English letter spacing strictly to non-CJK Latin UTF-16 runs
             // BEFORE measuring metrics / HitTestTextRange so sweep & per-char float align 1:1!
             if !spacing_runs.is_empty() {
