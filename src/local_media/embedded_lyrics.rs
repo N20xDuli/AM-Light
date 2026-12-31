@@ -301,8 +301,7 @@ pub(super) fn extract_id3v2_lyrics_bytes(data: &[u8]) -> Option<String> {
     let tag_size = decode_synchsafe_u32([data[6], data[7], data[8], data[9]]) as usize;
     let body_end = 10usize
         .saturating_add(tag_size)
-        .min(data.len())
-        .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
+        .min(data.len());
     if body_end <= 10 {
         return None;
     }
@@ -436,8 +435,13 @@ pub(super) fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String
             u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]])
                 as usize;
         pos += 4;
-        if len > MAX_EMBEDDED_LYRICS_TAG_BYTES || pos + len > block.len() {
+        if pos + len > block.len() {
             break;
+        }
+        // A cover, not lyrics.
+        if len > MAX_EMBEDDED_LYRICS_TAG_BYTES {
+            pos += len;
+            continue;
         }
         let kv = String::from_utf8_lossy(&block[pos..pos + len]);
         pos += len;
@@ -471,26 +475,69 @@ pub(super) fn extract_vorbis_comment_lyrics_block(block: &[u8]) -> Option<String
     syllable_best.or(synced_best).or(lyrics_primary).or(lyrics_unsynced)
 }
 
+/// Reads the ID3v2 tag behind its `head`, leaving out large frames without lyrics: a cover of some
+/// megabytes in front of the lyrics must not hide them.
+fn read_id3v2_lyrics_frames<R: Read + Seek>(reader: &mut R, head: [u8; 10]) -> Option<String> {
+    let tag_size = decode_synchsafe_u32([head[6], head[7], head[8], head[9]]) as u64;
+    let (version, flags) = (head[3], head[5]);
+    let mut tag = head.to_vec();
+    // The sizes of such a v2.3 tag count bytes that only exist once it is decoded as a whole.
+    let whole_tag_encoded = version == 3 && flags & 0x80 != 0;
+    if tag_size <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64 || whole_tag_encoded {
+        let size = tag_size.min(MAX_TAG_WITH_COVERS_BYTES);
+        reader.by_ref().take(size).read_to_end(&mut tag).ok()?;
+        return extract_id3v2_lyrics_bytes(&tag);
+    }
+
+    let mut left = tag_size;
+    if flags & 0x40 != 0 {
+        let mut size = [0u8; 4];
+        reader.read_exact(&mut size).ok()?;
+        let rest = if version == 4 {
+            decode_synchsafe_u32(size).saturating_sub(4)
+        } else {
+            u32::from_be_bytes(size)
+        } as u64;
+        reader.seek(SeekFrom::Current(rest as i64)).ok()?;
+        left = left.saturating_sub(4 + rest);
+    }
+    while left > 10 {
+        let mut frame = [0u8; 10];
+        if reader.read_exact(&mut frame).is_err() || frame[0] == 0 {
+            break;
+        }
+        left -= 10;
+        let size = [frame[4], frame[5], frame[6], frame[7]];
+        let plain = u32::from_be_bytes(size) as u64;
+        let size = if version == 4 && (size.iter().all(|b| b & 0x80 == 0) || plain > left) {
+            decode_synchsafe_u32(size) as u64
+        } else {
+            plain
+        }
+        .min(left);
+        left -= size;
+        let is_lyrics = matches!(&frame[..4], b"USLT" | b"SYLT");
+        if is_lyrics && tag.len() as u64 + size <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64 {
+            tag.extend_from_slice(&frame);
+            reader.by_ref().take(size).read_to_end(&mut tag).ok()?;
+        } else {
+            reader.seek(SeekFrom::Current(size as i64)).ok()?;
+        }
+    }
+    tag[5] = flags & !0x40;
+    let size = (tag.len() - 10) as u32;
+    for (i, byte) in tag[6..10].iter_mut().enumerate() {
+        *byte = (size >> (21 - 7 * i)) as u8 & 0x7F;
+    }
+    extract_id3v2_lyrics_bytes(&tag)
+}
+
 pub(super) fn extract_mp3_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Option<String> {
     let mut head10 = [0u8; 10];
     if reader.read_exact(&mut head10).is_err() || &head10[0..3] != b"ID3" {
         return None;
     }
-    let tag_size = decode_synchsafe_u32([head10[6], head10[7], head10[8], head10[9]]) as usize;
-    let to_read = 10usize
-        .saturating_add(tag_size)
-        .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
-    let mut tag_buf = vec![0u8; to_read];
-    tag_buf[..10].copy_from_slice(&head10);
-    let mut filled = 10usize;
-    while filled < to_read {
-        match reader.read(&mut tag_buf[filled..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => filled += n,
-        }
-    }
-    tag_buf.truncate(filled);
-    extract_id3v2_lyrics_bytes(&tag_buf)
+    read_id3v2_lyrics_frames(reader, head10)
 }
 
 pub(super) fn extract_flac_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Option<String> {
@@ -504,14 +551,10 @@ pub(super) fn extract_flac_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Op
         let mut rest6 = [0u8; 6];
         if reader.read_exact(&mut rest6).is_ok() {
             let tag_size = decode_synchsafe_u32([rest6[2], rest6[3], rest6[4], rest6[5]]) as usize;
-            let to_read = 10usize
-                .saturating_add(tag_size)
-                .min(MAX_EMBEDDED_LYRICS_TAG_BYTES);
-            let mut buf = vec![0u8; to_read];
-            buf[0..4].copy_from_slice(&magic);
-            buf[4..10].copy_from_slice(&rest6);
-            let _ = reader.read_exact(&mut buf[10..]);
-            id3_fallback = extract_id3v2_lyrics_bytes(&buf);
+            let mut head = [0u8; 10];
+            head[0..4].copy_from_slice(&magic);
+            head[4..10].copy_from_slice(&rest6);
+            id3_fallback = read_id3v2_lyrics_frames(reader, head);
             let _ = reader.seek(SeekFrom::Start(10u64.saturating_add(tag_size as u64)));
             if reader.read_exact(&mut magic).is_err() {
                 return id3_fallback;
@@ -552,14 +595,14 @@ pub(super) fn extract_flac_embedded_lyrics<R: Read + Seek>(reader: &mut R) -> Op
 }
 
 pub(super) fn extract_ogg_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_size: u64) -> Option<String> {
-    // Reassemble logical Ogg packets across pages up to MAX_EMBEDDED_LYRICS_TAG_BYTES
+    // The comment packet holds the cover too, so it may span many pages of up to 64 KB.
     let mut cur_packet: Vec<u8> = Vec::new();
     let mut packets_seen = 0usize;
     let mut total_read = 0usize;
     let mut valid_ogg = false;
 
-    for _ in 0..128 {
-        if total_read >= MAX_EMBEDDED_LYRICS_TAG_BYTES {
+    for _ in 0..1024 {
+        if total_read >= MAX_TAG_WITH_COVERS_BYTES as usize {
             break;
         }
         let mut hdr = [0u8; 27];
@@ -576,7 +619,7 @@ pub(super) fn extract_ogg_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_s
             break;
         }
         let page_payload_len: usize = lacing.iter().map(|&b| b as usize).sum();
-        if total_read.saturating_add(page_payload_len) > MAX_EMBEDDED_LYRICS_TAG_BYTES {
+        if total_read.saturating_add(page_payload_len) > MAX_TAG_WITH_COVERS_BYTES as usize {
             break;
         }
         let mut page_data = vec![0u8; page_payload_len];
@@ -591,7 +634,7 @@ pub(super) fn extract_ogg_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_s
             if offset + seg_len > page_data.len() {
                 break;
             }
-            if cur_packet.len().saturating_add(seg_len) <= MAX_EMBEDDED_LYRICS_TAG_BYTES {
+            if cur_packet.len().saturating_add(seg_len) <= MAX_TAG_WITH_COVERS_BYTES as usize {
                 cur_packet.extend_from_slice(&page_data[offset..offset + seg_len]);
             }
             offset += seg_len;
@@ -762,13 +805,27 @@ pub(super) fn walk_mp4_boxes_for_lyrics<R: Read + Seek>(
                 }
             }
             b"ilst" => {
-                let ilst_len = box_end.saturating_sub(body_start) as usize;
-                if ilst_len > 0 && ilst_len <= MAX_EMBEDDED_LYRICS_TAG_BYTES {
-                    let mut ilst = vec![0u8; ilst_len];
-                    if reader.seek(SeekFrom::Start(body_start)).is_ok()
-                        && reader.read_exact(&mut ilst).is_ok()
+                // Only the lyrics are read: the cover next to them often has several megabytes.
+                let mut item = body_start;
+                while item + 8 <= box_end {
+                    let mut head = [0u8; 8];
+                    if reader.seek(SeekFrom::Start(item)).is_err()
+                        || reader.read_exact(&mut head).is_err()
                     {
-                        if let Some(found) = parse_mp4_ilst_lyrics(&ilst) {
+                        break;
+                    }
+                    let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+                    if size < 8 || item + size > box_end {
+                        break;
+                    }
+                    item += size;
+                    if &head[4..] == b"\xA9lyr" && size <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64 {
+                        let mut atom = head.to_vec();
+                        atom.resize(size as usize, 0);
+                        if reader.read_exact(&mut atom[8..]).is_err() {
+                            break;
+                        }
+                        if let Some(found) = parse_mp4_ilst_lyrics(&atom) {
                             return Some(found);
                         }
                     }
@@ -819,13 +876,9 @@ pub(super) fn extract_wav_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_s
             advance = ds64_data_size;
         } else if (&cid == b"id3 " || &cid == b"ID3 ")
             && csize >= 10
-            && csize <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64
         {
-            let mut id3_buf = vec![0u8; csize as usize];
-            if reader.read_exact(&mut id3_buf).is_ok() {
-                if let Some(found) = extract_id3v2_lyrics_bytes(&id3_buf) {
-                    return Some(found);
-                }
+            if let Some(found) = extract_mp3_embedded_lyrics(reader) {
+                return Some(found);
             }
         }
         let padded = advance.saturating_add(advance & 1);
@@ -866,13 +919,9 @@ pub(super) fn extract_aiff_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_
 
         if (&cid == b"ID3 " || &cid == b"id3 ")
             && csize >= 10
-            && csize <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64
         {
-            let mut id3_buf = vec![0u8; csize as usize];
-            if reader.read_exact(&mut id3_buf).is_ok() {
-                if let Some(found) = extract_id3v2_lyrics_bytes(&id3_buf) {
-                    return Some(found);
-                }
+            if let Some(found) = extract_mp3_embedded_lyrics(reader) {
+                return Some(found);
             }
         }
     }
@@ -927,7 +976,7 @@ pub(super) fn extract_embedded_lyrics_from_reader<R: Read + Seek>(
 /// - ID3v2 `USLT` (UTF-8 / UTF-16 BOM / UTF-16BE / Latin-1) and `SYLT` (converted to `[mm:ss.xx]` LRC) in MP3/WAV/AIFF/FLAC,
 /// - FLAC & Ogg Vorbis Comment `LYRICS` / `UNSYNCEDLYRICS`,
 /// - MP4 / M4A / ALAC `©lyr` atom inside `moov/udta/meta/ilst`.
-/// Strictly bounded to `2 MiB` tag reads so corrupted files can never OOM.
+/// Lyrics are bounded to 2 MiB and whole tags to 32 MiB, so corrupted files can never OOM.
 pub fn extract_embedded_lyrics(path: &Path) -> Option<String> {
     let file_size = fs::metadata(path).ok()?.len();
     if file_size == 0 {

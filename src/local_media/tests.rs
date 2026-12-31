@@ -1102,6 +1102,37 @@ fn test_embedded_lyrics_flac_ogg_vorbis_and_mp4_lyr_and_size_cap() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
+/// A cover of more than 2 MB in front of the lyrics must not hide them.
+#[test]
+fn embedded_lyrics_behind_a_large_cover_are_found() {
+    use std::io::Cursor;
+    let cover = vec![0x55u8; 3 * 1024 * 1024];
+    let find = |bytes: Vec<u8>, ext: &str| {
+        let size = bytes.len() as u64;
+        extract_embedded_lyrics_from_reader(&mut Cursor::new(bytes), ext, size)
+    };
+    let text = "[00:01.00]Behind the cover";
+    let uslt = [b"\x03eng\0".as_slice(), text.as_bytes()].concat();
+
+    for version in [3u8, 4] {
+        let frame = if version == 3 { make_id3_frame_v23 } else { make_id3_frame_v24 };
+        let frames = [frame(b"APIC", &cover), frame(b"USLT", &uslt)].concat();
+        let size = encode_synchsafe(frames.len() as u32);
+        let tag = [b"ID3".as_slice(), &[version, 0, 0], &size, &frames].concat();
+        assert_eq!(find(tag.clone(), "mp3").as_deref(), Some(text), "ID3v2.{version}");
+        assert_eq!(find([tag, b"fLaC".to_vec()].concat(), "flac").as_deref(), Some(text));
+    }
+
+    let atom = |name: &[u8], body: &[u8]| {
+        [&(body.len() as u32 + 8).to_be_bytes(), name, body].concat()
+    };
+    let data = |body: &[u8]| atom(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], body].concat());
+    let ilst = [atom(b"covr", &data(&cover)), atom(b"\xA9lyr", &data(text.as_bytes()))].concat();
+    let meta = [[0u8; 4].to_vec(), atom(b"ilst", &ilst)].concat();
+    let m4a = atom(b"moov", &atom(b"udta", &atom(b"meta", &meta)));
+    assert_eq!(find(m4a, "m4a").as_deref(), Some(text));
+}
+
 #[test]
 fn test_native_directory_watcher_detects_audio_and_lyrics_and_stops_cleanly() {
     let tmp_dir = std::env::temp_dir().join(format!(

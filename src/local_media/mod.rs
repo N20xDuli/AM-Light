@@ -28,6 +28,8 @@ pub const LOCAL_LYRICS_EXTENSIONS: &[&str] = &["ttml", "yrc", "lrc"];
 
 const LYRICS_SUBFOLDER_NAMES: &[&str] = &["lyrics", "lrc", "歌词", "歌詞"];
 const MAX_EMBEDDED_LYRICS_TAG_BYTES: usize = 2 * 1024 * 1024;
+/// Bound for the tags that have to be read together with their cover.
+const MAX_TAG_WITH_COVERS_BYTES: u64 = 32 * 1024 * 1024;
 
 const SIDECAR_ARTWORK_NAMES: &[&str] = &[
     "cover.jpg",
