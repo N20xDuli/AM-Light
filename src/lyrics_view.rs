@@ -1667,6 +1667,8 @@ pub struct LyricsViewState {
     cached_bmp_track_tag: String,
     cached_bmp_track_sig: (usize, u64, bool),
     pub mesh_phase: f32,
+    /// `mesh_phase` in full precision: an `f32` stops adding up frame times after some hours.
+    mesh_phase_acc: f64,
     pub audio_bands: [f32; 3],
     pub smooth_palette: [Color; 4],
     pub cover_scale: f32,
@@ -1771,13 +1773,13 @@ pub struct LyricsViewState {
     last_has_active_track: bool,
     /// Last verified non-black cached artwork key (used to avoid dark mini-cover flashes).
     last_valid_artwork_key: Option<String>,
-    cloudy_time_sec: f32,
-    cloudy_mesh_time_sec: f32,
+    cloudy_time_sec: f64,
+    cloudy_mesh_time_sec: f64,
     cloudy_beat_pulse: f32,
     cloudy_prev_bass: f32,
     cloudy_drops: [[f32; 4]; 8],
     cloudy_drop_cursor: usize,
-    cloudy_last_drop_t: f32,
+    cloudy_last_drop_t: f64,
     cloudy_leaves: [[f32; 4]; 6],
     cloudy_smooth_palette: [[f32; 4]; 6],
     cloudy_palette_init: bool,
@@ -1850,6 +1852,7 @@ impl Default for LyricsViewState {
             cached_bmp_track_tag: String::new(),
             cached_bmp_track_sig: (0, 0, false),
             mesh_phase: 0.0,
+            mesh_phase_acc: 0.0,
             audio_bands: [0.0; 3],
             smooth_palette: [
                 Color::rgb(122, 32, 62),
@@ -2907,7 +2910,9 @@ impl LyricsViewState {
             0.08
         };
         // Always advance flowing aurora phase so「减弱动态效果」/「降低透明度」never freeze the lyrics aurora!
-        self.mesh_phase = (self.mesh_phase + phase_dt * speed) % 1000.0;
+        self.mesh_phase_acc = (self.mesh_phase_acc + f64::from(phase_dt * speed))
+            % crate::lyrics_backdrop_gpu::PHASE_LOOP_SEC;
+        self.mesh_phase = self.mesh_phase_acc as f32;
 
         if let Some(pal) = target_palette {
             let k = (1.0 - (-dt * 2.4).exp()).clamp(0.01, 1.0);
@@ -2943,11 +2948,11 @@ impl LyricsViewState {
                 } else {
                     0.35
                 };
-                self.cloudy_time_sec += phase_dt * speed_mul;
-                self.cloudy_mesh_time_sec += phase_dt
+                self.cloudy_time_sec += f64::from(phase_dt * speed_mul);
+                self.cloudy_mesh_time_sec += f64::from(phase_dt)
                     * if is_playing {
                         if audiolink_on {
-                            0.85 + bass * 0.45 + mid * 0.20
+                            0.85 + f64::from(bass) * 0.45 + f64::from(mid) * 0.20
                         } else {
                             0.50
                         }
@@ -2964,7 +2969,7 @@ impl LyricsViewState {
                     let seed = self.cloudy_drop_cursor as f32 * 2.399_963;
                     let rx = 0.5 + 0.34 * seed.cos();
                     let ry = 0.5 + 0.32 * seed.sin();
-                    self.cloudy_drops[slot] = [rx, ry, self.cloudy_time_sec, (0.45 + bass * 0.55).min(1.0)];
+                    self.cloudy_drops[slot] = [rx, ry, self.cloudy_time_sec as f32, (0.45 + bass * 0.55).min(1.0)];
                     self.cloudy_drop_cursor = self.cloudy_drop_cursor.wrapping_add(1);
                     self.cloudy_last_drop_t = self.cloudy_time_sec;
                     self.cloudy_beat_pulse = 1.0;
@@ -3286,8 +3291,8 @@ impl LyricsViewState {
             };
             crate::viz_shaders_gpu::VizBackdropParams {
                 preset,
-                time_sec: self.cloudy_time_sec,
-                mesh_time_sec: self.cloudy_mesh_time_sec,
+                time_sec: self.cloudy_time_sec as f32,
+                mesh_time_sec: self.cloudy_mesh_time_sec as f32,
                 bass: bands[0],
                 mid: bands[1],
                 high: bands[2],

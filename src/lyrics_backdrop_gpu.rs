@@ -17,8 +17,11 @@
 //! All D3D11 commands run inside [`D3D11ContextIsolation`] so Direct2D 1.1's shared pipeline
 //! state is preserved with zero `EndDraw` errors.
 
-use crate::viz_shader_cache::{get_or_compile_hlsl, D3D11ContextIsolation, ShaderProfile};
+use crate::viz_shader_cache::{
+    get_or_compile_hlsl, spawn_background_prewarm, D3D11ContextIsolation, ShaderProfile,
+};
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -34,8 +37,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
     D3D11_BIND_INDEX_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
-    D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_DESC,
+    D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
     D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FORMAT_SUPPORT_RENDER_TARGET,
     D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D,
@@ -67,6 +70,11 @@ pub const MESH_PRESET_COUNT: usize = 5;
 pub const CROSSFADE_SEC: f32 = 2.0;
 pub const PINCH_BREATH_PERIOD_SEC: f32 = 22.0;
 pub const PINCH_EASE_SEC: f32 = 1.1;
+/// Seconds per turn of the three cover copies.
+const ROTATION_PERIODS_SEC: [f32; 3] = [120.0, -70.0, 90.0];
+/// Where `phase_sec` starts over: a whole number of every period above, so nothing jumps.
+/// (Also within 1.2 s of a whole number of the D2D aurora's `200π` loops.)
+pub const PHASE_LOOP_SEC: f64 = 471_240.0;
 
 /// Vertex format for the `33x33` procedural pinch mesh.
 #[repr(C)]
@@ -83,6 +91,8 @@ pub struct AudioBandShaper {
     history: [[f32; 4]; 3],
     smoothed: [f32; 3],
     shaped: [f32; 3],
+    /// Time not yet covered by a [`Self::STEP_SEC`] step.
+    pending_sec: f32,
 }
 
 impl Default for AudioBandShaper {
@@ -96,12 +106,16 @@ impl AudioBandShaper {
     const ATTACK: f32 = 0.35;
     const DECAY: f32 = 0.08;
     const PARAMS: [(f32, f32); 3] = [(0.22, 2.0), (0.28, 2.4), (0.34, 2.8)];
+    /// Interval the FIR and the attack/decay factors are tuned for.
+    pub const STEP_SEC: f32 = 1.0 / 30.0;
+    const MAX_CATCH_UP_STEPS: f32 = 4.0;
 
     pub const fn new() -> Self {
         Self {
             history: [[0.0; 4]; 3],
             smoothed: [0.0; 3],
             shaped: [0.0; 3],
+            pending_sec: 0.0,
         }
     }
 
@@ -109,6 +123,20 @@ impl AudioBandShaper {
         self.history = [[0.0; 4]; 3];
         self.smoothed = [0.0; 3];
         self.shaped = [0.0; 3];
+        self.pending_sec = 0.0;
+    }
+
+    /// Runs as many fixed steps as `dt_sec` covers, so the response takes the same time whether
+    /// the backdrop is drawn 20 or 240 times a second.
+    pub fn advance(&mut self, raw_bands: [f32; 3], dt_sec: f32) -> [f32; 3] {
+        self.pending_sec = (self.pending_sec + dt_sec.max(0.0))
+            .min(Self::STEP_SEC * Self::MAX_CATCH_UP_STEPS);
+        // The slack keeps one step per frame when frames land a touch under the step length.
+        while self.pending_sec >= Self::STEP_SEC * 0.9 {
+            self.pending_sec -= Self::STEP_SEC;
+            self.push(raw_bands);
+        }
+        self.shaped
     }
 
     #[inline]
@@ -618,6 +646,83 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 }
 "#;
 
+struct ShaderDef {
+    cache_key: &'static str,
+    source: &'static str,
+    name_nul: &'static [u8],
+    is_vertex: bool,
+}
+
+impl ShaderDef {
+    fn target_nul(&self, profile: ShaderProfile) -> &'static [u8] {
+        if self.is_vertex {
+            profile.vs_target_nul()
+        } else {
+            profile.ps_target_nul()
+        }
+    }
+}
+
+const SHADERS: [ShaderDef; 6] = [
+    ShaderDef {
+        cache_key: "lyrics_backdrop_rot_vs_v1",
+        source: HLSL_ROTATION_VS,
+        name_nul: b"lyrics_backdrop_rot_vs\0",
+        is_vertex: true,
+    },
+    ShaderDef {
+        cache_key: "lyrics_backdrop_rot_ps_v1",
+        source: HLSL_ROTATION_PS,
+        name_nul: b"lyrics_backdrop_rot_ps\0",
+        is_vertex: false,
+    },
+    ShaderDef {
+        cache_key: "lyrics_backdrop_fs_vs_v1",
+        source: HLSL_FULLSCREEN_VS,
+        name_nul: b"lyrics_backdrop_fs_vs\0",
+        is_vertex: true,
+    },
+    ShaderDef {
+        cache_key: "lyrics_backdrop_blur_ps_v1",
+        source: HLSL_BLUR_PS,
+        name_nul: b"lyrics_backdrop_blur_ps\0",
+        is_vertex: false,
+    },
+    ShaderDef {
+        cache_key: "lyrics_backdrop_mesh_vs_v1",
+        source: HLSL_MESH_VS,
+        name_nul: b"lyrics_backdrop_mesh_vs\0",
+        is_vertex: true,
+    },
+    ShaderDef {
+        cache_key: "lyrics_backdrop_mesh_ps_v2",
+        source: HLSL_MESH_PS,
+        name_nul: b"lyrics_backdrop_mesh_ps\0",
+        is_vertex: false,
+    },
+];
+
+/// Fills the shader cache on a background thread, once per process, so that opening the lyrics
+/// page for the first time does not compile six shaders inside a frame.
+pub fn prewarm_shaders(feature_level: D3D_FEATURE_LEVEL) {
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    if REQUESTED.load(Ordering::Relaxed)
+        || REQUESTED.swap(true, Ordering::Relaxed)
+        || !ShaderProfile::supports_sm4(feature_level)
+    {
+        return;
+    }
+    let profile = ShaderProfile::for_feature_level(feature_level);
+    spawn_background_prewarm(
+        SHADERS
+            .iter()
+            .map(|sh| {
+                (sh.cache_key, sh.source.to_string(), sh.name_nul, sh.target_nul(profile))
+            })
+            .collect(),
+    );
+}
+
 struct BlurSlot {
     _tex: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
@@ -640,6 +745,8 @@ pub struct LyricsBackdropGpu {
     input_layout_mesh: ID3D11InputLayout,
     blend_alpha: ID3D11BlendState,
     blend_replace: ID3D11BlendState,
+    /// `dst = src * factor + dst * (1 - factor)`.
+    blend_mix: ID3D11BlendState,
     rast_none: ID3D11RasterizerState,
     sampler_clamp: ID3D11SamplerState,
     // Constant & geometry buffers
@@ -669,6 +776,10 @@ pub struct LyricsBackdropGpu {
     active_preset: usize,
     pinch_entered_at: Option<Instant>,
     audio_shaper: AudioBandShaper,
+    audio_stepped_at: Option<Instant>,
+    /// Exposure (`bright_t`) of the final pass: last drawn, and at the start of the crossfade.
+    bright_shown: f32,
+    bright_from: f32,
 }
 
 impl LyricsBackdropGpu {
@@ -799,6 +910,23 @@ impl LyricsBackdropGpu {
                 .CreateBlendState(&blend_rep_desc, Some(&mut br_opt))
                 .map_err(|e| format!("CreateBlendState(replace) hr=0x{:08X}: {e}", e.code().0 as u32))?;
             let blend_replace = br_opt.ok_or_else(|| "blend_replace null".to_string())?;
+
+            let mut blend_mix_desc = D3D11_BLEND_DESC::default();
+            blend_mix_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_BLEND_FACTOR,
+                DestBlend: D3D11_BLEND_INV_BLEND_FACTOR,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_BLEND_FACTOR,
+                DestBlendAlpha: D3D11_BLEND_INV_BLEND_FACTOR,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut bm_opt: Option<ID3D11BlendState> = None;
+            device
+                .CreateBlendState(&blend_mix_desc, Some(&mut bm_opt))
+                .map_err(|e| format!("CreateBlendState(mix) hr=0x{:08X}: {e}", e.code().0 as u32))?;
+            let blend_mix = bm_opt.ok_or_else(|| "blend_mix null".to_string())?;
 
             let rast_desc = D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID,
@@ -958,6 +1086,7 @@ impl LyricsBackdropGpu {
                 input_layout_mesh,
                 blend_alpha,
                 blend_replace,
+                blend_mix,
                 rast_none,
                 sampler_clamp,
                 cb_rot,
@@ -983,6 +1112,9 @@ impl LyricsBackdropGpu {
                 active_preset: 0,
                 pinch_entered_at: None,
                 audio_shaper: AudioBandShaper::new(),
+                audio_stepped_at: None,
+                bright_shown: 0.0,
+                bright_from: 0.0,
             })
         }
     }
@@ -992,44 +1124,18 @@ impl LyricsBackdropGpu {
         primary: ShaderProfile,
     ) -> Result<(ShaderProfile, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), String> {
         let try_profile = |p: ShaderProfile| {
-            let vs_t = p.vs_target_nul();
-            let ps_t = p.ps_target_nul();
-            let vs_rot = get_or_compile_hlsl(
-                &p.scoped_cache_key("lyrics_backdrop_rot_vs_v1"),
-                HLSL_ROTATION_VS,
-                b"lyrics_backdrop_rot_vs\0",
-                vs_t,
-            )?;
-            let ps_rot = get_or_compile_hlsl(
-                &p.scoped_cache_key("lyrics_backdrop_rot_ps_v1"),
-                HLSL_ROTATION_PS,
-                b"lyrics_backdrop_rot_ps\0",
-                ps_t,
-            )?;
-            let vs_fs = get_or_compile_hlsl(
-                &p.scoped_cache_key("lyrics_backdrop_fs_vs_v1"),
-                HLSL_FULLSCREEN_VS,
-                b"lyrics_backdrop_fs_vs\0",
-                vs_t,
-            )?;
-            let ps_blur = get_or_compile_hlsl(
-                &p.scoped_cache_key("lyrics_backdrop_blur_ps_v1"),
-                HLSL_BLUR_PS,
-                b"lyrics_backdrop_blur_ps\0",
-                ps_t,
-            )?;
-            let vs_mesh = get_or_compile_hlsl(
-                &p.scoped_cache_key("lyrics_backdrop_mesh_vs_v1"),
-                HLSL_MESH_VS,
-                b"lyrics_backdrop_mesh_vs\0",
-                vs_t,
-            )?;
-            let ps_mesh = get_or_compile_hlsl(
-                &p.scoped_cache_key("lyrics_backdrop_mesh_ps_v2"),
-                HLSL_MESH_PS,
-                b"lyrics_backdrop_mesh_ps\0",
-                ps_t,
-            )?;
+            let mut bytecode = Vec::with_capacity(SHADERS.len());
+            for sh in &SHADERS {
+                bytecode.push(get_or_compile_hlsl(
+                    &p.scoped_cache_key(sh.cache_key),
+                    sh.source,
+                    sh.name_nul,
+                    sh.target_nul(p),
+                )?);
+            }
+            let bytecode: [Vec<u8>; SHADERS.len()] =
+                bytecode.try_into().map_err(|_| "shader count".to_string())?;
+            let [vs_rot, ps_rot, vs_fs, ps_blur, vs_mesh, ps_mesh] = bytecode;
             Ok::<_, String>((p, vs_rot, ps_rot, vs_fs, ps_blur, vs_mesh, ps_mesh))
         };
 
@@ -1097,12 +1203,32 @@ impl LyricsBackdropGpu {
         self.crossfade_started = None;
     }
 
+    /// Makes the running crossfade `sec` seconds older.
+    #[cfg(test)]
+    pub fn age_crossfade(&mut self, sec: f32) {
+        self.crossfade_started = self
+            .crossfade_started
+            .and_then(|t| t.checked_sub(std::time::Duration::from_secs_f32(sec)));
+    }
+
     #[inline]
     pub fn is_crossfading(&self) -> bool {
         self.has_prev_slot
             && self
                 .crossfade_started
                 .is_some_and(|t| t.elapsed().as_secs_f32() < CROSSFADE_SEC)
+    }
+
+    /// Eased weight of the current cover over the previous one (`1.0` when not crossfading).
+    fn crossfade_t(&self) -> f32 {
+        if !self.has_prev_slot {
+            return 1.0;
+        }
+        let inv = 1.0
+            - self
+                .crossfade_started
+                .map_or(1.0, |t| (t.elapsed().as_secs_f32() / CROSSFADE_SEC).clamp(0.0, 1.0));
+        1.0 - inv * inv * inv
     }
 
     /// Chooses a fresh procedural pinch mesh preset (never identical to the previous one) and
@@ -1127,6 +1253,7 @@ impl LyricsBackdropGpu {
         self.output_tex = None;
         self.output_dims = (0, 0);
         self.audio_shaper.reset();
+        self.audio_stepped_at = None;
     }
 
     unsafe fn create_blur_slot(&self) -> Result<BlurSlot, String> {
@@ -1276,27 +1403,28 @@ impl LyricsBackdropGpu {
             }
 
             // Advance double-slot crossfade on cover artwork switch.
+            let mut fold_mix = None;
             if params.reduce_motion {
                 self.has_prev_slot = false;
                 self.crossfade_started = None;
             } else if params.cover_changed {
-                let had_cur = self.crossfade_started.is_some() || self.has_prev_slot;
-                if had_cur {
-                    self.cur_slot_idx = 1 - self.cur_slot_idx;
+                if self.crossfade_started.is_some() || self.has_prev_slot {
+                    let shown_t = self.crossfade_t();
+                    if self.has_prev_slot && shown_t < 0.999 {
+                        // Still blending from an earlier cover: keep what is on screen as the
+                        // outgoing image, or the half-faded cover would jump to full strength.
+                        fold_mix = Some(shown_t);
+                    } else {
+                        self.cur_slot_idx = 1 - self.cur_slot_idx;
+                    }
                     self.has_prev_slot = true;
+                    self.bright_from = self.bright_shown;
                 }
                 self.crossfade_started = Some(Instant::now());
             } else if self.crossfade_started.is_none() {
                 self.crossfade_started = Some(Instant::now());
             }
-            let raw_cf = if self.has_prev_slot {
-                self.crossfade_started
-                    .map_or(1.0, |t| (t.elapsed().as_secs_f32() / CROSSFADE_SEC).clamp(0.0, 1.0))
-            } else {
-                1.0
-            };
-            let inv_cf = 1.0 - raw_cf;
-            let crossfade_t = 1.0 - inv_cf * inv_cf * inv_cf;
+            let crossfade_t = self.crossfade_t();
             if crossfade_t >= 0.999 && self.has_prev_slot {
                 self.has_prev_slot = false;
                 self.crossfade_started = None;
@@ -1304,12 +1432,25 @@ impl LyricsBackdropGpu {
 
             let bands = if params.reduce_motion {
                 self.audio_shaper.reset();
+                self.audio_stepped_at = None;
                 [0.0; 3]
             } else {
-                self.audio_shaper.push(params.audio_bands)
+                let now = Instant::now();
+                let dt = self
+                    .audio_stepped_at
+                    .replace(now)
+                    .map_or(AudioBandShaper::STEP_SEC, |t| (now - t).as_secs_f32());
+                self.audio_shaper.advance(params.audio_bands, dt)
             };
             let (bass_s, mid_s, high_s) = (bands[0], bands[1], bands[2]);
             let bright_t = params.bright_t.clamp(0.0, 1.0);
+            // The final pass grades both covers at once, so its exposure moves with the crossfade.
+            let bright_out = if self.has_prev_slot {
+                self.bright_from + (bright_t - self.bright_from) * crossfade_t
+            } else {
+                bright_t
+            };
+            self.bright_shown = bright_out;
             let is_light = params.is_light;
             let phase = params.phase_sec;
 
@@ -1366,6 +1507,28 @@ impl LyricsBackdropGpu {
                 MaxDepth: 1.0,
             };
 
+            if let Some(mix) = fold_mix {
+                let copy_cb = BlurCB {
+                    dir_center: [0.0, 0.0, 1.0, 0.0],
+                    taps: [[0.0; 4]; BLUR_LINEAR_PAIRS / 2],
+                };
+                self.write_cb(&self.cb_blur, &copy_cb);
+                self.ctx
+                    .OMSetRenderTargets(Some(&[Some(prev_slot.rtv.clone())]), None);
+                self.ctx
+                    .OMSetBlendState(&self.blend_mix, Some(&[mix; 4]), 0xFFFF_FFFF);
+                self.ctx.RSSetViewports(Some(&[blur_vp]));
+                self.ctx.IASetInputLayout(None::<&ID3D11InputLayout>);
+                self.ctx.VSSetShader(&self.vs_fs, None);
+                self.ctx.PSSetShader(&self.ps_blur, None);
+                self.ctx
+                    .PSSetConstantBuffers(0, Some(&[Some(self.cb_blur.clone())]));
+                self.ctx
+                    .PSSetShaderResources(0, Some(&[Some(cur_slot.srv.clone())]));
+                self.ctx.Draw(3, 0);
+                self.ctx.PSSetShaderResources(0, Some(&[None]));
+            }
+
             // ------------------------------------------------------------------
             // Pass 1: 3-instance rotated/offset/scaled cover composition (RGBA16F)
             // ------------------------------------------------------------------
@@ -1387,9 +1550,9 @@ impl LyricsBackdropGpu {
 
             let instances: [(f32, f32, f32, f32, f32, f32); 3] = [
                 // (scale, offset_x, offset_y, period_sec, alpha_weight, feathered)
-                (1.42, 0.0, 0.0, 120.0, 1.0, 0.0),
-                (0.78, -0.25, 0.15, -70.0, 0.74, 1.0),
-                (0.78, 0.58, 0.55, 90.0, 0.70, 1.0),
+                (1.42, 0.0, 0.0, ROTATION_PERIODS_SEC[0], 1.0, 0.0),
+                (0.78, -0.25, 0.15, ROTATION_PERIODS_SEC[1], 0.74, 1.0),
+                (0.78, 0.58, 0.55, ROTATION_PERIODS_SEC[2], 0.70, 1.0),
             ];
             let base_scrim = if is_light {
                 0.32 + bright_t * 0.14
@@ -1475,11 +1638,11 @@ impl LyricsBackdropGpu {
             let lift = if is_light {
                 0.10
             } else {
-                0.050 * (1.0 - 0.78 * bright_t)
+                0.050 * (1.0 - 0.78 * bright_out)
             };
-            let ceiling_luma = 1.0 - 0.48 * bright_t; // dark mode pure-white art capped ~0.52
+            let ceiling_luma = 1.0 - 0.48 * bright_out; // dark mode pure-white art capped ~0.52
             let mesh_cb = MeshCB {
-                params0: [warp_mix, crossfade_t, lift, bright_t],
+                params0: [warp_mix, crossfade_t, lift, bright_out],
                 params1: [if is_light { 1.0 } else { 0.0 }, ceiling_luma, 0.0, 0.0],
             };
 
@@ -1536,6 +1699,54 @@ mod tests {
         assert!(after_1_drop[0] < peak[0] && after_1_drop[0] > peak[0] * 0.4);
         shaper.reset();
         assert_eq!(shaper.current(), [0.0; 3]);
+    }
+
+    #[test]
+    fn audio_response_does_not_depend_on_the_frame_rate() {
+        let run = |fps: f32| {
+            let mut shaper = AudioBandShaper::new();
+            for _ in 0..(fps * 0.5) as u32 {
+                shaper.advance([0.9; 3], 1.0 / fps);
+            }
+            let loud = shaper.current();
+            for _ in 0..(fps * 0.3) as u32 {
+                shaper.advance([0.0; 3], 1.0 / fps);
+            }
+            [loud, shaper.current()]
+        };
+        let base = run(30.0);
+        assert!(base[1][0] < base[0][0] * 0.8 && base[1][0] > 0.0, "{base:?}");
+        for fps in [60.0, 120.0, 144.0, 240.0] {
+            let got = run(fps);
+            for i in 0..2 {
+                for b in 0..3 {
+                    assert!(
+                        (got[i][b] - base[i][b]).abs() < 0.12,
+                        "fps={fps} got={got:?} base={base:?}"
+                    );
+                }
+            }
+        }
+        // A frame just under the step length still steps.
+        let mut shaper = AudioBandShaper::new();
+        for _ in 0..10 {
+            shaper.advance([0.9; 3], 0.0332);
+        }
+        let mut pushed = AudioBandShaper::new();
+        for _ in 0..10 {
+            pushed.push([0.9; 3]);
+        }
+        assert_eq!(shaper.current(), pushed.current());
+    }
+
+    #[test]
+    fn phase_loop_is_seamless() {
+        for period in ROTATION_PERIODS_SEC.into_iter().chain([PINCH_BREATH_PERIOD_SEC]) {
+            assert_eq!(PHASE_LOOP_SEC % f64::from(period), 0.0, "period {period}");
+        }
+        let d2d_loop = 200.0 * std::f64::consts::PI;
+        let off = PHASE_LOOP_SEC % d2d_loop;
+        assert!(off.min(d2d_loop - off) < 1.2, "off={off}");
     }
 
     #[test]

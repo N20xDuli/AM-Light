@@ -1689,10 +1689,16 @@ impl D2DRenderer {
     /// Live zero-restart switch between the high-precision FP16 + TPDF dither aurora pipeline
     /// and the lightweight legacy 320x320 BGRA8 pipeline (zero per-frame effect chain).
     pub fn set_lyrics_aurora_pipeline(&mut self, mode: LyricsAuroraPipeline) {
+        if mode == LyricsAuroraPipeline::HighPrecision {
+            crate::lyrics_backdrop_gpu::prewarm_shaders(self.d3d_feature_level);
+        }
         if self.lyrics_aurora_pipeline == mode {
             return;
         }
         self.lyrics_aurora_pipeline = mode;
+        if let Some(ref mut gpu) = self.lyrics_backdrop_gpu {
+            gpu.release_transient_surfaces();
+        }
         let use_fp16 = self.use_fp16_aurora();
         let prec = if use_fp16 {
             (D2D1_BUFFER_PRECISION_16BPC_FLOAT.0 as u32).to_le_bytes()
