@@ -6355,6 +6355,36 @@ pub fn stop_and_clear() {
     let _ = stop_and_clear_timed(PLAYER_STOP_TIMEOUT);
 }
 
+/// Gives up the queue after another player took over in transition `gen`, which has already
+/// silenced this one. `false` when something was started here since then, which stays.
+pub fn clear_after_handover(gen: u64) -> bool {
+    let (worker, proxy, snap_rev, q_rev) = {
+        let Ok(mut g) = PLAYER
+            .recover_poisoned_timeout(PLAYER_LOCK_TIMEOUT, "native_player::clear_after_handover")
+        else {
+            return false;
+        };
+        let next_gen = gen + 1;
+        if PLAY_SESSION_GEN
+            .compare_exchange(gen, next_gen, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        set_playback_rate(1.0);
+        clear_bili_video_startup_hold();
+        publish_live_audio_clock(next_gen, false, false, false, 0.0, None, 0);
+        clear_player_fields_locked(&mut g)
+    };
+    publish_ui_snapshot(snap_rev, &SmtcState::default());
+    publish_ui_queue(q_rev, false, Vec::new(), 0);
+    notify_player_worker();
+    retire_worker_join_async(worker);
+    retire_worker_join_async(proxy);
+    wake_ui();
+    true
+}
+
 pub fn start_playback_file(
     backend_tag: &str,
     tracks: Option<(Vec<AgentTrackInput>, usize)>,
@@ -13984,6 +14014,24 @@ mod tests {
         mark_transition_failed(gen);
         let _ = control("next", None).unwrap();
         assert_eq!(seen.lock().unwrap().last().unwrap().1, "ne:b");
+    }
+
+    #[test]
+    fn a_late_handover_does_not_clear_the_song_started_since() {
+        let _guard = PlaybackTestGuard;
+        let _seen = record_dispatches();
+        seed_live_queue(&["ne:old"], 0);
+        let handed_over = begin_track_transition_gen();
+        let list = [mk_play_test_track("ne:new")];
+        let (_, live) = begin_track_transition_with_queue("netease", &list, 0);
+        assert!(!clear_after_handover(handed_over));
+        assert_eq!(live, Some(0));
+        assert!(is_active());
+        assert_eq!(get_queue_tracks()[0].id, "ne:new");
+
+        assert!(clear_after_handover(begin_track_transition_gen()));
+        assert!(!is_active());
+        assert!(get_queue_tracks().is_empty());
     }
 
     #[test]

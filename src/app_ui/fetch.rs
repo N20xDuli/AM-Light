@@ -701,14 +701,16 @@ impl AppUi {
     /// NetEase, QQ Music, Local/NAS, Bilibili, Spotify, or External SMTC.
     pub(in crate::app_ui) fn stop_other_playback_engines(&mut self, keep: PlaybackBackend) {
         if !keep.uses_native_stream_player() && native_player::is_active() {
-            let _ = native_player::begin_track_transition_gen();
-            self.rt.spawn(async {
-                let _ = tokio::task::spawn_blocking(|| {
+            let gen = native_player::begin_track_transition_gen();
+            self.rt.spawn_blocking(move || {
+                // A Next pressed just before may have reached the player only now.
+                if !native_player::clear_after_handover(gen)
+                    && !get_active_playing_backend().uses_native_stream_player()
+                {
                     let _ = native_player::stop_and_clear_timed(
                         std::time::Duration::from_millis(400),
                     );
-                })
-                .await;
+                }
             });
         }
         if keep != PlaybackBackend::NetEase && self.listen_together.in_room {
