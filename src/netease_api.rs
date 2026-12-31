@@ -2661,20 +2661,10 @@ pub async fn fetch_station_tracks(station_id: &str, cookie: Option<&str>) -> Res
     }
     if station_id == "heartbeat" {
         if let Some(ck) = cookie.map(normalize_netease_cookie).filter(|s| has_music_u_cookie(s)) {
-            if let Ok(acct) = verify_account(&ck).await {
-                if acct.logged_in && acct.uid > 0 {
-                    if let Ok(pls) = fetch_user_playlists_categorized(acct.uid, &ck).await {
-                        if let Some(liked) = pls.liked {
-                            if let Ok(det) = fetch_container_detail("ne-playlist", &liked.id, &liked.title, Some(&ck)).await {
-                                if let Some(seed) = det.tracks.first() {
-                                    let tracks = fetch_heartbeat_tracks(&seed.id, &liked.id, None, &ck).await?;
-                                    if !tracks.is_empty() {
-                                        return Ok(tracks);
-                                    }
-                                }
-                            }
-                        }
-                    }
+            if let Ok(Some((liked, Some(seed)))) = fetch_user_liked_playlist_seed(0, &ck).await {
+                let tracks = fetch_heartbeat_tracks(&seed, &liked, None, &ck).await?;
+                if !tracks.is_empty() {
+                    return Ok(tracks);
                 }
             }
         }
