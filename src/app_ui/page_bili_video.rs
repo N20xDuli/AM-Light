@@ -2285,6 +2285,26 @@ impl AppUi {
         }
     }
 
+    /// Whether the sound is held until the picture is ready.
+    fn bili_video_holds_sound(&self) -> bool {
+        self.bili_video_stage.open
+            && (self.bili_video_stage.awaiting_startup_video_ready
+                || self.bili_video_stage.awaiting_seek_video_ready)
+    }
+
+    /// Drawing the stage is what ends a wait for the picture. Out of sight nothing is drawn, so
+    /// the next video of a queue would stay silent until the window is back.
+    pub(in crate::app_ui) fn step_hidden_bili_video(&mut self) {
+        if self.is_window_minimized && self.bili_video_holds_sound() {
+            self.sync_bili_video_stage_track_and_clock(false);
+        }
+    }
+
+    /// Milliseconds until [`Self::step_hidden_bili_video`] should look again.
+    pub fn hidden_video_wake_ms(&self) -> Option<u32> {
+        self.bili_video_holds_sound().then_some(100)
+    }
+
     /// Keeps the Bilibili video decoder strictly synchronized with the master audio clock and
     /// automatically switches or shuts down when the underlying playing track changes.
     pub(in crate::app_ui) fn sync_bili_video_stage_track_and_clock(&mut self, seeked: bool) {
@@ -2350,7 +2370,8 @@ impl AppUi {
             let video_ready = if self.wake_hwnd != 0 {
                 base_video_ready
                     && has_frame
-                    && (active_sid == 0
+                    && (self.is_window_minimized
+                        || active_sid == 0
                         || self.bili_video_stage.presented_frame_session_id == active_sid)
             } else {
                 base_video_ready

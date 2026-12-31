@@ -1021,6 +1021,7 @@ pub struct BiliVideoEngine {
     signals: Arc<VideoAtomicSignals>,
     wake_hwnd: Arc<AtomicUsize>,
     startup_hold: Arc<AtomicBool>,
+    hidden: Arc<AtomicBool>,
     preloader: Arc<BiliPortraitPreloader>,
     worker_started: AtomicBool,
     session_counter: AtomicU64,
@@ -1045,6 +1046,7 @@ impl BiliVideoEngine {
             signals,
             wake_hwnd: Arc::new(AtomicUsize::new(0)),
             startup_hold: Arc::new(AtomicBool::new(false)),
+            hidden: Arc::new(AtomicBool::new(false)),
             preloader: Arc::new(BiliPortraitPreloader::new()),
             worker_started: AtomicBool::new(false),
             session_counter: AtomicU64::new(0),
@@ -1071,6 +1073,16 @@ impl BiliVideoEngine {
                 }
                 self.shared.1.notify_all();
             }
+        }
+    }
+
+    /// While the window is out of sight the decoder rests on its last frame; coming back it catches
+    /// up with the sound the way it does after a seek.
+    pub fn set_hidden(&self, hidden: bool) {
+        if self.hidden.swap(hidden, Ordering::AcqRel) != hidden {
+            // Taken so the worker is either before its check or already waiting.
+            let _st = self.shared.0.lock();
+            self.shared.1.notify_all();
         }
     }
 
@@ -1458,12 +1470,20 @@ impl BiliVideoEngine {
         let shared = Arc::clone(&self.shared);
         let wake_hwnd = Arc::clone(&self.wake_hwnd);
         let startup_hold = Arc::clone(&self.startup_hold);
+        let hidden = Arc::clone(&self.hidden);
         let frame_seq = Arc::clone(&self.frame_seq_counter);
         let inflight = Arc::clone(&self.inflight_download);
         let spawn_res = std::thread::Builder::new()
             .name("am-bili-video".to_string())
             .spawn(move || {
-                video_decoder_worker_loop(shared, wake_hwnd, startup_hold, frame_seq, inflight)
+                video_decoder_worker_loop(
+                    shared,
+                    wake_hwnd,
+                    startup_hold,
+                    hidden,
+                    frame_seq,
+                    inflight,
+                )
             });
         if spawn_res.is_err() {
             self.worker_started.store(false, Ordering::Release);
@@ -7537,6 +7557,7 @@ fn video_decoder_worker_loop(
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
     wake_hwnd: Arc<AtomicUsize>,
     startup_hold: Arc<AtomicBool>,
+    hidden: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU64>,
     inflight_download: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 ) {
@@ -7597,14 +7618,16 @@ fn video_decoder_worker_loop(
                         || slot.dxva_generation != guard.clock.dxva_generation
                         || slot.hw_requested != guard.clock.hw_accel_enabled
                 });
-                let paused_with_frame = !effective_playing_now
+                let is_hidden = hidden.load(Ordering::Acquire);
+                let resting_with_frame = (is_hidden || !effective_playing_now)
                     && guard.latest_frame.is_some()
                     && guard.clock.seek_epoch == last_seek_epoch
                     && active_slot.as_ref().is_some_and(|slot| slot.catch_up.is_none())
                     && !config_changed;
-                if paused_with_frame {
+                if resting_with_frame {
                     was_playing = false;
-                    let next_guard = if !held_startup
+                    let next_guard = if !is_hidden
+                        && !held_startup
                         && live_now.active
                         && guard.clock.is_playing
                         && !live_now.is_playing

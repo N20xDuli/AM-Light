@@ -5840,11 +5840,13 @@ impl AppUi {
     pub fn pause_motion_art_for_minimize(&mut self) {
         self.is_window_minimized = true;
         self.motion_art.set_global_enabled(false);
+        self.bili_video_engine.set_hidden(true);
         self.update_viz_subscription();
     }
 
     pub fn resume_from_minimize(&mut self) {
         self.is_window_minimized = false;
+        self.bili_video_engine.set_hidden(false);
         self.motion_art.set_global_enabled(
             self.effective_home_motion_enabled() || self.effective_lyrics_motion_enabled(),
         );

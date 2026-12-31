@@ -155,6 +155,7 @@ impl AppUi {
             self.set_banner(notice.to_string(), false);
             changed = true;
         }
+        self.step_hidden_bili_video();
         self.save_queue_if_due();
         if self.netease_personal_fm_active {
             self.maybe_refill_netease_personal_fm();

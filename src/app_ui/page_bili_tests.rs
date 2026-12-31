@@ -844,6 +844,27 @@ fn bili_shortcuts_and_long_press_speed_boost() {
 }
 
 #[test]
+fn bili_startup_wait_ends_while_the_window_is_out_of_sight() {
+    let mut ui = AppUi::new(0);
+    open_stage(&mut ui, 1000);
+    ui.bili_video_engine.stop();
+    ui.smtc.status = "Playing".to_string();
+    ui.arm_bili_video_startup_wait();
+    ui.bili_video_engine
+        .inject_test_frame(320, 180, synthetic_video_frame_bgra(320, 180, 0));
+
+    ui.step_hidden_bili_video();
+    assert!(ui.bili_video_stage.awaiting_startup_video_ready, "a visible stage waits for its draw");
+
+    ui.pause_motion_art_for_minimize();
+    assert!(ui.hidden_video_wake_ms().is_some());
+    ui.step_hidden_bili_video();
+    assert!(!ui.bili_video_stage.awaiting_startup_video_ready);
+    assert_eq!(ui.smtc.status, "Playing");
+    assert_eq!(ui.hidden_video_wake_ms(), None);
+}
+
+#[test]
 fn bili_av_startup_sync_gate_and_up_page_close() {
     let mut ui = AppUi::new(0);
     open_stage(&mut ui, 1000);
