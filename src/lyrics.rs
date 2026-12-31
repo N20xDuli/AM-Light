@@ -8771,6 +8771,10 @@ pub fn is_effectively_instrumental_or_empty(lyrics: Option<&ParsedLyrics>) -> bo
             credit_lines += 1;
         } else {
             vocal_lines += 1;
+            // Enough to sing, whatever the other lines are. This is asked for every frame.
+            if vocal_lines > 2 {
+                return false;
+            }
         }
         if let Some(ref tr) = line.translation {
             if is_instrumental_marker_line(tr) {
