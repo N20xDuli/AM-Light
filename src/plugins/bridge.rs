@@ -586,6 +586,19 @@ pub fn shutdown_rpc_plugins() {
     }
 }
 
+/// Ends the process of a subprocess plugin whose files are about to be replaced or removed. It
+/// starts again on its next call, unless `forget` keeps it away until the next runtime sync.
+pub(crate) fn stop_plugin_process(plugin_id: &str, forget: bool) {
+    let Some(mgr) = Lazy::get(&GLOBAL_RPC_MANAGER) else {
+        return;
+    };
+    if forget {
+        let _ = mgr.remove(plugin_id);
+    } else if let Some(client) = mgr.get(plugin_id) {
+        client.shutdown();
+    }
+}
+
 fn record_plugin_outcome(plugin_id: &str, res: Result<(), &str>, use_global_reg: bool) {
     if !use_global_reg {
         return;
