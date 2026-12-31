@@ -3551,6 +3551,9 @@ impl AppUi {
                                         }
                                     }
                                     Err(e) => {
+                                        // Only the answer may have been lost: look again before
+                                        // the next try, or the song ends up in the list twice.
+                                        playlist_members_cache.remove(pid);
                                         failed_pl_err = Some(format!("无法添加到“{pname}”：{e}"));
                                     }
                                 }
