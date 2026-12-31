@@ -337,7 +337,7 @@ impl AppUi {
         }
         match action.to_ascii_lowercase().as_str() {
             "play" => self.start_pending_hybrid_song(at),
-            "prev" if self.smtc.position_sec > 4.0 => self.start_pending_hybrid_song(0.0),
+            "prev" if self.smtc.position_sec > native_player::PREVIOUS_RESTARTS_AFTER_SEC => self.start_pending_hybrid_song(0.0),
             "seek" => {
                 let to = seek_sec.unwrap_or(0.0).max(0.0);
                 self.pending_hybrid_start = Some(to);
