@@ -10851,6 +10851,11 @@ pub fn build_dash_video_streams(
             urls,
         })
         .collect();
+    // HDR, Dolby Vision and HDR Vivid come out grey or green on the SDR path that draws the video.
+    let is_hdr = |s: &BiliDashVideoStream| matches!(s.qn, 125 | 126 | 129);
+    if !streams.iter().all(is_hdr) {
+        streams.retain(|s| !is_hdr(s));
+    }
     let codec_rank = |c: BiliVideoCodec| match c {
         BiliVideoCodec::Av1 => 3u8,
         BiliVideoCodec::Hevc => 2u8,
@@ -11439,6 +11444,29 @@ mod tests {
             qr_l.width(),
             qr_m.width()
         );
+    }
+
+    #[test]
+    fn dash_streams_leave_out_hdr_while_there_is_another_picture() {
+        let cand = |id: u32, h: u32| {
+            json!({
+                "id": id, "baseUrl": format!("https://cn-sh-a.bilivideo.com/{id}.m4s"),
+                "codecid": 12, "codecs": "hev1.1.6.L150.90", "bandwidth": 9_000_000,
+                "width": h * 16 / 9, "height": h, "frameRate": "30"
+            })
+        };
+        let qns = |video: Value| -> Vec<u32> {
+            let cands = extract_dash_video_candidates(&json!({"data": {"dash": {"video": video}}}));
+            build_dash_video_streams(&cands, BilibiliCdnPref::Auto)
+                .iter()
+                .map(|s| s.qn)
+                .collect()
+        };
+        assert_eq!(
+            qns(json!([cand(126, 2160), cand(125, 2160), cand(120, 2160), cand(80, 1080)])),
+            [120, 80]
+        );
+        assert_eq!(qns(json!([cand(125, 2160)])), [125]);
     }
 
     #[test]
