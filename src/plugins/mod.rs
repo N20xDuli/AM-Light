@@ -51,9 +51,12 @@ pub use super::secret_store::{
     protect_secret_for_plugin, unprotect_secret_for_plugin, PluginConfigStore, SecretStore,
 };
 
-use crate::plugins::discovery::{is_reparse_point, move_plugin_aside, plugin_tree_digest};
+use crate::plugins::discovery::{
+    finish_interrupted_changes, is_reparse_point, move_plugin_aside, plugin_tree_digest,
+    REMOVED_PREFIX,
+};
 use crate::plugins::secret_store::{
-    atomic_write_bytes, ensure_not_prod_appdata_in_sandbox, read_bounded_utf8_file,
+    atomic_write_bytes, ensure_not_prod_appdata_in_sandbox, read_json_for_edit,
 };
 use crate::sync_guard::TrackedMutex;
 use once_cell::sync::Lazy;
@@ -572,12 +575,9 @@ impl PluginRegistry {
         secrets_path: PathBuf,
         lock_name: &'static str,
     ) -> Self {
-        let state = read_bounded_utf8_file(&state_path, MAX_STATE_BYTES)
-            .ok()
-            .and_then(|s| {
-                serde_json::from_str::<PersistedPluginState>(s.trim_start_matches('\u{feff}')).ok()
-            })
-            .unwrap_or_default();
+        let state: PersistedPluginState =
+            read_json_for_edit(&state_path, MAX_STATE_BYTES).unwrap_or_default();
+        finish_interrupted_changes(&plugins_dir);
         let discovered = scan_plugins_dir(&plugins_dir)
             .into_iter()
             .map(|p| (p.id.clone(), p))
@@ -917,7 +917,7 @@ impl PluginRegistry {
             return Err(format!("plugin path escapes plugins root: {}", pid.as_str()));
         }
 
-        let aside = move_plugin_aside(&self.plugins_dir, pid.as_str())?;
+        let aside = move_plugin_aside(&self.plugins_dir, pid.as_str(), REMOVED_PREFIX)?;
         let _ = std::fs::remove_dir_all(aside);
 
         let prev_state = guard.state.clone();
