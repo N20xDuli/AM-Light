@@ -4773,13 +4773,10 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         let mut has_word = false;
 
         let tag_caps: Vec<_> = INLINE_LRC_TAG_RE.captures_iter(raw_txt).collect();
-        // A line without an end of its own is sung until the next one, unless what is left after
-        // the 4 seconds is long enough for a break.
-        if tag_caps.is_empty()
-            && clear_bound.is_none()
-            && next_line_start - start_sec < 4.0 + LyricsAnimator::INTERLUDE_MIN_SEC
-        {
-            end_sec = end_sec.max(next_line_start);
+        // A line is sung until the next one or an empty one, unless what is left after the
+        // 4 seconds is long enough for a break.
+        if tag_caps.is_empty() && next_start - start_sec < 4.0 + LyricsAnimator::INTERLUDE_MIN_SEC {
+            end_sec = end_sec.max(next_start);
         }
         if !tag_caps.is_empty() {
             let parse_inline_t = |raw_tag: &str| -> Option<f64> {
@@ -10803,8 +10800,11 @@ mod tests {
     fn a_slow_line_of_an_lrc_stays_lit_until_the_next_one() {
         let lrc = "[00:01.00]Slow\n[00:09.00]Slower\n[00:21.00]After a break";
         let parsed = parse_lrc_lyrics(lrc, None, "t").unwrap();
-        let ends: Vec<f64> = parsed.lines.iter().map(|l| l.end_sec).collect();
-        assert_eq!(ends, [9.0, 13.0, 25.0]);
+        let ends = |p: &ParsedLyrics| p.lines.iter().map(|l| l.end_sec).collect::<Vec<f64>>();
+        assert_eq!(ends(&parsed), [9.0, 13.0, 25.0]);
+        // An empty line tells where the one before it ends.
+        let marked = "[00:01.00]Slow\n[00:08.00]\n[00:20.00]Next\n[00:22.00]\n[00:40.00]Last";
+        assert_eq!(ends(&parse_lrc_lyrics(marked, None, "t").unwrap()), [8.0, 22.0, 44.0]);
         let mut anim = LyricsAnimator::default();
         anim.bind_lyrics("k", &parsed);
         for i in 0..50 {
