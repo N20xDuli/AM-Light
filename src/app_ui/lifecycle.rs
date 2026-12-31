@@ -5541,6 +5541,11 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn has_active_ui_motion_excluding_motion_fade(&self) -> bool {
+        self.ui_moves(true)
+    }
+
+    /// `video` tells whether a playing Bilibili video counts.
+    fn ui_moves(&self, video: bool) -> bool {
         if self.playback_loading
             || self.active_drag.is_some()
             || self.playlist_diff_anim.is_some()
@@ -5642,7 +5647,8 @@ impl AppUi {
             || self.has_active_listen_together_scroll()
             || self.comments_modal.is_animating()
             || self.bili_video_stage.is_animating(
-                self.smtc.status == "Playing"
+                video
+                    && self.smtc.status == "Playing"
                     && (self.bili_video_engine.is_active()
                         || (self.bili_video_stage.danmaku_enabled
                             && !self.bili_video_stage.danmaku_items.is_empty())),
@@ -5763,8 +5769,19 @@ impl AppUi {
                 self.settings.viz_custom_fps,
             );
         }
-        if self.has_active_ui_motion() {
+        // Without danmaku only the picture moves: each decoded frame wakes the window by itself, so
+        // the page is not redrawn at the full rate of a fast monitor for a 30 fps video. At 60 Hz
+        // there is little to save, and every refresh keeps a 60 fps video even.
+        let picture_leads = mon > 72
+            && self.bili_video_stage.open
+            && !self.bili_video_stage.danmaku_on_screen
+            && self.smtc.status == "Playing"
+            && self.bili_video_engine.has_frame();
+        if self.has_settling_motion_fade || self.ui_moves(!picture_leads) {
             return resolve_cap_sync_and_hz(FpsCap::VSync, mon, 120);
+        }
+        if picture_leads {
+            return (0, 30, Some(33_000_000));
         }
         if self.has_active_custom_bg_animation {
             let adap_hz = resolve_adaptive_60_72_hz(mon);

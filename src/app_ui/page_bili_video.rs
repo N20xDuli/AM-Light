@@ -163,6 +163,8 @@ pub struct BiliVideoStageState {
     pub danmaku_items: Vec<DanmakuItem>,
     pub danmaku_rev: u64,
     pub danmaku_cache: DanmakuTimelineCache,
+    /// Whether the last frame drew any danmaku.
+    pub danmaku_on_screen: bool,
     pub dm_clock_sec: f64,
     pub danmaku_loading: bool,
     pub danmaku_error: Option<String>,
@@ -330,6 +332,7 @@ impl Default for BiliVideoStageState {
             danmaku_items: Vec::new(),
             danmaku_rev: 0,
             danmaku_cache: DanmakuTimelineCache::default(),
+            danmaku_on_screen: false,
             dm_clock_sec: 0.0,
             danmaku_loading: false,
             danmaku_error: None,
@@ -3488,6 +3491,7 @@ impl AppUi {
         // Real-time Direct2D Danmaku Sprite-Batch Overlay clipped to `dm_clip_rect`.
         // Skipped inside `launch_frame` (`skip_danmaku == true`) so `SetTarget` never runs under
         // an active opacity layer.
+        self.bili_video_stage.danmaku_on_screen = false;
         if !skip_danmaku
             && self.bili_video_stage.danmaku_enabled
             && !self.bili_video_stage.danmaku_items.is_empty()
@@ -3514,6 +3518,7 @@ impl AppUi {
                 |txt, fs| r.measure_single_line_text_width(txt, fs, 700),
             );
             if !placed.is_empty() {
+                self.bili_video_stage.danmaku_on_screen = true;
                 r.draw_danmaku_batch(dm_clip_rect, placed);
             }
         }

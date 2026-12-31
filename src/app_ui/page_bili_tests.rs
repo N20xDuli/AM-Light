@@ -844,6 +844,31 @@ fn bili_shortcuts_and_long_press_speed_boost() {
 }
 
 #[test]
+fn bili_video_without_danmaku_is_paced_by_its_own_frames() {
+    let mut ui = AppUi::new(0);
+    ui.current_monitor_hz = 144;
+    open_stage(&mut ui, 1000);
+    ui.clear_bili_video_startup_wait();
+    ui.bili_video_stage.open_t = 1.0;
+    ui.bili_video_stage.hud_alpha = ui.bili_video_stage.hud_target;
+    ui.is_window_focused = true;
+    ui.theme_crossfade_pending_capture = false;
+    ui.theme_crossfade_t = 0.0;
+    ui.smtc.status = "Playing".to_string();
+    ui.bili_video_stage.danmaku_items = sample_dense_danmaku_48(1.0);
+    assert_eq!(ui.effective_frame_pacing().0, 1, "danmaku alone need every refresh");
+    ui.bili_video_engine
+        .inject_test_frame(320, 180, synthetic_video_frame_bgra(320, 180, 0));
+    assert_eq!(ui.effective_frame_pacing().1, 30);
+    assert!(ui.needs_continuous_animation());
+    ui.current_monitor_hz = 60;
+    assert_eq!(ui.effective_frame_pacing().0, 1);
+    ui.current_monitor_hz = 144;
+    ui.bili_video_stage.danmaku_on_screen = true;
+    assert_eq!(ui.effective_frame_pacing().0, 1);
+}
+
+#[test]
 fn bili_startup_wait_ends_while_the_window_is_out_of_sight() {
     let mut ui = AppUi::new(0);
     open_stage(&mut ui, 1000);
