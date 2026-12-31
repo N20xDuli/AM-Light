@@ -100,8 +100,9 @@ impl NetEaseInboxUiState {
     }
 
     /// Puts a message that was not sent back into the box it came from, unless a new one is there.
+    /// The box keeps its text while the list is shown.
     pub fn give_back_message(&mut self, peer_uid: u64, text: String) {
-        if self.is_open_thread(peer_uid) && self.composer_text.is_empty() {
+        if self.composer_peer == peer_uid && self.composer_text.is_empty() {
             self.composer_text = text;
         }
     }
@@ -959,8 +960,10 @@ mod tests {
         inbox.composer_text.clear();
         inbox.give_back_message(1, "for A".to_string());
         assert_eq!(inbox.composer_text, "");
+        inbox.active_thread = None;
         inbox.give_back_message(2, "hello".to_string());
-        assert_eq!(inbox.composer_text, "hello");
+        inbox.open_thread(2, "B".to_string(), None);
+        assert_eq!(inbox.composer_text, "hello", "it failed while the list was open");
     }
 
     #[test]
