@@ -2457,3 +2457,59 @@ fn a_song_by_two_artists_is_listed_under_both() {
     let want = [("A", 1), ("AC/DC", 1), ("周杰伦", 2), ("费玉清", 1)];
     assert_eq!(artists, want.map(|(name, n)| (name.to_string(), n)));
 }
+
+fn test_source(kind: LocalSourceKind, path_or_url: &str) -> LocalNasSource {
+    LocalNasSource {
+        id: make_source_id(kind, path_or_url),
+        name: "Test".to_string(),
+        kind,
+        path_or_url: path_or_url.to_string(),
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        recursive: true,
+    }
+}
+
+#[test]
+fn songs_of_an_unplugged_drive_stay_and_those_of_a_deleted_folder_go() {
+    let dir = std::env::temp_dir().join(format!("amlight_offline_{}", std::process::id()));
+    let music = dir.join("Music");
+    let index = dir.join("index.json");
+    fs::create_dir_all(music.join("Album")).unwrap();
+    fs::write(music.join("Album").join("01 Song.wav"), build_test_wav(44_100, 2, 16, 1)).unwrap();
+    let here = test_source(LocalSourceKind::LocalFolder, music.to_str().unwrap());
+    let scan = |src: &LocalNasSource| {
+        scan_local_and_smb_sources_with_index(vec![src.clone()], Some(index.clone()))
+    };
+    assert_eq!(scan(&here).0.len(), 1);
+
+    // The same library on a drive that is not there.
+    let mut saved = load_disk_index_from_path(&index);
+    let (root, root_key) = (music.to_str().unwrap().to_string(), canonical_path_key(&music));
+    let moved: HashMap<String, DiskIndexEntry> = (saved.entries.iter())
+        .map(|(key, e)| {
+            let mut e = e.clone();
+            e.path = e.path.map(|p| p.replace(&root, r"Q:\Music"));
+            (key.replace(&root_key, r"q:\music"), e)
+        })
+        .collect();
+    saved.entries.extend(moved);
+    save_disk_index_to_path(&index, &saved).unwrap();
+    let away = test_source(LocalSourceKind::LocalFolder, r"Q:\Music");
+    for _ in 0..2 {
+        let (records, _, warnings, _) = scan(&away);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source_id, away.id);
+        assert_eq!(records[0].local_path.as_deref(), Some(Path::new(r"Q:\Music\Album\01 Song.wav")));
+        assert_eq!(records[0].folder_name, "Album");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    fs::write(music.join("Album").join("02 Song.wav"), build_test_wav(44_100, 2, 16, 1)).unwrap();
+    assert_eq!(scan(&here).0.len(), 2);
+    fs::remove_dir_all(&music).unwrap();
+    assert!(scan(&here).0.is_empty(), "the drive is there, the folder was deleted");
+    let _ = fs::remove_dir_all(&dir);
+}
+

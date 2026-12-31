@@ -232,6 +232,9 @@ struct DiskIndexEntry {
     /// See `cue::can_play_in_parts`; `None` until a cue sheet asks.
     #[serde(default)]
     plays_in_parts: Option<bool>,
+    /// The path as it is written on disk, when the lower-case key does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
 }
 
 static LOCAL_TRACK_PATHS: Lazy<RwLock<HashMap<String, PathBuf>>> =

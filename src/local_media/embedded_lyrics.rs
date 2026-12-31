@@ -1348,15 +1348,9 @@ pub(super) fn build_local_track_record(
     let file_size = meta_fs.len();
     let mtime_secs = mtime_secs_from_meta(meta_fs);
     let canon_key = canonical_path_key(path);
-    let track_id = make_local_track_id(path);
     let parent_dir = path.parent().unwrap_or_else(|| Path::new(""));
-    let folder_name = parent_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| parent_dir.to_string_lossy().to_string());
-    let folder_id = format!("fld-{}", &md5_hex(canonical_path_key(parent_dir).as_bytes())[..16]);
+    let folder_name = folder_display_name(parent_dir);
+    let written_path = path.to_str().filter(|p| *p != canon_key).map(str::to_string);
 
     // Try incremental disk cache first (self-healing if cached `local-art://` file was pruned!).
     // Scans pass a once-per-scan `local_art_cache` key snapshot so liveness is an O(1) RAM lookup
@@ -1379,16 +1373,19 @@ pub(super) fn build_local_track_record(
             .artwork_url
             .as_deref()
             .is_some_and(|u| u.starts_with("local-art://emb-"));
+        let mut changed = hit.path != written_path;
+        hit.path = written_path;
         if !is_embedded {
             let images = sidecar_images_signature(path, dir_cache);
             if hit.sidecar_images != images {
                 hit.artwork_url = find_local_artwork_for_path(path, None, dir_cache);
                 hit.sidecar_images = images;
-                if let Some(idx) = disk_index {
-                    idx.entries.insert(canon_key, hit.clone());
-                    *index_dirty = true;
-                }
+                changed = true;
             }
+        }
+        if let Some(idx) = disk_index.filter(|_| changed) {
+            idx.entries.insert(canon_key, hit.clone());
+            *index_dirty = true;
         }
         hit
     } else {
@@ -1451,6 +1448,7 @@ pub(super) fn build_local_track_record(
             sidecar_images,
             album_from_tag,
             plays_in_parts: None,
+            path: written_path,
         };
         if let Some(idx) = disk_index {
             idx.entries.insert(canon_key, new_entry.clone());
@@ -1471,6 +1469,30 @@ pub(super) fn build_local_track_record(
         }
     }
 
+    let rec = record_from_entry(path, ext, entry, source_id, source_kind);
+    store_track_record(&rec);
+    Some(rec)
+}
+
+fn folder_display_name(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| dir.to_string_lossy().to_string())
+}
+
+fn record_from_entry(
+    path: &Path,
+    ext: String,
+    entry: DiskIndexEntry,
+    source_id: &str,
+    source_kind: LocalSourceKind,
+) -> TrackRecord {
+    let track_id = make_local_track_id(path);
+    let parent_dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let folder_name = folder_display_name(parent_dir);
+    let folder_id = format!("fld-{}", &md5_hex(canonical_path_key(parent_dir).as_bytes())[..16]);
     register_local_path_and_lyrics(&track_id, path);
 
     let effective_artwork = entry.artwork_url.or_else(|| {
@@ -1494,7 +1516,7 @@ pub(super) fn build_local_track_record(
         audio_traits: entry.audio_traits,
     };
 
-    let rec = TrackRecord {
+    TrackRecord {
         track,
         source_id: source_id.to_string(),
         source_kind,
@@ -1507,12 +1529,8 @@ pub(super) fn build_local_track_record(
         disc_number: entry.disc_number.or_else(|| disc_subfolder_number(&folder_name)),
         album_artist: entry.album_artist,
         compilation: entry.compilation,
-        file_size_bytes: if entry.file_size > 0 {
-            entry.file_size
-        } else {
-            file_size
-        },
-        mtime_secs,
+        file_size_bytes: entry.file_size,
+        mtime_secs: entry.mtime_secs,
         folder_id,
         folder_name: if folder_name.is_empty() {
             "根目录".to_string()
@@ -1524,9 +1542,55 @@ pub(super) fn build_local_track_record(
         local_path: Some(path.to_path_buf()),
         webdav_url: None,
         clip: None,
-    };
-    store_track_record(&rec);
-    Some(rec)
+    }
+}
+
+/// Whether `path` cannot be read because its drive or server is not there, rather than because the
+/// folder was deleted.
+fn is_out_of_reach(path: &Path, err: &std::io::Error) -> bool {
+    if err.kind() != std::io::ErrorKind::NotFound {
+        return true;
+    }
+    use std::path::Component;
+    let volume: PathBuf = path
+        .components()
+        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        .collect();
+    !volume.as_os_str().is_empty() && fs::metadata(&volume).is_err()
+}
+
+/// A folder that could not be read this time. Its songs stay in the library as they were.
+struct OfflineFolder {
+    key: String,
+    source_id: String,
+    source_kind: LocalSourceKind,
+}
+
+/// The songs of `folders` as the last scan that could read them left them in the index. The songs
+/// of cue sheets are left out: the sheet itself cannot be read either.
+fn offline_records(
+    folders: &[OfflineFolder],
+    index: &DiskIndexFile,
+    seen_files: &HashSet<String>,
+) -> Vec<TrackRecord> {
+    if folders.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (key, entry) in &index.entries {
+        if entry.plays_in_parts == Some(true) || seen_files.contains(key) {
+            continue;
+        }
+        let Some(folder) = folders.iter().find(|f| canonical_key_is_under_root(key, &f.key)) else {
+            continue;
+        };
+        let path = PathBuf::from(entry.path.as_deref().unwrap_or(key));
+        let ext = path_ext_lower(&path);
+        let rec = record_from_entry(&path, ext, entry.clone(), &folder.source_id, folder.source_kind);
+        store_track_record(&rec);
+        out.push(rec);
+    }
+    out
 }
 
 pub fn tracks_from_local_file_paths(paths: &[PathBuf]) -> Vec<AgentTrackInput> {
@@ -1678,6 +1742,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut unreachable_root_keys: Vec<String> = Vec::new();
+    let mut offline: Vec<OfflineFolder> = Vec::new();
     // ONE `read_dir` pass over `local_art_cache/` per scan (instead of one `stat` per track).
     let mut local_art_keys = crate::am_api::snapshot_local_artwork_cache_keys();
     // `local-art://` keys referenced by the index BEFORE this scan: the only candidates for orphan
@@ -1693,10 +1758,21 @@ pub(super) fn scan_local_and_smb_sources_with_index(
 
     for src in sources {
         let root = normalize_local_or_smb_path(&src.path_or_url);
-        let Ok(root_meta) = fs::metadata(&root) else {
-            warnings.push(format!("无法访问 {}", source_display_name(&src)));
-            unreachable_root_keys.push(canonical_path_key(&root));
-            continue;
+        let root_meta = match fs::metadata(&root) {
+            Ok(meta) => meta,
+            Err(e) => {
+                warnings.push(format!("无法访问 {}", source_display_name(&src)));
+                let key = canonical_path_key(&root);
+                if is_out_of_reach(&root, &e) {
+                    offline.push(OfflineFolder {
+                        key: key.clone(),
+                        source_id: src.id.clone(),
+                        source_kind: src.kind,
+                    });
+                }
+                unreachable_root_keys.push(key);
+                continue;
+            }
         };
         if root_meta.is_file() {
             let key = canonical_path_key(&root);
@@ -1722,10 +1798,21 @@ pub(super) fn scan_local_and_smb_sources_with_index(
         let mut count_for_src = 0usize;
 
         while let Some((dir, depth)) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                scan_complete = false;
-                unreachable_root_keys.push(canonical_path_key(&dir));
-                continue;
+            let rd = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    scan_complete = false;
+                    let key = canonical_path_key(&dir);
+                    if is_out_of_reach(&dir, &e) {
+                        offline.push(OfflineFolder {
+                            key: key.clone(),
+                            source_id: src.id.clone(),
+                            source_kind: src.kind,
+                        });
+                    }
+                    unreachable_root_keys.push(key);
+                    continue;
+                }
             };
             // Collect entries & reuse Windows FindNextFileW metadata with ZERO extra per-file stat() calls
             let mut entries: Vec<(PathBuf, fs::Metadata)> = Vec::new();
@@ -1809,6 +1896,7 @@ pub(super) fn scan_local_and_smb_sources_with_index(
     }
 
     split_records_by_cue_sheets(&mut records, &cue_files, &mut disk_index, &mut index_dirty);
+    records.extend(offline_records(&offline, &disk_index, &seen_files));
 
     let mut path_to_track: HashMap<String, AgentTrackInput> = HashMap::with_capacity(records.len());
     for rec in records.iter().filter(|r| r.clip.is_none()) {
