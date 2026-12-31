@@ -4673,6 +4673,14 @@ pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> 
         let mut has_word = false;
 
         let tag_caps: Vec<_> = INLINE_LRC_TAG_RE.captures_iter(raw_txt).collect();
+        // A line without an end of its own is sung until the next one, unless what is left after
+        // the 4 seconds is long enough for a break.
+        if tag_caps.is_empty()
+            && clear_bound.is_none()
+            && next_line_start - start_sec < 4.0 + LyricsAnimator::INTERLUDE_MIN_SEC
+        {
+            end_sec = end_sec.max(next_line_start);
+        }
         if !tag_caps.is_empty() {
             let parse_inline_t = |raw_tag: &str| -> Option<f64> {
                 let fixed = if raw_tag.matches(':').count() == 2 {
@@ -10612,6 +10620,24 @@ mod tests {
         // A single line that happens to begin like that keeps its words.
         let parsed = parse_lrc_lyrics("[00:01.00]v2: remix\n[00:02.00]A\n[00:03.00]B", None, "t").unwrap();
         assert_eq!(parsed.lines[0].text, "v2: remix");
+    }
+
+    #[test]
+    fn a_slow_line_of_an_lrc_stays_lit_until_the_next_one() {
+        let lrc = "[00:01.00]Slow\n[00:09.00]Slower\n[00:21.00]After a break";
+        let parsed = parse_lrc_lyrics(lrc, None, "t").unwrap();
+        let ends: Vec<f64> = parsed.lines.iter().map(|l| l.end_sec).collect();
+        assert_eq!(ends, [9.0, 13.0, 25.0]);
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("k", &parsed);
+        for i in 0..50 {
+            anim.step(&parsed, 2.0 + i as f64 * 0.12, 720.0, 0.12);
+        }
+        assert_eq!(anim.primary_active_idx, Some(0));
+        anim.step(&parsed, 9.0, 720.0, 0.12);
+        assert_eq!(anim.primary_active_idx, Some(1));
+        anim.step(&parsed, 15.0, 720.0, 0.12);
+        assert!(anim.interlude.visible);
     }
 
     #[test]
