@@ -791,7 +791,7 @@ impl AppUi {
                 && (self.is_bili_video_mode() || self.bili_video_stage.open))
                 || (self.bili_video_stage.open && self.is_playing_bilibili_track()));
         let is_prev_restart_only =
-            is_prev && self.smtc.position_sec > 4.0 && !self.playback_loading;
+            is_prev && self.smtc.position_sec > native_player::PREVIOUS_RESTARTS_AFTER_SEC && !self.playback_loading;
 
         if !self.bili_video_stage.internal_seek_pause_guard
             && (is_next
@@ -866,7 +866,7 @@ impl AppUi {
                     return;
                 } else {
                     let should_restart_only =
-                        self.smtc.position_sec > 4.0 && !self.playback_loading;
+                        self.smtc.position_sec > native_player::PREVIOUS_RESTARTS_AFTER_SEC && !self.playback_loading;
                     if !should_restart_only {
                         let can_retreat = !self.hybrid_queue.is_empty()
                             && (self.hybrid_queue_index > 0 || wraps_hybrid);
@@ -896,7 +896,7 @@ impl AppUi {
                 && is_prev
                 && !settling
                 && !self.playback_loading
-                && self.live_position() > 4.0
+                && self.live_position() > native_player::PREVIOUS_RESTARTS_AFTER_SEC
             {
                 self.control_player("seek", Some(0.0));
                 return;
@@ -968,7 +968,7 @@ impl AppUi {
             // so idle/empty or single-track non-repeating queues never stick the loading spinner!
             if backend.uses_native_stream_player() {
                 let should_restart_only =
-                    is_prev && self.smtc.position_sec > 4.0 && !self.playback_loading;
+                    is_prev && self.smtc.position_sec > native_player::PREVIOUS_RESTARTS_AFTER_SEC && !self.playback_loading;
                 let enforce_native_queue = self.wake_hwnd != 0
                     || (native_player::is_active()
                         && !self.smtc.title.is_empty()

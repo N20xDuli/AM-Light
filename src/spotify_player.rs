@@ -5568,7 +5568,7 @@ fn manual_skip_target(
         } else {
             ManualSkip::Stay
         }
-    } else if position_sec > 4.0 {
+    } else if position_sec > crate::native_player::PREVIOUS_RESTARTS_AFTER_SEC {
         ManualSkip::Restart
     } else if index > 0 {
         ManualSkip::To(index - 1)

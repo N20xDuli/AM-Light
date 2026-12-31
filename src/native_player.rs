@@ -121,6 +121,9 @@ const WAVE_FORMAT_EXTENSIBLE_TAG: u32 = 0xFFFE;
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const GUID_NULL: GUID = GUID::zeroed();
 const TICKS_PER_SEC: f64 = 10_000_000.0;
+/// Previous starts a song over once it has played for longer than this, and goes back one song
+/// before. In Apple Music for macOS 15 the limit is somewhere between 2.0 and 3.2 s.
+pub const PREVIOUS_RESTARTS_AFTER_SEC: f64 = 3.0;
 const MF_SOURCE_READERF_ERROR: u32 = 0x0000_0001;
 const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x0000_0002;
 const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: u32 = 0x0000_0020;
@@ -7350,7 +7353,7 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 }
                 let len = g.queue.len();
                 let wraps = get_repeat_mode().is_active();
-                let restarts = g.position_sec > 4.0 && !g.switching_track;
+                let restarts = g.position_sec > PREVIOUS_RESTARTS_AFTER_SEC && !g.switching_track;
                 let at_end = if act == "next" {
                     g.queue_index + 1 >= len
                 } else {
@@ -7361,8 +7364,8 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
                 }
                 let next_idx = if act == "next" {
                     (g.queue_index + 1) % len
-                } else if g.position_sec > 4.0 && !g.switching_track {
-                    // Restart current track if >4s into track on Prev; resurrect dead worker if exited!
+                } else if restarts {
+                    // Restart the current song on Prev; resurrect dead worker if exited!
                     if should_resurrect_dead_worker(
                         g.active,
                         g.switching_track,
@@ -12029,7 +12032,7 @@ mod tests {
             g.queue = vec![mk_track("local:1", 200.0), mk_track("local:2", 210.0)];
             g.queue_index = 1;
             g.duration_sec = 210.0;
-            g.position_sec = 12.5;
+            g.position_sec = 3.2;
             g.pending_seek_sec = None;
             g.last_updated = Instant::now();
             NATIVE_ACTIVE.store(true, Ordering::Release);
