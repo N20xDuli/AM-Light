@@ -1261,6 +1261,9 @@ impl AppUi {
         self.bili_video_stage.layout_mode_transition_t = 1.0;
         self.bili_video_stage.last_hover_hit_idx = None;
         self.bili_video_stage.cached_comments.clear();
+        self.bili_video_stage.danmaku_items = Vec::new();
+        self.bili_video_stage.danmaku_cache = DanmakuTimelineCache::default();
+        self.bili_video_stage.danmaku_rev = self.bili_video_stage.danmaku_rev.wrapping_add(1);
         self.bili_video_stage.comments_layout_key = BiliCommentsCacheKey::default();
         self.bili_video_stage.comments_page = 1;
         self.bili_video_stage.comments_next_offset = None;
