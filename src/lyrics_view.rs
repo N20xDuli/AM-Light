@@ -2788,6 +2788,13 @@ impl LyricsViewState {
         }
     }
 
+    /// How far the lyrics run ahead of the player's clock: the offset set for this song, less the
+    /// time the sound takes to be heard. For the lyrics shown outside this page.
+    pub fn clock_shift_sec(&self) -> f64 {
+        let offset = if self.sync_offset_sec.is_finite() { self.sync_offset_sec } else { 0.0 };
+        offset - Self::live_acoustic_latency_sec(1.0)
+    }
+
     #[inline]
     fn calibrated_playhead(&self, raw_playhead_sec: f64) -> f64 {
         let acoustic_lat = if raw_playhead_sec > 0.0 {

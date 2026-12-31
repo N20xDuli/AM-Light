@@ -12503,6 +12503,15 @@ fn desktop_lyrics_actions_commands_and_bridge_sync() {
     assert_eq!(ui.settings.desktop_lyrics_pos, None);
     assert!(ui.desktop_lyrics.push_count() > before_move);
 
+    // The offset set for a song moves the desktop lyrics too.
+    let anchor = |ui: &AppUi| ui.desktop_lyrics.last_pushed().unwrap().anchor_sec;
+    ui.sync_desktop_lyrics();
+    let before_offset = anchor(&ui);
+    ui.set_lyrics_offset(-1.5);
+    assert!(ui.sync_desktop_lyrics());
+    assert!((anchor(&ui) - before_offset + 1.5).abs() < 1e-6);
+    ui.set_lyrics_offset(0.0);
+
     ui.handle_desktop_lyrics_command(DesktopLyricsCommand::Close, 0);
     assert!(!ui.settings.desktop_lyrics_enabled);
     assert!(ui.desktop_lyrics.last_pushed().is_none());
