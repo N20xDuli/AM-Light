@@ -694,8 +694,6 @@ impl AppUi {
                 }
                 AsyncMsg::NetEaseQrStarted(qr) => {
                     self.netease_qr = Some(qr);
-                    self.netease_qr_poll_in_flight = false;
-                    self.netease_qr_last_poll = Instant::now();
                 }
                 AsyncMsg::NetEaseQrPolled {
                     unikey,
@@ -703,19 +701,18 @@ impl AppUi {
                     message,
                     cookie,
                 } => {
-                    self.netease_qr_poll_in_flight = false;
-                    if let Some(ref mut qr) = self.netease_qr {
-                        if qr.unikey == unikey {
-                            qr.status_code = code;
-                            qr.status_text = message.clone();
-                        }
-                    }
+                    let Some(qr) = self.netease_qr.as_mut().filter(|qr| qr.unikey == unikey) else {
+                        continue;
+                    };
+                    qr.status_code = code;
+                    qr.status_text = message;
                     if code == 803 {
                         self.netease_qr = None;
                         if let Some(ck) = cookie {
                             let norm = netease_api::normalize_netease_cookie(&ck);
                             if netease_api::has_music_u_cookie(&norm) {
                                 self.settings.netease_cookie = norm.clone();
+                                self.ne_inbox.reset();
                                 self.bump_sidebar_epoch();
                                 self.netease_account.logged_in = true;
                                 self.netease_account.message =
@@ -1546,12 +1543,11 @@ impl AppUi {
                     self.kugou_qr = Some(qr);
                 }
                 AsyncMsg::KuGouQrPolled { unikey, res } => {
-                    if let Some(ref mut qr) = self.kugou_qr {
-                        if qr.unikey == unikey {
-                            qr.status_code = res.code;
-                            qr.status_text = res.message.clone();
-                        }
-                    }
+                    let Some(qr) = self.kugou_qr.as_mut().filter(|qr| qr.unikey == unikey) else {
+                        continue;
+                    };
+                    qr.status_code = res.code;
+                    qr.status_text = res.message.clone();
                     if res.code == 4 {
                         self.kugou_qr = None;
                         if let Some(ck) = res.cookie.filter(|s| !s.trim().is_empty()) {
@@ -2716,6 +2712,15 @@ impl AppUi {
                     }
                     self.set_banner("已添加到资料库".to_string(), false);
                 }
+                AsyncMsg::PlaylistTracksAdded { backend, playlist_id, notice } => {
+                    self.forget_playlist_page(backend, &playlist_id);
+                    self.set_banner(notice, false);
+                    if let PageRoute::ContainerDetail { kind, id, title_hint } = self.route.clone() {
+                        if id == playlist_id && backend == self.settings.playback_backend {
+                            self.fetch_container_detail_ex(kind, id, title_hint, true);
+                        }
+                    }
+                }
                 AsyncMsg::TrackRemovedFromPlaylist {
                     playlist_id,
                     track_id,
@@ -2998,6 +3003,13 @@ impl AppUi {
                     } else {
                         self.bg_playlist_transfer = None;
                     }
+                    let created = created_playlist_id.is_some();
+                    if target_backend == PlaybackBackend::NetEase {
+                        // The songs of a second pass go into the playlist of the first.
+                        if let Some(id) = &created_playlist_id {
+                            self.forget_playlist_page(target_backend, id);
+                        }
+                    }
                     if let Some(ref mut tm) = self.transfer_modal {
                         tm.running = false;
                         tm.done = true;
@@ -3020,7 +3032,7 @@ impl AppUi {
                             tm.error_msg = Some(message.clone());
                         }
                     }
-                    if ok {
+                    if ok || created {
                         if target_backend == self.settings.playback_backend {
                             self.fetch_sidebar_playlists();
                         } else if target_backend.is_apple_music() {
@@ -3159,6 +3171,8 @@ impl AppUi {
                                     st.remote_song_id.as_deref(),
                                 );
                                 self.listen_together.last_applied_remote_seq = 0;
+                                self.listen_together.last_synced_list_version =
+                                    st.remote_list_version;
                                 self.listen_together.last_local_cmd_at =
                                     Instant::now() - std::time::Duration::from_secs(10);
                                 self.start_listen_together_poller();
@@ -3389,45 +3403,70 @@ impl AppUi {
                         self.listen_together.status_text = message;
                     }
                 }
-                AsyncMsg::NetEaseBrowseCategoryLoaded { category, cards } => {
-                    self.ne_browse_cat_cards.insert(category, cards);
-                }
-                AsyncMsg::NetEaseInboxUnreadLoaded(cnt) => {
-                    self.ne_inbox.unread = cnt;
-                }
-                AsyncMsg::NetEaseInboxConversationsLoaded(res) => {
-                    self.ne_inbox.loading = false;
+                AsyncMsg::NetEaseBrowseCategoryLoaded { category, res } => {
                     match res {
-                        Ok(list) => {
-                            self.ne_inbox.conversations = list;
-                            self.ne_inbox.error = None;
+                        Ok(cards) if !cards.is_empty() => {
+                            self.ne_browse_cat_cards.insert(category, cards);
+                        }
+                        other => {
+                            if let Err(e) = other {
+                                crate::logger::warn("netease", &format!("Category failed: {e}"));
+                            }
+                            self.ne_browse_cat_cards.remove(&category);
+                        }
+                    }
+                }
+                AsyncMsg::NetEaseInboxMarkedRead { account, res } => {
+                    if account != self.ne_inbox.account {
+                        continue;
+                    }
+                    match res {
+                        Ok(()) => {
+                            self.set_banner("已将所有网易云消息标为已读".to_string(), false)
                         }
                         Err(e) => {
-                            self.ne_inbox.error = Some(e);
+                            // The counts were cleared at once; they come back with the next poll.
+                            self.ne_inbox.last_unread_poll = None;
+                            self.set_banner(e, true);
                         }
                     }
                 }
-                AsyncMsg::NetEaseInboxThreadLoaded { peer_uid, res } => {
-                    if self.ne_inbox.active_thread.as_ref().is_some_and(|t| t.0 == peer_uid) {
-                        self.ne_inbox.thread_loading = false;
-                        match res {
-                            Ok(msgs) => {
-                                self.ne_inbox.thread_messages = msgs;
-                                self.ne_inbox.scroll_y = self.ne_inbox.max_scroll_y;
-                            }
-                            Err(e) => {
-                                self.set_banner(format!("加载私信失败：{e}"), true);
-                            }
+                AsyncMsg::NetEaseInboxUnreadLoaded { account, counts } => {
+                    if account == self.ne_inbox.account {
+                        self.ne_inbox.unread = counts;
+                    }
+                }
+                AsyncMsg::NetEaseInboxConversationsLoaded { account, res } => {
+                    if account != self.ne_inbox.account {
+                        continue;
+                    }
+                    let res = res.map(|list| self.ne_inbox.conversations = list);
+                    self.ne_inbox.finish_tab_load(0, res);
+                }
+                AsyncMsg::NetEaseInboxThreadLoaded { account, peer_uid, res } => {
+                    if account != self.ne_inbox.account || !self.ne_inbox.is_open_thread(peer_uid) {
+                        continue;
+                    }
+                    self.ne_inbox.thread_loading = false;
+                    match res {
+                        Ok(msgs) => {
+                            self.ne_inbox.thread_messages = msgs;
+                            self.ne_inbox.scroll_to_end = true;
+                        }
+                        Err(e) => {
+                            self.set_banner(format!("加载私信失败：{e}"), true);
                         }
                     }
                 }
-                AsyncMsg::NetEaseInboxSendFinished { peer_uid, text, res } => {
+                AsyncMsg::NetEaseInboxSendFinished { account, peer_uid, text, res } => {
+                    if account != self.ne_inbox.account {
+                        continue;
+                    }
                     self.ne_inbox.sending = false;
                     match res {
                         Ok(()) => {
-                            self.ne_inbox.composer_text.clear();
-                            if self.ne_inbox.active_thread.as_ref().is_some_and(|t| t.0 == peer_uid) {
-                                let now_ms = (current_unix_sec() as i64) * 1000;
+                            let now_ms = (current_unix_sec() as i64) * 1000;
+                            if self.ne_inbox.is_open_thread(peer_uid) {
                                 self.ne_inbox.thread_messages.push(netease_api::NePrivateMessageItem {
                                     id: now_ms as u64,
                                     from_uid: self.settings.netease_uid,
@@ -3437,32 +3476,29 @@ impl AppUi {
                                     is_self: true,
                                     invite_room_id: listen_together::parse_invite_input(&text).map(|i| i.room_id),
                                 });
+                                self.ne_inbox.scroll_to_end = true;
                             }
                             if let Some(conv) = self.ne_inbox.conversations.iter_mut().find(|c| c.user_id == peer_uid) {
                                 conv.last_msg_preview = text;
-                                conv.last_msg_time_ms = (current_unix_sec() as i64) * 1000;
+                                conv.last_msg_time_ms = now_ms;
                             }
                         }
                         Err(e) => {
+                            self.ne_inbox.give_back_message(peer_uid, text);
                             self.set_banner(format!("发送私信失败：{e}"), true);
                         }
                     }
                 }
-                AsyncMsg::NetEaseInboxNoticesLoaded { tab, res } => {
-                    self.ne_inbox.loading = false;
-                    match res {
-                        Ok(list) => {
-                            match tab {
-                                1 => self.ne_inbox.comments = list,
-                                2 => self.ne_inbox.mentions = list,
-                                _ => self.ne_inbox.notices = list,
-                            }
-                            self.ne_inbox.error = None;
-                        }
-                        Err(e) => {
-                            self.ne_inbox.error = Some(e);
-                        }
+                AsyncMsg::NetEaseInboxNoticesLoaded { account, tab, res } => {
+                    if account != self.ne_inbox.account {
+                        continue;
                     }
+                    let res = res.map(|list| match tab {
+                        1 => self.ne_inbox.comments = list,
+                        2 => self.ne_inbox.mentions = list,
+                        _ => self.ne_inbox.notices = list,
+                    });
+                    self.ne_inbox.finish_tab_load(tab, res);
                 }
                 AsyncMsg::NetEasePlaylistCreated(res) => {
                     self.ne_inbox.create_playlist_busy = false;
@@ -3475,6 +3511,8 @@ impl AppUi {
                         }
                         Err(e) => {
                             self.set_banner(format!("创建歌单失败：{e}"), true);
+                            // It may exist all the same when only the answer was lost.
+                            self.dispatch_sidebar_playlists_fetch(true);
                         }
                     }
                 }

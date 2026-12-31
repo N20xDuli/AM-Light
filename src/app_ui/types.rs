@@ -862,6 +862,11 @@ pub enum AsyncMsg {
         id: String,
         title: String,
     },
+    PlaylistTracksAdded {
+        backend: PlaybackBackend,
+        playlist_id: String,
+        notice: String,
+    },
     TrackRemovedFromPlaylist {
         playlist_id: String,
         track_id: String,
@@ -1125,20 +1130,34 @@ pub enum AsyncMsg {
     LocalFoldersUnwatched,
     NetEaseBrowseCategoryLoaded {
         category: String,
-        cards: Vec<PlatformCard>,
+        res: Result<Vec<PlatformCard>, String>,
     },
-    NetEaseInboxUnreadLoaded(netease_api::NeMsgUnreadCounts),
-    NetEaseInboxConversationsLoaded(Result<Vec<netease_api::NePrivateConversation>, String>),
+    /// `account` is the `NetEaseInboxUiState::account` the answer was asked for.
+    NetEaseInboxMarkedRead {
+        account: u64,
+        res: Result<(), String>,
+    },
+    NetEaseInboxUnreadLoaded {
+        account: u64,
+        counts: netease_api::NeMsgUnreadCounts,
+    },
+    NetEaseInboxConversationsLoaded {
+        account: u64,
+        res: Result<Vec<netease_api::NePrivateConversation>, String>,
+    },
     NetEaseInboxThreadLoaded {
+        account: u64,
         peer_uid: u64,
         res: Result<Vec<netease_api::NePrivateMessageItem>, String>,
     },
     NetEaseInboxSendFinished {
+        account: u64,
         peer_uid: u64,
         text: String,
         res: Result<(), String>,
     },
     NetEaseInboxNoticesLoaded {
+        account: u64,
         tab: u8,
         res: Result<Vec<netease_api::NeNoticeItem>, String>,
     },
@@ -3017,6 +3036,9 @@ pub struct ListenTogetherUiState {
     pub pending_local_track_broadcast: bool,
     pub poller_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<listen_together::OutboundCmd>>,
+    /// Commands that the server has not answered yet.
+    pub cmds_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub list_requested_at: Option<Instant>,
 }
 
 impl Default for ListenTogetherUiState {
@@ -3056,6 +3078,8 @@ impl Default for ListenTogetherUiState {
             pending_local_track_broadcast: false,
             poller_stop: None,
             cmd_tx: None,
+            cmds_in_flight: Default::default(),
+            list_requested_at: None,
         }
     }
 }

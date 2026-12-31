@@ -836,13 +836,13 @@ async fn request_client_token_for_epoch(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("请求 Spotify client-token 失败: {e}"))?;
+        .map_err(|e| format!("请求 Spotify client-token 失败: {}", e.without_url()))?;
 
     let status = resp.status().as_u16();
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("读取 Spotify client-token 响应失败: {e}"))?;
+        .map_err(|e| format!("读取 Spotify client-token 响应失败: {}", e.without_url()))?;
 
     if status != 200 {
         return Err(format!("Spotify client-token 返回 HTTP {status}"));
@@ -1103,12 +1103,12 @@ async fn request_api_token_once(
     let resp = req
         .send()
         .await
-        .map_err(|e| TokenError::unreachable(format!("请求 Spotify /api/token 失败: {e}")))?;
+        .map_err(|e| TokenError::unreachable(format!("请求 Spotify /api/token 失败: {}", e.without_url())))?;
     let status = resp.status().as_u16();
     let text = resp
         .text()
         .await
-        .map_err(|e| TokenError::unreachable(format!("读取 Spotify /api/token 响应失败: {e}")))?;
+        .map_err(|e| TokenError::unreachable(format!("读取 Spotify /api/token 响应失败: {}", e.without_url())))?;
 
     if status != 200 {
         return Err(format!("HTTP {status}: {}", text.chars().take(120).collect::<String>()).into());

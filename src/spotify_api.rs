@@ -1010,7 +1010,7 @@ async fn send_webplayer_request(
         let resp = req
             .send()
             .await
-            .map_err(|e| TransportError::Other(format!("连接 Spotify 服务失败，请检查网络或代理: {e}")))?;
+            .map_err(|e| TransportError::Other(format!("连接 Spotify 服务失败，请检查网络或代理: {}", e.without_url())))?;
 
         let status = resp.status().as_u16();
         let retry_after = resp
@@ -1022,7 +1022,7 @@ async fn send_webplayer_request(
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| TransportError::Other(format!("读取 Spotify 响应失败: {e}")))?
+            .map_err(|e| TransportError::Other(format!("读取 Spotify 响应失败: {}", e.without_url())))?
             .to_vec();
 
         if (200..300).contains(&status) {
@@ -1270,7 +1270,7 @@ pub async fn spclient_get_raw(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("连接 Spotify spclient 失败: {e}"))?;
+            .map_err(|e| format!("连接 Spotify spclient 失败: {}", e.without_url()))?;
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
@@ -1280,7 +1280,7 @@ pub async fn spclient_get_raw(
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| format!("读取 spclient 响应失败: {e}"))?
+            .map_err(|e| format!("读取 spclient 响应失败: {}", e.without_url()))?
             .to_vec();
 
         if status == 401 && attempt == 0 {
@@ -1336,7 +1336,7 @@ pub async fn spclient_post_bytes(
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("连接 Spotify 授权服务失败: {e}"))?;
+            .map_err(|e| format!("连接 Spotify 授权服务失败: {}", e.without_url()))?;
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
@@ -1346,7 +1346,7 @@ pub async fn spclient_post_bytes(
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| format!("读取授权服务响应失败: {e}"))?
+            .map_err(|e| format!("读取授权服务响应失败: {}", e.without_url()))?
             .to_vec();
 
         if status == 401 && attempt == 0 {

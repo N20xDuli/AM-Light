@@ -1319,12 +1319,12 @@ async fn send_amp_get(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("请求 amp-api 失败: {e}"))?;
+        .map_err(|e| format!("请求 amp-api 失败: {}", e.without_url()))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("读取响应体失败: {e}"))?;
+        .map_err(|e| format!("读取响应体失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(body.len() as u64);
     Ok((status, body))
 }
@@ -2340,12 +2340,12 @@ async fn send_amp_delete(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("请求 amp-api 删除失败: {e}"))?;
+        .map_err(|e| format!("请求 amp-api 删除失败: {}", e.without_url()))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("读取响应失败: {e}"))?;
+        .map_err(|e| format!("读取响应失败: {}", e.without_url()))?;
     Ok((status, body))
 }
 
@@ -2368,12 +2368,12 @@ async fn send_amp_post(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("请求 amp-api 写入失败: {e}"))?;
+        .map_err(|e| format!("请求 amp-api 写入失败: {}", e.without_url()))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("读取响应失败: {e}"))?;
+        .map_err(|e| format!("读取响应失败: {}", e.without_url()))?;
     Ok((status, body))
 }
 
@@ -2440,6 +2440,13 @@ pub fn chunk_library_playlist_song_ids(song_ids: &[String], batch_size: usize) -
     clean.chunks(step).map(|c| c.to_vec()).collect()
 }
 
+pub struct CreatedPlaylist {
+    /// Empty when the server did not name the new playlist.
+    pub id: String,
+    /// Why the songs after the first batch could not be added.
+    pub append_error: Option<String>,
+}
+
 /// Creates a new cloud library playlist on Apple Music (`POST /v1/me/library/playlists`)
 /// and optionally seeds it with matched catalog song IDs (chunked cleanly for arbitrarily large playlists).
 pub async fn create_library_playlist(
@@ -2448,7 +2455,7 @@ pub async fn create_library_playlist(
     catalog_song_ids: &[String],
     user_token: Option<String>,
     storefront_hint: Option<String>,
-) -> Result<String, String> {
+) -> Result<CreatedPlaylist, String> {
     let normalized_user = user_token
         .as_deref()
         .map(normalize_user_token)
@@ -2515,19 +2522,24 @@ pub async fn create_library_playlist(
         .and_then(|j| j.pointer("/data/0/id").and_then(Value::as_str).map(|s| s.to_string()))
         .unwrap_or_default();
 
+    let mut append_error = None;
     if !playlist_id.is_empty() && batches.len() > 1 {
         let remaining: Vec<String> = batches[1..].iter().flatten().cloned().collect();
-        add_tracks_to_library_playlist_internal(
+        append_error = add_tracks_to_library_playlist_internal(
             &playlist_id,
             &remaining,
             Some(normalized_user),
             storefront_hint,
             Some(batches[0].len()),
         )
-        .await?;
+        .await
+        .err();
     }
 
-    Ok(playlist_id)
+    Ok(CreatedPlaylist {
+        id: playlist_id,
+        append_error,
+    })
 }
 
 async fn add_tracks_to_library_playlist_internal(
@@ -4129,14 +4141,14 @@ pub async fn fetch_enhanced_hls_manifest(m3u8_url: &str) -> Result<String, Strin
         .get(parsed.as_str())
         .send()
         .await
-        .map_err(|e| format!("读取 HLS 音质清单失败: {e}"))?;
+        .map_err(|e| format!("读取 HLS 音质清单失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("HLS 清单 HTTP {}", resp.status().as_u16()));
     }
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("解码 HLS 清单文本失败: {e}"))?;
+        .map_err(|e| format!("解码 HLS 清单文本失败: {}", e.without_url()))?;
     if !text.contains("#EXTM3U") {
         return Err("响应不是有效的 M3U8 清单".to_string());
     }
@@ -5585,7 +5597,7 @@ pub async fn fetch_apple_music_web_path_shelves(
         .header("Accept-Language", accept_language_for_storefront(&sf_low))
         .send()
         .await
-        .map_err(|e| format!("拉取 Apple Music 官方网页失败: {e}"))?;
+        .map_err(|e| format!("拉取 Apple Music 官方网页失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("Apple Music 官方网页 HTTP {}", resp.status()));
     }
@@ -5603,7 +5615,7 @@ pub async fn fetch_apple_music_web_path_shelves(
     let html = resp
         .text()
         .await
-        .map_err(|e| format!("读取官方网页内容失败: {e}"))?;
+        .map_err(|e| format!("读取官方网页内容失败: {}", e.without_url()))?;
     let mut shelves = parse_serialized_server_data_shelves(&html, &sf_low);
     for sh in &mut shelves {
         for it in &mut sh.items {

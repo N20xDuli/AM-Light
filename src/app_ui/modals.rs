@@ -2297,6 +2297,7 @@ impl AppUi {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
         self.listen_together.cmd_tx = None;
+        self.listen_together.cmds_in_flight = Default::default();
         self.listen_together.remote_loading_song_id = None;
         self.listen_together.remote_failed_retry = None;
     }
@@ -2325,6 +2326,7 @@ impl AppUi {
         let cmd_stop = stop.clone();
         let cmd_cookie = cookie.clone();
         let cmd_tx_msg = tx.clone();
+        let in_flight = self.listen_together.cmds_in_flight.clone();
         self.rt.spawn(async move {
             let mut pending: Option<listen_together::OutboundCmd> = None;
             loop {
@@ -2340,83 +2342,35 @@ impl AppUi {
                 }
                 // Drain consecutive queued seeks so only the newest target hits the network.
                 while let Ok(next_cmd) = cmd_rx.try_recv() {
-                    let cur_is_seek = matches!(
-                        &cmd,
-                        listen_together::OutboundCmd::PlayControl { command_type, .. }
-                            if command_type.eq_ignore_ascii_case("seek")
-                    );
-                    let next_is_seek = matches!(
-                        &next_cmd,
-                        listen_together::OutboundCmd::PlayControl { command_type, .. }
-                            if command_type.eq_ignore_ascii_case("seek")
-                    );
-                    if cur_is_seek && next_is_seek {
+                    if cmd.is_seek() && next_cmd.is_seek() {
                         cmd = next_cmd;
+                        in_flight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                     } else {
                         pending = Some(next_cmd);
                         break;
                     }
                 }
-                let err_opt = match cmd {
-                    listen_together::OutboundCmd::SyncListAndPlay {
-                        room_id,
-                        user_id,
-                        list_version,
-                        song_ids,
-                        target_song_id,
-                        former_song_id,
-                        play_status,
-                        progress_ms,
-                        client_seq,
-                    } => {
-                        let list_err = if !song_ids.is_empty() {
-                            listen_together::sync_list_command(
-                                &room_id,
-                                user_id,
-                                list_version,
-                                &song_ids,
-                                &cmd_cookie,
-                            )
-                            .await
-                            .err()
-                        } else {
-                            None
-                        };
-                        let play_err = listen_together::send_play_command(
-                            &room_id,
-                            "GOTO",
-                            &target_song_id,
-                            &former_song_id,
-                            &play_status,
-                            progress_ms,
-                            client_seq,
-                            &cmd_cookie,
-                        )
-                        .await
-                        .err();
-                        play_err.or(list_err)
+                // A command that got lost is sent again, unless a newer one makes it pointless. It
+                // keeps its `clientSeq`, so it is old news to a server that has it already.
+                let started = Instant::now();
+                let mut tries = 0;
+                let err_opt = loop {
+                    let Err(e) = cmd.send(started.elapsed(), &cmd_cookie).await else {
+                        break None;
+                    };
+                    tries += 1;
+                    if tries >= 3 || listen_together::is_server_refusal(&e) {
+                        break Some(e);
                     }
-                    listen_together::OutboundCmd::PlayControl {
-                        room_id,
-                        command_type,
-                        target_song_id,
-                        former_song_id,
-                        play_status,
-                        progress_ms,
-                        client_seq,
-                    } => listen_together::send_play_command(
-                        &room_id,
-                        &command_type,
-                        &target_song_id,
-                        &former_song_id,
-                        &play_status,
-                        progress_ms,
-                        client_seq,
-                        &cmd_cookie,
-                    )
-                    .await
-                    .err(),
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    if pending.is_none() {
+                        pending = cmd_rx.try_recv().ok();
+                    }
+                    if pending.is_some() || cmd_stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break Some(e);
+                    }
                 };
+                in_flight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 if let Some(err) = err_opt {
                     let is_closed = err.contains("code 488");
                     let _ = cmd_tx_msg.send(AsyncMsg::ListenTogetherCommandError {
@@ -2486,6 +2440,18 @@ impl AppUi {
                 }
             }
         });
+    }
+
+    fn queue_room_command(&mut self, cmd: listen_together::OutboundCmd) {
+        if self.listen_together.cmd_tx.is_none() {
+            self.start_listen_together_poller();
+        }
+        if let Some(tx) = &self.listen_together.cmd_tx {
+            self.listen_together
+                .cmds_in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _ = tx.send(cmd);
+        }
     }
 
     pub fn join_listen_together_from_text(&mut self, raw: &str) -> bool {
@@ -2570,22 +2536,17 @@ impl AppUi {
         if self.wake_hwnd == 0 {
             return;
         }
-        if self.listen_together.cmd_tx.is_none() {
-            self.start_listen_together_poller();
-        }
-        if let Some(ref tx) = self.listen_together.cmd_tx {
-            let _ = tx.send(listen_together::OutboundCmd::SyncListAndPlay {
-                room_id,
-                user_id: uid,
-                list_version: ver,
-                song_ids: ids,
-                target_song_id: target_id,
-                former_song_id: former_id,
-                play_status: "PLAY".to_string(),
-                progress_ms: 0,
-                client_seq: seq,
-            });
-        }
+        self.queue_room_command(listen_together::OutboundCmd::SyncListAndPlay {
+            room_id,
+            user_id: uid,
+            list_version: ver,
+            song_ids: ids,
+            target_song_id: target_id,
+            former_song_id: former_id,
+            play_status: "PLAY".to_string(),
+            progress_ms: 0,
+            client_seq: seq,
+        });
     }
 
     pub(in crate::app_ui) fn report_listen_together_local_track_switch(&mut self, target_id: &str, former_id: &str) {
@@ -2628,22 +2589,17 @@ impl AppUi {
         if self.wake_hwnd == 0 {
             return;
         }
-        if self.listen_together.cmd_tx.is_none() {
-            self.start_listen_together_poller();
-        }
-        if let Some(ref tx) = self.listen_together.cmd_tx {
-            let _ = tx.send(listen_together::OutboundCmd::SyncListAndPlay {
-                room_id,
-                user_id: uid,
-                list_version: ver,
-                song_ids: ids,
-                target_song_id: tgt,
-                former_song_id: frm,
-                play_status: "PLAY".to_string(),
-                progress_ms: 0,
-                client_seq: seq,
-            });
-        }
+        self.queue_room_command(listen_together::OutboundCmd::SyncListAndPlay {
+            room_id,
+            user_id: uid,
+            list_version: ver,
+            song_ids: ids,
+            target_song_id: tgt,
+            former_song_id: frm,
+            play_status: "PLAY".to_string(),
+            progress_ms: 0,
+            client_seq: seq,
+        });
     }
 
     pub(in crate::app_ui) fn report_listen_together_local_control(&mut self, action: &str, seek_sec: Option<f64>) {
@@ -2698,20 +2654,15 @@ impl AppUi {
         if self.wake_hwnd == 0 {
             return;
         }
-        if self.listen_together.cmd_tx.is_none() {
-            self.start_listen_together_poller();
-        }
-        if let Some(ref tx) = self.listen_together.cmd_tx {
-            let _ = tx.send(listen_together::OutboundCmd::PlayControl {
-                room_id,
-                command_type: cmd_type.to_string(),
-                target_song_id: cur_id.clone(),
-                former_song_id: cur_id,
-                play_status: play_status.to_string(),
-                progress_ms: prog_ms,
-                client_seq: seq,
-            });
-        }
+        self.queue_room_command(listen_together::OutboundCmd::PlayControl {
+            room_id,
+            command_type: cmd_type.to_string(),
+            target_song_id: cur_id.clone(),
+            former_song_id: cur_id,
+            play_status: play_status.to_string(),
+            progress_ms: prog_ms,
+            client_seq: seq,
+        });
     }
 
     pub(in crate::app_ui) fn refresh_listen_together_vip_warning(&mut self) {
@@ -2814,8 +2765,13 @@ impl AppUi {
         if st.remote_list_version > self.listen_together.list_version {
             self.listen_together.list_version = st.remote_list_version;
         }
+        let retry_list = self.listen_together.room_tracks.is_empty()
+            && self
+                .listen_together
+                .list_requested_at
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10));
         let playlist_updated = !st.remote_playlist_ids.is_empty()
-            && (self.listen_together.room_tracks.is_empty()
+            && (retry_list
                 || st.remote_list_version > self.listen_together.last_synced_list_version);
         if playlist_updated {
             self.listen_together.last_synced_list_version = st.remote_list_version;
@@ -2848,6 +2804,15 @@ impl AppUi {
             }
         }
 
+        // Until the room has our command it still tells the old state.
+        if self
+            .listen_together
+            .cmds_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            self.listen_together.last_local_cmd_at = Instant::now();
+        }
         let since_local = self.listen_together.last_local_cmd_at.elapsed().as_secs_f32();
         let local_playing = self.smtc.status == "Playing";
         let local_ms = (self.live_position().max(0.0) * 1000.0).round() as i64;

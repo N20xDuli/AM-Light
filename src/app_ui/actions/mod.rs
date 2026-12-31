@@ -412,10 +412,7 @@ impl AppUi {
                         c.new_msg_count = 0;
                     }
                 }
-                self.ne_inbox.active_thread = Some((peer_uid, nickname, avatar_url));
-                self.ne_inbox.thread_messages.clear();
-                self.ne_inbox.scroll_y = 0.0;
-                self.ne_inbox.composer_focused = true;
+                self.ne_inbox.open_thread(peer_uid, nickname, avatar_url);
                 self.dispatch_netease_inbox_thread_fetch(peer_uid);
             }
             UiAction::NetEaseInboxBackToList => {
@@ -427,19 +424,19 @@ impl AppUi {
                 self.ne_inbox.composer_focused = true;
             }
             UiAction::NetEaseInboxSend => {
-                if let Some((peer_uid, _, _)) = self.ne_inbox.active_thread.as_ref().map(|t| (t.0, (), ())) {
-                    let text = self.ne_inbox.composer_text.trim().to_string();
-                    let ck = self.settings.netease_cookie.clone();
-                    if !text.is_empty() && netease_api::has_music_u_cookie(&ck) && !self.ne_inbox.sending {
-                        self.ne_inbox.sending = true;
-                        let tx = self.tx.clone();
-                        let hwnd = self.wake_hwnd;
-                        self.rt.spawn(async move {
-                            let res = netease_api::send_private_message(&ck, peer_uid, &text).await;
-                            let _ = tx.send(AsyncMsg::NetEaseInboxSendFinished { peer_uid, text, res });
-                            Self::post_ui_wake(hwnd);
-                        });
-                    }
+                let ck = self.settings.netease_cookie.clone();
+                let message = netease_api::has_music_u_cookie(&ck)
+                    .then(|| self.ne_inbox.take_message())
+                    .flatten();
+                if let Some((peer_uid, text)) = message {
+                    let account = self.ne_inbox.account;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let res = netease_api::send_private_message(&ck, peer_uid, &text).await;
+                        let _ = tx.send(AsyncMsg::NetEaseInboxSendFinished { account, peer_uid, text, res });
+                        Self::post_ui_wake(hwnd);
+                    });
                 }
             }
             UiAction::NetEaseInboxMarkAllRead => {
@@ -449,11 +446,15 @@ impl AppUi {
                 }
                 let ck = self.settings.netease_cookie.clone();
                 if netease_api::has_music_u_cookie(&ck) {
+                    let account = self.ne_inbox.account;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
                     self.rt.spawn(async move {
-                        let _ = netease_api::mark_all_messages_read(&ck).await;
+                        let res = netease_api::mark_all_messages_read(&ck).await;
+                        let _ = tx.send(AsyncMsg::NetEaseInboxMarkedRead { account, res });
+                        Self::post_ui_wake(hwnd);
                     });
                 }
-                self.set_banner("已将所有网易云消息标为已读".to_string(), false);
             }
             UiAction::NetEaseInboxRefresh => {
                 let tab = self.ne_inbox.active_tab;
@@ -1688,11 +1689,18 @@ impl AppUi {
                 self.save_settings();
             }
             UiAction::StartNetEaseQrLogin => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let seq = self.netease_qr_seq.fetch_add(1, Relaxed).wrapping_add(1);
+                let active_seq = std::sync::Arc::clone(&self.netease_qr_seq);
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.set_banner("正在生成二维码…".to_string(), false);
                 self.rt.spawn(async move {
-                    match netease_api::start_qr_login().await {
+                    let started = netease_api::start_qr_login().await;
+                    if active_seq.load(Relaxed) != seq {
+                        return;
+                    }
+                    match started {
                         Ok(qr) => {
                             let key = qr.unikey.clone();
                             let _ = tx.send(AsyncMsg::NetEaseQrStarted(qr));
@@ -1700,7 +1708,11 @@ impl AppUi {
                             // Poll QR status cleanly in background (up to ~120s)
                             for _ in 0..75 {
                                 tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-                                match netease_api::poll_qr_login(&key).await {
+                                let polled = netease_api::poll_qr_login(&key).await;
+                                if active_seq.load(Relaxed) != seq {
+                                    return;
+                                }
+                                match polled {
                                     Ok(res) => {
                                         let done = res.code == 800 || res.code == 803;
                                         let _ = tx.send(AsyncMsg::NetEaseQrPolled {
@@ -1711,12 +1723,20 @@ impl AppUi {
                                         });
                                         Self::post_ui_wake(hwnd);
                                         if done {
-                                            break;
+                                            return;
                                         }
                                     }
                                     Err(_) => {}
                                 }
                             }
+                            // Nobody asks about this code any more, so it must not look usable.
+                            let _ = tx.send(AsyncMsg::NetEaseQrPolled {
+                                unikey: key,
+                                code: 800,
+                                message: "二维码已过期，请点击刷新".to_string(),
+                                cookie: None,
+                            });
+                            Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
                             let _ = tx.send(AsyncMsg::BannerError(e));
@@ -1734,7 +1754,7 @@ impl AppUi {
                 self.qr_zoom_open = false;
             }
             UiAction::CancelNetEaseQrLogin => {
-                self.netease_qr = None;
+                self.end_netease_qr();
                 self.qr_zoom_open = false;
             }
             UiAction::PasteNetEaseCookie => {
@@ -1748,6 +1768,7 @@ impl AppUi {
             }
             UiAction::ClearNetEaseAuth => {
                 self.settings.netease_cookie.clear();
+                self.ne_inbox.reset();
                 self.settings.netease_uid = 0;
                 self.settings.netease_nickname.clear();
                 self.settings.netease_avatar_url.clear();
@@ -1757,7 +1778,7 @@ impl AppUi {
                 self.netease_liked_ids.clear();
                 self.bump_sidebar_epoch();
                 self.save_settings();
-                self.netease_qr = None;
+                self.end_netease_qr();
                 self.netease_account = netease_api::NetEaseAccountInfo {
                     logged_in: false,
                     message: "已退出登录".to_string(),
@@ -2302,19 +2323,30 @@ impl AppUi {
                 self.nas_editor.focused_field = Some(0);
             }
             UiAction::StartKuGouQrLogin(mode) => {
+                use std::sync::atomic::Ordering::Relaxed;
                 self.kugou_qr_mode = mode;
+                let seq = self.kugou_qr_seq.fetch_add(1, Relaxed).wrapping_add(1);
+                let active_seq = std::sync::Arc::clone(&self.kugou_qr_seq);
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.set_banner("正在生成二维码…".to_string(), false);
                 self.rt.spawn(async move {
-                    match kugou_api::generate_qr_login_with_mode(mode).await {
+                    let started = kugou_api::generate_qr_login_with_mode(mode).await;
+                    if active_seq.load(Relaxed) != seq {
+                        return;
+                    }
+                    match started {
                         Ok(qr) => {
                             let key = qr.unikey.clone();
                             let _ = tx.send(AsyncMsg::KuGouQrStarted(qr));
                             Self::post_ui_wake(hwnd);
                             for _ in 0..90 {
                                 tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-                                if let Ok(res) = kugou_api::poll_qr_login_with_mode(&key, mode).await {
+                                let polled = kugou_api::poll_qr_login_with_mode(&key, mode).await;
+                                if active_seq.load(Relaxed) != seq {
+                                    return;
+                                }
+                                if let Ok(res) = polled {
                                     let done = res.code == 4 || res.code == 0;
                                     let _ = tx.send(AsyncMsg::KuGouQrPolled {
                                         unikey: key.clone(),
@@ -2322,10 +2354,19 @@ impl AppUi {
                                     });
                                     Self::post_ui_wake(hwnd);
                                     if done {
-                                        break;
+                                        return;
                                     }
                                 }
                             }
+                            let _ = tx.send(AsyncMsg::KuGouQrPolled {
+                                unikey: key,
+                                res: kugou_api::KuGouQrPollResult {
+                                    code: 0,
+                                    message: "二维码已过期，请点击刷新".to_string(),
+                                    ..Default::default()
+                                },
+                            });
+                            Self::post_ui_wake(hwnd);
                         }
                         Err(e) => {
                             let _ = tx.send(AsyncMsg::BannerError(e));
@@ -2335,7 +2376,7 @@ impl AppUi {
                 });
             }
             UiAction::CancelKuGouQrLogin => {
-                self.kugou_qr = None;
+                self.end_kugou_qr();
                 self.qr_zoom_open = false;
             }
             UiAction::PasteKuGouCookie => {
@@ -2359,6 +2400,9 @@ impl AppUi {
                 }
             }
             UiAction::ClearKuGouAuth => {
+                if kugou_api::parse_kugou_cookie(&self.settings.kugou_cookie).is_lite() {
+                    self.settings.kugou_dfid.clear();
+                }
                 self.settings.kugou_cookie.clear();
                 self.settings.kugou_uid = 0;
                 self.settings.kugou_nickname.clear();
@@ -2366,7 +2410,7 @@ impl AppUi {
                 self.bump_sidebar_epoch();
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
-                self.kugou_qr = None;
+                self.end_kugou_qr();
                 self.kugou_account = kugou_api::KuGouAccountInfo {
                     logged_in: false,
                     message: "已退出登录".to_string(),
@@ -4751,12 +4795,12 @@ impl AppUi {
                         let tx = self.tx.clone();
                         let hwnd = self.wake_hwnd;
                         self.rt.spawn(async move {
-                            let cards = netease_api::fetch_category_playlists(&cat_s, ck.as_deref(), 24)
-                                .await
-                                .unwrap_or_default();
+                            let res =
+                                netease_api::fetch_category_playlists(&cat_s, ck.as_deref(), 24)
+                                    .await;
                             let _ = tx.send(AsyncMsg::NetEaseBrowseCategoryLoaded {
                                 category: cat_s,
-                                cards,
+                                res,
                             });
                             Self::post_ui_wake(hwnd);
                         });
@@ -6674,14 +6718,19 @@ impl AppUi {
                             } else {
                                 my_uid
                             };
-                            listen_together::send_room_invite_to_friend(
+                            let sent = listen_together::send_room_invite_to_friend(
                                 friend_uid,
                                 &st.room_id,
                                 inviter,
                                 cur_sid.as_deref(),
                                 &cookie,
                             )
-                            .await?;
+                            .await;
+                            if let Err(e) = sent {
+                                // The room exists all the same, and its link can be sent by hand.
+                                let _ = tx.send(AsyncMsg::ListenTogetherCreated(Ok(st)));
+                                return Err(e);
+                            }
                             Ok::<_, String>(Some(st))
                         }
                         .await
@@ -6725,6 +6774,7 @@ impl AppUi {
                     return;
                 }
                 self.listen_together.busy = true;
+                self.listen_together.list_requested_at = Some(Instant::now());
                 let room_id = self.listen_together.room_id.clone();
                 let cookie = self.settings.netease_cookie.clone();
                 let tx = self.tx.clone();
@@ -6756,7 +6806,14 @@ impl AppUi {
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.rt.spawn(async move {
-                    let res = listen_together::end_room(&room_id, &cookie).await;
+                    let mut res = listen_together::end_room(&room_id, &cookie).await;
+                    for _ in 0..2 {
+                        if res.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        res = listen_together::end_room(&room_id, &cookie).await;
+                    }
                     let _ = tx.send(AsyncMsg::ListenTogetherEnded(res));
                     Self::post_ui_wake(hwnd);
                 });

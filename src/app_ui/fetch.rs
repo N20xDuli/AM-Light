@@ -1180,7 +1180,7 @@ impl AppUi {
                 let _ = spotify_player::control("volume", Some(saved_vol), sp_tok.as_deref()).await;
             });
         }
-        self.netease_qr = None;
+        self.end_netease_qr();
         self.qq_qr_create_seq = self.qq_qr_create_seq.wrapping_add(1);
         self.qq_qr_session = None;
         self.qq_qr_art_key = None;
@@ -1188,7 +1188,7 @@ impl AppUi {
         self.bili_qr_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bili_qr = None;
-        self.kugou_qr = None;
+        self.end_kugou_qr();
         self.nas_editor.focused_field = None;
         self.context_menu = None;
         if let Some(ap) = self.artist_picker_modal.take() {
@@ -1460,17 +1460,30 @@ impl AppUi {
         });
     }
 
+    /// Takes the QR code away and stops asking whether it was scanned.
+    pub(in crate::app_ui) fn end_netease_qr(&mut self) {
+        self.netease_qr_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.netease_qr = None;
+    }
+
+    /// See [`Self::end_netease_qr`].
+    pub(in crate::app_ui) fn end_kugou_qr(&mut self) {
+        self.kugou_qr_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.kugou_qr = None;
+    }
+
     pub fn apply_pasted_netease_cookie(&mut self, raw: &str) -> bool {
         let norm = netease_api::normalize_netease_cookie(raw);
         if !netease_api::has_music_u_cookie(&norm) {
             return false;
         }
         self.settings.netease_cookie = norm.clone();
+        self.ne_inbox.reset();
         self.bump_sidebar_epoch();
         self.netease_account.logged_in = true;
         self.netease_account.message = "正在验证账号…".to_string();
         self.save_settings();
-        self.netease_qr = None;
+        self.end_netease_qr();
         self.verify_netease_account_async(norm);
         self.set_banner("正在验证账号…".to_string(), false);
         true
@@ -1560,7 +1573,7 @@ impl AppUi {
         }
         self.bump_sidebar_epoch();
         sync_backend_runtime_globals(&self.settings);
-        self.kugou_qr = None;
+        self.end_kugou_qr();
         self.kugou_account.message = "正在验证账号…".to_string();
         self.save_settings();
         self.verify_kugou_account_async(norm, true);
@@ -1608,7 +1621,7 @@ impl AppUi {
         self.bili_qr_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bili_qr = None;
-        self.kugou_qr = None;
+        self.end_kugou_qr();
         self.bili_account.message = "正在验证账号…".to_string();
         self.save_settings();
         self.verify_bili_account_async(trimmed.to_string(), true);

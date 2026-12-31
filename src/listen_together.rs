@@ -40,6 +40,72 @@ pub enum OutboundCmd {
     },
 }
 
+impl OutboundCmd {
+    pub fn is_seek(&self) -> bool {
+        matches!(self, Self::PlayControl { command_type, .. } if command_type.eq_ignore_ascii_case("seek"))
+    }
+
+    /// `late` is how long the command has been waiting; a playing song has moved on by that much.
+    pub async fn send(&self, late: std::time::Duration, cookie: &str) -> Result<(), String> {
+        let now_at = |status: &str, progress_ms: i64| {
+            let moved = if status == "PLAY" { late.as_millis() as i64 } else { 0 };
+            progress_ms.saturating_add(moved)
+        };
+        match self {
+            Self::SyncListAndPlay {
+                room_id,
+                user_id,
+                list_version,
+                song_ids,
+                target_song_id,
+                former_song_id,
+                play_status,
+                progress_ms,
+                client_seq,
+            } => {
+                let list = sync_list_command(room_id, *user_id, *list_version, song_ids, cookie).await;
+                send_play_command(
+                    room_id,
+                    "GOTO",
+                    target_song_id,
+                    former_song_id,
+                    play_status,
+                    now_at(play_status, *progress_ms),
+                    *client_seq,
+                    cookie,
+                )
+                .await?;
+                list.map(drop)
+            }
+            Self::PlayControl {
+                room_id,
+                command_type,
+                target_song_id,
+                former_song_id,
+                play_status,
+                progress_ms,
+                client_seq,
+            } => send_play_command(
+                room_id,
+                command_type,
+                target_song_id,
+                former_song_id,
+                play_status,
+                now_at(play_status, *progress_ms),
+                *client_seq,
+                cookie,
+            )
+            .await
+            .map(drop),
+        }
+    }
+}
+
+/// Whether the server answered and refused, rather than was not reached.
+pub fn is_server_refusal(err: &str) -> bool {
+    err.contains("(code ")
+}
+
 fn warn_hb_rate_limited(msg: &str) {
     let now = now_unix_ms();
     let prev = LAST_HB_WARN_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -315,7 +381,7 @@ async fn ne_eapi_post(api_path: &str, mut body: Value, cookie: &str) -> Result<V
                 let text = resp
                     .text()
                     .await
-                    .map_err(|e| format!("读取网易云响应失败: {e}"))?;
+                    .map_err(|e| format!("读取网易云响应失败: {}", e.without_url()))?;
                 let v: Value = serde_json::from_str(&text)
                     .map_err(|e| format!("解析网易云一起听 JSON 失败: {e}"))?;
                 return Ok(v);
@@ -324,7 +390,7 @@ async fn ne_eapi_post(api_path: &str, mut body: Value, cookie: &str) -> Result<V
                 last_err = format!("网易云一起听 HTTP {}", resp.status().as_u16());
             }
             Err(e) => {
-                last_err = format!("网易云一起听请求失败: {e}");
+                last_err = format!("网易云一起听请求失败: {}", e.without_url());
             }
         }
     }
@@ -357,13 +423,13 @@ async fn ne_fast_get(url: &str, cookie: &str) -> Result<Value, String> {
         .header("Cookie", &cookie_hdr)
         .send()
         .await
-        .map_err(|e| format!("网易云请求失败: {e}"))?;
+        .map_err(|e| format!("网易云请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("网易云 HTTP {}", resp.status().as_u16()));
     }
     resp.json::<Value>()
         .await
-        .map_err(|e| format!("解析网易云 JSON 失败: {e}"))
+        .map_err(|e| format!("解析网易云 JSON 失败: {}", e.without_url()))
 }
 
 // ============================================================================
@@ -586,7 +652,7 @@ pub async fn resolve_invite_input(raw: &str) -> Result<ParsedListenInvite, Strin
             .get(&cur_url)
             .send()
             .await
-            .map_err(|e| format!("解析网易云短链失败: {e}"))?;
+            .map_err(|e| format!("解析网易云短链失败: {}", e.without_url()))?;
 
         if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
             if let Ok(loc_str) = loc.to_str() {
@@ -1571,27 +1637,7 @@ pub async fn send_room_invite_to_friend(
     }
     let share_url = build_share_url(room_id, inviter_id, song_id);
     let msg_text = format!("我的耳机分你一半，和我一起听歌吧～ {share_url}");
-    let json = ne_eapi_post(
-        "/api/msg/private/send",
-        json!({
-            "type": "text",
-            "msg": msg_text,
-            "userIds": format!("[{friend_uid}]"),
-        }),
-        cookie,
-    )
-    .await?;
-    let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
-    if code == 200 {
-        Ok(())
-    } else {
-        let msg = json
-            .get("message")
-            .or_else(|| json.get("msg"))
-            .and_then(Value::as_str)
-            .unwrap_or("发送私信邀请失败");
-        Err(format!("{msg} (code {code})"))
-    }
+    netease_api::send_private_message(cookie, friend_uid, &msg_text).await
 }
 
 // ============================================================================

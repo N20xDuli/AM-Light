@@ -169,14 +169,14 @@ pub(super) async fn qq_musicu_with_exact_comm(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ 音乐接口请求失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐接口请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐接口 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐响应解析失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(bytes.len() as u64);
     serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
 }
@@ -220,14 +220,14 @@ pub(super) async fn qq_musicu_web_write(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ 音乐写接口请求失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐写接口请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐写接口 HTTP {}", resp.status().as_u16()));
     }
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("QQ 音乐写接口读取响应失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐写接口读取响应失败: {}", e.without_url()))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("QQ 音乐写接口返回空响应体".to_string());
@@ -291,14 +291,14 @@ pub(super) async fn qq_musicu_with_comm(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ 音乐接口请求失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐接口请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐接口 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐响应解析失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(bytes.len() as u64);
     serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
 }
@@ -770,13 +770,13 @@ pub async fn verify_account_profile(raw_cookie: &str) -> Result<QQAccountProfile
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("验证 QQ 音乐账号失败: {e}"))?;
+            .map_err(|e| format!("验证 QQ 音乐账号失败: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("验证 QQ 音乐账号 HTTP {}", resp.status().as_u16()));
         }
         resp.json::<Value>()
             .await
-            .map_err(|e| format!("解析 QQ 主页信息失败: {e}"))
+            .map_err(|e| format!("解析 QQ 主页信息失败: {}", e.without_url()))
     };
     let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
     evaluate_qq_account_profile(&auth, musicu_res, legacy_res)
@@ -786,6 +786,37 @@ pub async fn verify_account(raw_cookie: &str) -> Result<QQAccountInfo, String> {
     verify_account_profile(raw_cookie)
         .await
         .map(QQAccountProfile::into_account_info)
+}
+
+const QQ_FAV_LIST_PAGE: usize = 100;
+const QQ_FAV_LIST_MAX_PAGES: usize = 20;
+
+/// The collected playlists behind the `first` page. A page that cannot be read ends the list.
+pub(super) async fn collect_qq_fav_list<F, Fut>(first: Vec<Value>, more: F) -> Vec<Value>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
+    let mut all = first;
+    let mut last_len = all.len();
+    for _ in 1..QQ_FAV_LIST_MAX_PAGES {
+        if last_len < QQ_FAV_LIST_PAGE {
+            break;
+        }
+        match more(all.len()).await {
+            // A server that ignores the offset answers the first page again.
+            Ok(page) if page.first() != all.first() => {
+                last_len = page.len();
+                all.extend(page);
+            }
+            Ok(_) => break,
+            Err(e) => {
+                crate::logger::warn("qq", &format!("Collected playlists after {}: {e}", all.len()));
+                break;
+            }
+        }
+    }
+    all
 }
 
 /// Fetches the user's QQ Music playlists combining Liked Songs (`dirid=201`), Created playlists
@@ -813,7 +844,7 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
         "faved": {
             "module": "music.musicasset.PlaylistFavRead",
             "method": "CgiGetPlaylistFavInfo",
-            "param": {"uin": fav_uin, "offset": 0, "size": 100}
+            "param": {"uin": fav_uin, "offset": 0, "size": QQ_FAV_LIST_PAGE}
         }
     });
     let legacy_url = format!(
@@ -831,10 +862,10 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("获取 QQ 个人歌单失败: {e}"))?;
+            .map_err(|e| format!("获取 QQ 个人歌单失败: {}", e.without_url()))?;
         resp.json::<Value>()
             .await
-            .map_err(|e| format!("解析歌单失败: {e}"))
+            .map_err(|e| format!("解析歌单失败: {}", e.without_url()))
     };
     let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
     if let (Err(e), Err(_)) = (&musicu_res, &legacy_res) {
@@ -889,6 +920,7 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
 
     // 4. Collected / Favorited playlists from `CgiGetPlaylistFavInfo`
     //    If cookie lacked `euin` and legacy endpoint gave `encrypt_uin`, retry fav list once!
+    let mut fav_owner = fav_uin;
     let mut fav_arr_opt = musicu_json
         .pointer("/faved/data/v_list")
         .or_else(|| musicu_json.pointer("/faved/data/list"))
@@ -905,7 +937,7 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
                 "faved": {
                     "module": "music.musicasset.PlaylistFavRead",
                     "method": "CgiGetPlaylistFavInfo",
-                    "param": {"uin": euin, "offset": 0, "size": 100}
+                    "param": {"uin": euin, "offset": 0, "size": QQ_FAV_LIST_PAGE}
                 }
             });
                 if let Ok(fj) = qq_musicu_with_exact_comm(
@@ -916,6 +948,7 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
                 .await
                 {
                     record_user_playlist_dir_mappings(&auth.uin, &fj, &Value::Null);
+                    fav_owner = euin.to_string();
                     fav_arr_opt = fj
                         .pointer("/faved/data/v_list")
                         .or_else(|| fj.pointer("/faved/data/list"))
@@ -925,8 +958,29 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
         }
     }
 
-    if let Some(arr) = fav_arr_opt {
-        for item in arr {
+    if let Some(first) = fav_arr_opt {
+        let more = |offset: usize| {
+            let payload = json!({
+                "faved": {
+                    "module": "music.musicasset.PlaylistFavRead",
+                    "method": "CgiGetPlaylistFavInfo",
+                    "param": {"uin": fav_owner, "offset": offset, "size": QQ_FAV_LIST_PAGE}
+                }
+            });
+            let comm = build_qq_web_comm(&auth, 24, &QQ_SESSION_GUID);
+            let request = qq_musicu_with_exact_comm(payload, safe_ck.as_deref(), comm);
+            async {
+                let page = request.await?;
+                record_user_playlist_dir_mappings(&auth.uin, &page, &Value::Null);
+                Ok(page
+                    .pointer("/faved/data/v_list")
+                    .or_else(|| page.pointer("/faved/data/list"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+        };
+        for item in collect_qq_fav_list(first, more).await {
             let Some(id) = item
                 .get("tid")
                 .or_else(|| item.get("dissid"))
@@ -2139,8 +2193,8 @@ pub(super) async fn resolve_writable_playlist_target(
         {
             req = req.header("Cookie", auth.normalized_cookie.as_str());
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        resp.json::<Value>().await.map_err(|e| e.to_string())
+        let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+        resp.json::<Value>().await.map_err(|e| e.without_url().to_string())
     };
 
     let (musicu_res, legacy_res) = tokio::join!(musicu_fut, legacy_fut);
@@ -2220,14 +2274,14 @@ pub(super) async fn post_qq_legacy_playlist_write(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ 音乐旧歌单写接口请求失败: {e}"))?;
+        .map_err(|e| format!("QQ 音乐旧歌单写接口请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐旧歌单写接口 HTTP {}", resp.status().as_u16()));
     }
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("读取 QQ 音乐旧歌单写接口响应失败: {e}"))?;
+        .map_err(|e| format!("读取 QQ 音乐旧歌单写接口响应失败: {}", e.without_url()))?;
     Ok(parse_qq_legacy_write_response(&body, add))
 }
 

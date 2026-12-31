@@ -470,8 +470,7 @@ impl AppUi {
             official_account,
             netease_account: init_ne_account,
             netease_qr: None,
-            netease_qr_poll_in_flight: false,
-            netease_qr_last_poll: now,
+            netease_qr_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             qq_account: init_qq_account,
             qq_qr_session: None,
             qq_qr_poll_in_flight: false,
@@ -481,6 +480,7 @@ impl AppUi {
             qq_qr_create_seq: 0,
             kugou_account: init_kg_account,
             kugou_qr: None,
+            kugou_qr_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             kugou_qr_mode: kugou_api::KuGouQrLoginMode::Standard,
             local_home_summary: String::new(),
             local_scanning: false,
@@ -5062,6 +5062,25 @@ impl AppUi {
             self.sidebar_playlists.clear();
         }
         self.save_playlist_cache_async();
+    }
+
+    /// Has a playlist read again the next time it is opened, because its songs changed.
+    pub(in crate::app_ui) fn forget_playlist_page(&mut self, backend: PlaybackBackend, id: &str) {
+        self.lib_route_fetched_at.remove(&Self::lib_route_cache_key(backend, "songs"));
+        let (start, end) = (format!("{backend:?}:"), format!(":{id}"));
+        let kinds: Vec<String> = self
+            .detail_mem_cache
+            .keys()
+            .chain(self.detail_history_cache.iter().map(|(key, _, _)| key))
+            .filter_map(|key| key.strip_prefix(&start)?.strip_suffix(&end))
+            .map(str::to_string)
+            .collect();
+        for kind in kinds {
+            self.invalidate_container_detail_cache(backend, &kind, id);
+        }
+        if self.playlist_cache.details.remove(id).is_some() {
+            self.save_playlist_cache_async();
+        }
     }
 
     pub(in crate::app_ui) fn invalidate_container_detail_cache(

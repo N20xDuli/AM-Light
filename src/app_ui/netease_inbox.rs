@@ -11,6 +11,8 @@ use crate::netease_api::{
 
 #[derive(Clone, Debug)]
 pub struct NetEaseInboxUiState {
+    /// Counts sign-ins and sign-outs, so that answers for the previous account are dropped.
+    pub account: u64,
     pub open: bool,
     /// `0` = 私信, `1` = 评论, `2` = @我, `3` = 通知
     pub active_tab: u8,
@@ -27,10 +29,14 @@ pub struct NetEaseInboxUiState {
     pub thread_messages: Vec<NePrivateMessageItem>,
     pub thread_loading: bool,
     pub composer_text: String,
+    /// Whom the text in the box is for.
+    pub composer_peer: u64,
     pub composer_focused: bool,
     pub sending: bool,
     pub scroll_y: f32,
     pub max_scroll_y: f32,
+    /// The next frame shows the newest message of the thread.
+    pub scroll_to_end: bool,
     pub last_unread_poll: Option<Instant>,
     pub create_playlist_open: bool,
     pub create_playlist_name: String,
@@ -40,6 +46,7 @@ pub struct NetEaseInboxUiState {
 impl Default for NetEaseInboxUiState {
     fn default() -> Self {
         Self {
+            account: 0,
             open: false,
             active_tab: 0,
             modal_rect: RectF::default(),
@@ -54,10 +61,12 @@ impl Default for NetEaseInboxUiState {
             thread_messages: Vec::new(),
             thread_loading: false,
             composer_text: String::new(),
+            composer_peer: 0,
             composer_focused: false,
             sending: false,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
+            scroll_to_end: false,
             last_unread_poll: None,
             create_playlist_open: false,
             create_playlist_name: String::new(),
@@ -67,6 +76,56 @@ impl Default for NetEaseInboxUiState {
 }
 
 impl NetEaseInboxUiState {
+    /// Forgets everything of the account that was signed in.
+    pub fn reset(&mut self) {
+        *self = Self { account: self.account.wrapping_add(1), ..Self::default() };
+    }
+
+    pub fn open_thread(&mut self, peer_uid: u64, nickname: String, avatar_url: Option<String>) {
+        self.active_thread = Some((peer_uid, nickname, avatar_url));
+        self.thread_messages.clear();
+        // What was typed for somebody else must not be sent to this person.
+        if self.composer_peer != peer_uid {
+            self.composer_text.clear();
+            self.composer_peer = peer_uid;
+        }
+        self.composer_focused = true;
+        self.scroll_y = 0.0;
+    }
+
+    /// Takes the typed text to send it. The box is free for the next message at once.
+    pub fn take_message(&mut self) -> Option<(u64, String)> {
+        let peer_uid = self.active_thread.as_ref()?.0;
+        let text = self.composer_text.trim().to_string();
+        if text.is_empty() || self.sending {
+            return None;
+        }
+        self.composer_text.clear();
+        self.sending = true;
+        Some((peer_uid, text))
+    }
+
+    /// Puts a message that was not sent back into the box it came from, unless a new one is there.
+    /// The box keeps its text while the list is shown.
+    pub fn give_back_message(&mut self, peer_uid: u64, text: String) {
+        if self.composer_peer == peer_uid && self.composer_text.is_empty() {
+            self.composer_text = text;
+        }
+    }
+
+    /// The answer for one tab. The user may be looking at another one by now, which is still
+    /// loading or has an error of its own.
+    pub fn finish_tab_load(&mut self, tab: u8, res: Result<(), String>) {
+        if tab == self.active_tab {
+            self.loading = false;
+            self.error = res.err();
+        }
+    }
+
+    pub fn is_open_thread(&self, peer_uid: u64) -> bool {
+        self.active_thread.as_ref().is_some_and(|t| t.0 == peer_uid)
+    }
+
     pub fn scroll_by(&mut self, delta_px: f32) {
         self.scroll_y = (self.scroll_y - delta_px).clamp(0.0, self.max_scroll_y);
     }
@@ -151,12 +210,13 @@ impl AppUi {
             return;
         }
         self.ne_inbox.last_unread_poll = Some(Instant::now());
+        let account = self.ne_inbox.account;
         let ck = self.settings.netease_cookie.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
-            if let Ok(cnt) = netease_api::fetch_msg_unread_counts(&ck).await {
-                let _ = tx.send(AsyncMsg::NetEaseInboxUnreadLoaded(cnt));
+            if let Ok(counts) = netease_api::fetch_msg_unread_counts(&ck).await {
+                let _ = tx.send(AsyncMsg::NetEaseInboxUnreadLoaded { account, counts });
                 Self::post_ui_wake(hwnd);
             }
         });
@@ -172,31 +232,33 @@ impl AppUi {
         let uid = self.settings.netease_uid;
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        let account = self.ne_inbox.account;
         self.ne_inbox.loading = true;
         self.ne_inbox.error = None;
         self.rt.spawn(async move {
             match tab {
                 0 => {
                     let res = netease_api::fetch_private_conversations(&ck, 0, 30).await;
-                    let _ = tx.send(AsyncMsg::NetEaseInboxConversationsLoaded(res));
+                    let _ = tx.send(AsyncMsg::NetEaseInboxConversationsLoaded { account, res });
                 }
                 1 => {
                     let res = netease_api::fetch_comment_notices(&ck, uid, 30).await;
-                    let _ = tx.send(AsyncMsg::NetEaseInboxNoticesLoaded { tab: 1, res });
+                    let _ = tx.send(AsyncMsg::NetEaseInboxNoticesLoaded { account, tab: 1, res });
                 }
                 2 => {
                     let res = netease_api::fetch_at_mentions(&ck, 30).await;
-                    let _ = tx.send(AsyncMsg::NetEaseInboxNoticesLoaded { tab: 2, res });
+                    let _ = tx.send(AsyncMsg::NetEaseInboxNoticesLoaded { account, tab: 2, res });
                 }
                 _ => {
                     let res = netease_api::fetch_system_notices(&ck, 30).await;
-                    let _ = tx.send(AsyncMsg::NetEaseInboxNoticesLoaded { tab: 3, res });
+                    let _ = tx.send(AsyncMsg::NetEaseInboxNoticesLoaded { account, tab: 3, res });
                 }
             }
-            if let Ok(cnt) = netease_api::fetch_msg_unread_counts(&ck).await {
-                let _ = tx.send(AsyncMsg::NetEaseInboxUnreadLoaded(cnt));
-            }
             Self::post_ui_wake(hwnd);
+            if let Ok(counts) = netease_api::fetch_msg_unread_counts(&ck).await {
+                let _ = tx.send(AsyncMsg::NetEaseInboxUnreadLoaded { account, counts });
+                Self::post_ui_wake(hwnd);
+            }
         });
     }
 
@@ -205,10 +267,11 @@ impl AppUi {
         let self_uid = self.settings.netease_uid;
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        let account = self.ne_inbox.account;
         self.ne_inbox.thread_loading = true;
         self.rt.spawn(async move {
             let res = netease_api::fetch_private_history(&ck, peer_uid, self_uid, 40).await;
-            let _ = tx.send(AsyncMsg::NetEaseInboxThreadLoaded { peer_uid, res });
+            let _ = tx.send(AsyncMsg::NetEaseInboxThreadLoaded { account, peer_uid, res });
             Self::post_ui_wake(hwnd);
         });
     }
@@ -313,6 +376,22 @@ impl AppUi {
             let composer_h = 56.0f32;
             let body_r = RectF::new(modal.x, modal.y + header_h, modal.w, modal.h - header_h - composer_h);
             let now_sec = current_unix_sec();
+            let bubble_max_w = (inner_w * 0.74).max(160.0);
+            let bubble_h = |r: &mut D2DRenderer, msg: &NePrivateMessageItem| {
+                let txt_h = r
+                    .measure_wrapped_text_height(&msg.text, bubble_max_w - 22.0, 12.6, 400)
+                    .ceil()
+                    .max(18.0);
+                let invite_h = if msg.invite_room_id.is_some() { 36.0 } else { 0.0 };
+                (txt_h, txt_h + 16.0 + invite_h)
+            };
+            if std::mem::take(&mut inbox.scroll_to_end) {
+                let time_h = |m: &NePrivateMessageItem| if m.time_ms > 0 { 16.0 } else { 0.0 };
+                let total_h: f32 = (inbox.thread_messages.iter())
+                    .map(|m| time_h(m) + bubble_h(r, m).1 + 12.0)
+                    .sum();
+                inbox.scroll_y = (total_h + 12.0 - body_r.h).max(0.0);
+            }
             let mut cy = body_r.y + 12.0 - inbox.scroll_y;
             let start_y = cy;
 
@@ -341,14 +420,8 @@ impl AppUi {
                 );
             } else {
                 for msg in &inbox.thread_messages {
-                    let bubble_max_w = (inner_w * 0.74).max(160.0);
-                    let txt_h = r
-                        .measure_wrapped_text_height(&msg.text, bubble_max_w - 22.0, 12.6, 400)
-                        .ceil()
-                        .max(18.0);
                     let has_invite = msg.invite_room_id.is_some();
-                    let extra_h = if has_invite { 36.0 } else { 0.0 };
-                    let bh = txt_h + 16.0 + extra_h;
+                    let (txt_h, bh) = bubble_h(r, msg);
                     let bw = (r.measure_single_line_text_width(&msg.text, 12.6, 400).ceil() + 24.0)
                         .clamp(if has_invite { 164.0 } else { 48.0 }, bubble_max_w);
                     let bx = if msg.is_self {
@@ -864,5 +937,52 @@ impl AppUi {
                 action: UiAction::SubmitNetEaseCreatePlaylist,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_only_goes_to_the_person_it_was_typed_for() {
+        let mut inbox = NetEaseInboxUiState::default();
+        let write = |inbox: &mut NetEaseInboxUiState, text: &str| {
+            text.chars().for_each(|c| inbox.push_composer_char(c));
+        };
+        inbox.open_thread(1, "A".to_string(), None);
+        write(&mut inbox, "for A");
+        inbox.open_thread(2, "B".to_string(), None);
+        assert_eq!(inbox.take_message(), None, "the draft for A is not in B's box");
+
+        write(&mut inbox, "hello");
+        assert_eq!(inbox.take_message(), Some((2, "hello".to_string())));
+        write(&mut inbox, "next");
+        assert_eq!(inbox.take_message(), None, "one at a time");
+        inbox.sending = false;
+        inbox.give_back_message(2, "hello".to_string());
+        assert_eq!(inbox.composer_text, "next", "a failed message does not replace a newer one");
+
+        inbox.composer_text.clear();
+        inbox.give_back_message(1, "for A".to_string());
+        assert_eq!(inbox.composer_text, "");
+        inbox.active_thread = None;
+        inbox.give_back_message(2, "hello".to_string());
+        inbox.open_thread(2, "B".to_string(), None);
+        assert_eq!(inbox.composer_text, "hello", "it failed while the list was open");
+    }
+
+    #[test]
+    fn an_answer_belongs_to_its_tab_and_account() {
+        let mut inbox = NetEaseInboxUiState { active_tab: 2, loading: true, ..Default::default() };
+        inbox.finish_tab_load(1, Err("offline".to_string()));
+        assert!(inbox.loading && inbox.error.is_none());
+        inbox.finish_tab_load(2, Err("offline".to_string()));
+        assert!(!inbox.loading && inbox.error.is_some());
+
+        inbox.conversations.push(NePrivateConversation::default());
+        inbox.reset();
+        assert_eq!(inbox.account, 1);
+        assert!(inbox.conversations.is_empty());
     }
 }

@@ -681,7 +681,6 @@ static ROWS: &[Row] = &[
     ("网易云好友", ["網易雲好友", "NetEase Friend", "NetEase の友だち", "넷이즈 친구"]),
     ("云村好友", ["雲村好友", "NetEase Friend", "NetEase の友だち", "넷이즈 친구"]),
     ("无效的好友 ID 或房间号", ["無效的好友 ID 或房間號", "Invalid friend ID or room ID", "友だち ID またはルーム ID が無効です", "친구 ID 또는 방 ID가 잘못되었습니다"]),
-    ("发送私信邀请失败", ["傳送私訊邀請失敗", "Couldn't send the invite message", "招待メッセージを送信できませんでした", "초대 메시지를 보내지 못했습니다"]),
     ("{n} 首曲目", ["{} 首曲目", "{} tracks", "{} 曲", "{}곡"]),
     ("序列化歌单 JSON 失败: {t}", ["序列化歌單 JSON 失敗: {}", "Couldn't serialize the playlist JSON: {}", "プレイリスト JSON をシリアル化できませんでした: {}", "플레이리스트 JSON 직렬화 실패: {}"]),
     ("导出目标路径为空", ["匯出目標路徑為空", "The export path is empty", "書き出し先のパスが空です", "내보낼 대상 경로가 비어 있습니다"]),

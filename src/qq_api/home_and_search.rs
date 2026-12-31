@@ -984,11 +984,11 @@ pub(super) async fn fetch_legacy_radio_tracks(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("拉取 QQ 电台曲目失败: {e}"))?;
+        .map_err(|e| format!("拉取 QQ 电台曲目失败: {}", e.without_url()))?;
     let json: Value = resp
         .json()
         .await
-        .map_err(|e| format!("解析 QQ 电台曲目失败: {e}"))?;
+        .map_err(|e| format!("解析 QQ 电台曲目失败: {}", e.without_url()))?;
     let mut tracks = Vec::new();
     if let Some(arr) = json.get("data").and_then(Value::as_array) {
         for v in arr {

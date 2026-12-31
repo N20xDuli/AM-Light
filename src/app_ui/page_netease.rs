@@ -910,7 +910,8 @@ impl AppUi {
                         y += 24.0;
                     }
                 } else {
-                    y = self.draw_skeleton_card_grid(r, x0, y, w, 2);
+                    let again = UiAction::SetBrowseCategoryFilter(active_tab as u8);
+                    y = self.draw_load_failed_notice(r, x0, y, w, again);
                 }
             }
         }
