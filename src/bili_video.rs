@@ -724,20 +724,26 @@ pub fn plan_stream_order(
                 if is_target { 0u8 } else { 1u8 },
                 if is_target { 0u8 } else { cap_tier },
                 if is_target { 0u8 } else { sw_tier },
-                over_cap,
+                u32::from(over_cap),
                 height_dist,
                 Reverse(s.qn),
                 Reverse(s.bandwidth),
                 idx,
             )
         } else {
-            let codec_tier = if has_hw { hw_tier } else { sw_tier };
+            // A graphics card decodes any size, so there the wanted size counts before the codec. On
+            // the processor a cheap codec counts first.
+            let (first, second) = if has_hw {
+                (height_dist, u32::from(hw_tier))
+            } else {
+                (u32::from(sw_tier), height_dist)
+            };
             (
                 over_cap,
                 cap_tier,
-                codec_tier,
                 0u8,
-                height_dist,
+                first,
+                second,
                 Reverse(s.qn),
                 Reverse(s.bandwidth),
                 idx,
@@ -8654,6 +8660,14 @@ mod tests {
         // Auto + HW: within cap (<=1080), HEVC > AV1 > AVC, then above cap (4K HEVC).
         let auto_hw = plan_stream_order(&streams, BiliVideoCodecPref::Auto, 1080, all_hw, true);
         assert_eq!(auto_hw, vec![1, 2, 0, 3, 4]);
+
+        // A codec the video offers only in a small size does not lower the picture.
+        let mut few_hevc = streams.clone();
+        few_hevc.remove(1);
+        few_hevc.push(make_stream(32, 480, BiliVideoCodec::Hevc, 400_000));
+        few_hevc.retain(|s| s.codec != BiliVideoCodec::Av1);
+        let best = plan_stream_order(&few_hevc, BiliVideoCodecPref::Auto, 1080, all_hw, true)[0];
+        assert_eq!((few_hevc[best].codec, few_hevc[best].height), (BiliVideoCodec::Avc, 1080));
 
         // Auto + SW-only: AVC > HEVC > AV1, with undecodable AV1 below decodable AVC/HEVC.
         let sw_caps = VideoCodecCapabilities {
