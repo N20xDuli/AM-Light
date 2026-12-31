@@ -1777,6 +1777,11 @@ float4 main(PSInput input) : SV_TARGET {
         let bc = ready_bc.expect("async shader compile must complete within 8s");
         assert!(is_valid_dxbc(&bc));
         assert!(ram_cache_len() >= 1);
+        // The worker puts the result into memory first and ends the job a moment later.
+        while ASYNC_COMPILER.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight.contains(&hash) {
+            assert!(Instant::now() < deadline, "the job never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         // Clearing RAM cache releases in-process blobs, while next lookup hits disk synchronously.
         clear_ram_cache();
