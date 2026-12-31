@@ -29,7 +29,8 @@ use crate::backends::{
 };
 use crate::custom_sources::js_runtime::{
     aes128_decrypt_bytes, aes128_encrypt_bytes, execute_bridged_http_with_policy,
-    extract_js_error, hmac_sha256_hex, install_rust_bridges, settle_js_value_to_json,
+    current_call_cancel, extract_js_error, hmac_sha256_hex, install_rust_bridges, run_cancellable,
+    settle_js_value_to_json,
     validate_http_url, JS_BOOTSTRAP_SHIM, JS_HTTP_RUNTIME,
 };
 use crate::plugins::discovery::is_reparse_point;
@@ -1610,6 +1611,7 @@ enum HostCmd {
         op: String,
         payload_json: String,
         timeout: Duration,
+        cancel: Option<CancelFlag>,
         reply: SyncSender<Result<JsonValue, String>>,
     },
     CallPluginRaw {
@@ -1797,10 +1799,15 @@ impl WorkerState {
                 op,
                 payload_json,
                 timeout,
+                cancel,
                 reply,
             } => {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return;
+                }
                 LAST_PLUGIN_HOOK_TID.store(current_os_thread_id(), Ordering::Release);
-                let res = self.invoke_plugin_json(host_id, &plugin_id, &op, &payload_json, timeout);
+                let res =
+                    self.invoke_plugin_json(host_id, &plugin_id, &op, &payload_json, timeout, cancel);
                 let _ = reply.send(res);
             }
             HostCmd::CallPluginRaw {
@@ -1949,6 +1956,7 @@ impl WorkerState {
         op: &str,
         payload_json: &str,
         timeout: Duration,
+        cancel: Option<CancelFlag>,
     ) -> Result<JsonValue, String> {
         self.ensure_plugin_slot(host_id, plugin_id)?;
         let key = (host_id, plugin_id.to_string());
@@ -1969,6 +1977,7 @@ impl WorkerState {
                 .dispatch
                 .as_ref()
                 .ok_or_else(|| format!("plugin '{plugin_id}' dispatch unavailable"))?;
+            slot.guard.set_cancel(cancel);
             let _active = slot.guard.arm(timeout);
             let res: Result<JsonValue, (String, bool)> = ctx.with(|ctx| {
                 let func = dispatch
@@ -2018,6 +2027,7 @@ impl WorkerState {
                 .dispatch
                 .as_ref()
                 .ok_or_else(|| format!("plugin '{plugin_id}' dispatch unavailable"))?;
+            slot.guard.set_cancel(None);
             let _active = slot.guard.arm(timeout);
             let res: Result<String, (String, bool)> = ctx.with(|ctx| {
                 let func = dispatch
@@ -2340,7 +2350,7 @@ fn build_plugin_bridge_object<'js>(
             &guard.http_requests,
             &rt_handle,
             Some(&allow_owned),
-            None,
+            guard.cancel_flag(),
         )
     })
     .map_err(|e| e.to_string())?;
@@ -2890,6 +2900,7 @@ impl JsPluginHost {
             op: op.to_string(),
             payload_json,
             timeout,
+            cancel: current_call_cancel(),
             reply,
         })?
     }
@@ -3501,9 +3512,7 @@ impl MusicBackend for JsMusicBackendAdapter {
         let host = Arc::clone(&self.host);
         let pid = self.plugin_id.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || host.music_home(&pid).map(|p| p.to_home_page_data()))
-                .await
-                .map_err(|e| format!("plugin home task failed: {e}"))?
+            run_cancellable(move || host.music_home(&pid).map(|p| p.to_home_page_data())).await
         })
     }
 
@@ -3515,12 +3524,11 @@ impl MusicBackend for JsMusicBackendAdapter {
         let host = Arc::clone(&self.host);
         let pid = self.plugin_id.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_cancellable(move || {
                 host.music_search(&pid, &query, 1, 30)
                     .map(|p| p.tracks.iter().map(PluginTrack::to_agent_track).collect())
             })
             .await
-            .map_err(|e| format!("plugin search task failed: {e}"))?
         })
     }
 
@@ -3532,12 +3540,11 @@ impl MusicBackend for JsMusicBackendAdapter {
         let host = Arc::clone(&self.host);
         let pid = self.plugin_id.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_cancellable(move || {
                 host.music_search(&pid, &query, 1, 30)
                     .map(|p| p.to_platform_search_result())
             })
             .await
-            .map_err(|e| format!("plugin catalog search task failed: {e}"))?
         })
     }
 
@@ -3551,12 +3558,11 @@ impl MusicBackend for JsMusicBackendAdapter {
         let host = Arc::clone(&self.host);
         let pid = self.plugin_id.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_cancellable(move || {
                 host.music_detail(&pid, &kind, &id)
                     .map(|d| d.to_platform_detail())
             })
             .await
-            .map_err(|e| format!("plugin detail task failed: {e}"))?
         })
     }
 
@@ -3582,11 +3588,10 @@ impl MusicBackend for JsMusicBackendAdapter {
             quality
         };
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_cancellable(move || {
                 host.music_resolve_stream(&pid, &track_owned, &quality)
             })
             .await
-            .map_err(|e| format!("plugin resolve_stream task failed: {e}"))?
         })
     }
 }
@@ -3734,6 +3739,40 @@ module.exports = {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_plugin_search_frees_the_thread_for_the_next_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let guard = ScopedTestDataDir::temp_unique("qjs_drop");
+        let host = Arc::new(JsPluginHost::new_for_test(guard.root()));
+        let manifest = make_manifest("com.example.search", &["127.0.0.1"]);
+        let code = format!(
+            "module.exports = {{ async search(q) {{
+               if (q !== 'last') await am.fetch('{url}');
+               return {{ tracks: [{{ id: '1', title: q, artist: 'A' }}] }}; }} }};"
+        );
+        host.load_plugin_from_manifest(guard.root(), manifest.clone(), &code)
+            .unwrap();
+        let backend = Arc::new(JsMusicBackendAdapter::from_manifest(
+            &manifest,
+            crate::backends::intern_plugin_backend_id("com.example.search"),
+            Arc::clone(&host),
+        ));
+        let search = |q: &str| {
+            let (backend, q) = (Arc::clone(&backend), q.to_string());
+            tokio::spawn(async move { backend.search_tracks(q, Default::default()).await })
+        };
+        let first = search("a");
+        let (_sock, _) = listener.accept().await.unwrap();
+        first.abort();
+        let found = tokio::time::timeout(Duration::from_secs(5), search("last"))
+            .await
+            .expect("the dropped search no longer holds the thread")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found[0].name, "last");
     }
 
     /// Each edit of the search field drops the previous search. Its script must neither run later

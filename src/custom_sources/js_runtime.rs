@@ -1240,6 +1240,11 @@ thread_local! {
     static CALL_CANCEL: std::cell::RefCell<Option<CancelFlag>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The flag of the [`run_cancellable`] call this thread is in.
+pub(crate) fn current_call_cancel() -> Option<CancelFlag> {
+    CALL_CANCEL.with(|c| c.borrow().clone())
+}
+
 /// Runs a script call on a blocking thread. Dropping the returned future (search field edited,
 /// track skipped) takes the call out of the worker's queue or ends its request, so that the next
 /// one does not have to wait behind it.
@@ -1261,7 +1266,7 @@ pub(crate) async fn run_cancellable<T: Send + 'static>(
         res
     })
     .await
-    .map_err(|e| format!("自定义音源脚本线程错误: {e}"))?
+    .map_err(|e| format!("脚本线程错误: {e}"))?
 }
 
 /// Runs a sandboxed QuickJS session on the resident `"amlight-qjs-source"` worker thread,
@@ -1278,7 +1283,7 @@ fn run_isolated_js(
         &header_meta,
         driver_js,
         timeout,
-        CALL_CANCEL.with(|c| c.borrow().clone()),
+        current_call_cancel(),
     )
 }
 
