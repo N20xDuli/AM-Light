@@ -68,7 +68,11 @@ pub const TEXT_MEASURE_CACHE_CAP: usize = 512;
 const MAX_FORMAT_CACHE_CAP: usize = 32;
 const WARMUP_EVAL_BUDGET: Duration = Duration::from_millis(250);
 const ENGINE_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
+/// How often an edited plugin script is noticed while its stage is on screen.
+const ENTRY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 const VIZ_SCAN_TTL: Duration = Duration::from_secs(2);
+/// Shortest time between two frames of the `.amviz` backdrop.
+const VIZ_FRAME_INTERVAL: Duration = Duration::from_millis(9);
 const MAX_BLUR_NEST_DEPTH: usize = 4;
 const MAX_CLIP_NEST_DEPTH: usize = 16;
 const VISIBLE_LYRICS_BEFORE: usize = 2;
@@ -1992,6 +1996,37 @@ fn round1(v: f32) -> f32 {
     (finite_or(v, 0.0) * 10.0).round() * 0.1
 }
 
+/// A colour for the script, in thousandths: tenths would leave 11 shades per channel.
+fn rgb_for_script(c: Color) -> [f32; 3] {
+    [c.r, c.g, c.b].map(|v| (finite_or(v, 0.0) * 1000.0).round() * 0.001)
+}
+
+/// How long a script rests after `in_a_row` frames over budget. Each new try may run its first
+/// frame for up to [`WARMUP_EVAL_BUDGET`] on the UI thread, so a hopeless one is tried less and less.
+fn overrun_pause(in_a_row: u32) -> Option<Duration> {
+    let extra = in_a_row.checked_sub(3)?;
+    Some(Duration::from_millis(250u64 << extra.min(5)))
+}
+
+/// Advances the audio texture an `.amviz` backdrop samples. Uses the 32-band spectrum, the one
+/// that is also analysed in the light mode the lyrics page runs the analyser in.
+fn feed_viz_bus(bus: &mut AudioLinkBus, viz: &LiveVisualizerSnapshot, dt: f32, reduce_motion: bool) {
+    let active = viz.active_signal && !viz.paused && !reduce_motion;
+    let spectrum: [f32; 64] = std::array::from_fn(|i| viz.spectrum_32[i / 2]);
+    bus.step(
+        dt,
+        active,
+        &spectrum,
+        &spectrum,
+        &viz.wave_l,
+        &viz.wave_r,
+        viz.beat_pulse,
+        viz.beat_phase,
+        viz.estimated_bpm,
+        crate::theme::Theme::accent(),
+    );
+}
+
 /// Host coordinating double-buffered `lyrics_canvas` JS evaluation, DirectWrite text measurement,
 /// optional `.amviz` HLSL backdrop rendering, and pointer hit-testing.
 pub struct LyricsCanvasHost {
@@ -2000,6 +2035,8 @@ pub struct LyricsCanvasHost {
     explicit_plugins_dir: Option<PathBuf>,
     loaded_plugin_id: Option<String>,
     loaded_code_hash: Option<u64>,
+    /// When the loaded plugin's script file was last compared with what is running.
+    entry_checked_at: Option<Instant>,
     has_pointer_handler: bool,
     front: CanvasFrameBuffer,
     back: CanvasFrameBuffer,
@@ -2021,6 +2058,10 @@ pub struct LyricsCanvasHost {
     viz_bus: Option<AudioLinkBus>,
     viz_loaded: Option<(String, VizPluginDescriptor, String)>,
     viz_last_scan: Option<(String, Instant)>,
+    /// When the picture in `viz_gpu` was drawn, and its size.
+    viz_drawn: Option<(Instant, u32, u32)>,
+    /// Time passed since that picture.
+    viz_pending_sec: f32,
 }
 
 impl Default for LyricsCanvasHost {
@@ -2038,6 +2079,7 @@ impl LyricsCanvasHost {
             explicit_plugins_dir: None,
             loaded_plugin_id: None,
             loaded_code_hash: None,
+            entry_checked_at: None,
             has_pointer_handler: false,
             front: CanvasFrameBuffer::default(),
             back: CanvasFrameBuffer::default(),
@@ -2059,6 +2101,8 @@ impl LyricsCanvasHost {
             viz_bus: None,
             viz_loaded: None,
             viz_last_scan: None,
+            viz_drawn: None,
+            viz_pending_sec: 0.0,
         }
     }
 
@@ -2163,6 +2207,7 @@ impl LyricsCanvasHost {
         host.load_plugin_from_manifest(Path::new("."), manifest, wrapped)?;
         self.loaded_plugin_id = Some(plugin_id.to_string());
         self.loaded_code_hash = Some(fnv1a_bytes(code.as_bytes()));
+        self.entry_checked_at = None;
         self.has_pointer_handler = has_ptr;
         self.front = CanvasFrameBuffer::default();
         self.back = CanvasFrameBuffer::default();
@@ -2184,7 +2229,16 @@ impl LyricsCanvasHost {
         if safe_mode_bypass {
             return Err("安全模式已禁用自定义画布插件".to_string());
         }
+        // This runs for every frame; the script file is only read again once in a while.
+        let checked = self.loaded_plugin_id.as_deref() == Some(plugin_id)
+            && self
+                .entry_checked_at
+                .is_some_and(|t| t.elapsed() < ENTRY_RECHECK_INTERVAL)
+            && self.ensure_js_host().is_plugin_loaded(plugin_id);
         let (code, dir, manifest) = if plugin_id == SHOWCASE_CANVAS_PLUGIN_ID {
+            if checked {
+                return Ok(());
+            }
             (
                 SHOWCASE_VINYL_CANVAS_JS.to_string(),
                 PathBuf::from("."),
@@ -2210,6 +2264,9 @@ impl LyricsCanvasHost {
                             || p.capabilities.contains(&PluginCapability::LyricsCanvas))
                 })
                 .ok_or_else(|| format!("未找到已启用的画布歌词插件：{plugin_id}"))?;
+            if checked {
+                return Ok(());
+            }
             let manifest = summary
                 .manifest
                 .clone()
@@ -2228,6 +2285,7 @@ impl LyricsCanvasHost {
             && self.loaded_code_hash == Some(hash)
             && host.is_plugin_loaded(plugin_id)
         {
+            self.entry_checked_at = Some(Instant::now());
             return Ok(());
         }
 
@@ -2248,6 +2306,7 @@ impl LyricsCanvasHost {
 
         self.loaded_plugin_id = Some(plugin_id.to_string());
         self.loaded_code_hash = Some(hash);
+        self.entry_checked_at = Some(Instant::now());
         self.has_pointer_handler = has_ptr;
         self.front = CanvasFrameBuffer::default();
         self.back = CanvasFrameBuffer::default();
@@ -2269,6 +2328,7 @@ impl LyricsCanvasHost {
             }
         }
         self.loaded_code_hash = None;
+        self.entry_checked_at = None;
         self.has_pointer_handler = false;
         self.front = CanvasFrameBuffer::default();
         self.back = CanvasFrameBuffer::default();
@@ -2288,6 +2348,7 @@ impl LyricsCanvasHost {
         self.viz_bus = None;
         self.viz_loaded = None;
         self.viz_last_scan = None;
+        self.viz_drawn = None;
     }
 
     /// Evaluates the currently loaded plugin with `frame_state_json` under `budget`.
@@ -2334,6 +2395,8 @@ impl LyricsCanvasHost {
                     }
                 }
             }
+            // Another hook of a plugin holds the thread; says nothing about this one.
+            Err(err) if err == crate::plugins::js_host::CANVAS_HOST_BUSY => false,
             Err(err) => {
                 if is_timeout_error_msg(&err) || elapsed >= budget {
                     self.record_overrun(err);
@@ -2350,8 +2413,8 @@ impl LyricsCanvasHost {
         self.overrun_count = self.overrun_count.saturating_add(1);
         self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
         self.last_error = Some(msg);
-        if self.consecutive_overruns >= 3 {
-            self.cooldown_until = Some(Instant::now() + Duration::from_millis(250));
+        if let Some(pause) = overrun_pause(self.consecutive_overruns) {
+            self.cooldown_until = Some(Instant::now() + pause);
         }
     }
 
@@ -2428,7 +2491,7 @@ impl LyricsCanvasHost {
             .palette
             .iter()
             .take(3)
-            .map(|c| [round1(c.r), round1(c.g), round1(c.b)])
+            .map(|c| rgb_for_script(*c))
             .collect();
         let ptr_evt = self.pending_pointer_event.take();
         let payload = json!({
@@ -2449,7 +2512,7 @@ impl LyricsCanvasHost {
             "artist": input.artist,
             "album": input.album,
             "has_cover": input.has_cover,
-            "accent": [round1(input.accent.r), round1(input.accent.g), round1(input.accent.b)],
+            "accent": rgb_for_script(input.accent),
             "palette": pal,
             "show_translation": input.show_translation,
             "lyrics_loading": input.lyrics_loading,
@@ -2533,31 +2596,33 @@ impl LyricsCanvasHost {
         self.front.hit_regions.iter().any(|hr| hr.contains(x, y))
     }
 
-    fn resolve_viz_shader(&mut self, viz_id: &str) -> Option<(VizPluginDescriptor, String)> {
-        if let Some((ref cached_id, ref desc, ref src)) = self.viz_loaded {
-            if cached_id == viz_id {
-                return Some((desc.clone(), src.clone()));
-            }
+    /// Whether `viz_loaded` holds `viz_id`, reading it from the plugin folder if needed.
+    fn ensure_viz_shader(&mut self, viz_id: &str) -> bool {
+        if self.viz_loaded.as_ref().is_some_and(|(id, _, _)| id == viz_id) {
+            return true;
         }
         if let Some((ref last_id, at)) = self.viz_last_scan {
             if last_id == viz_id && at.elapsed() < VIZ_SCAN_TTL {
-                return None;
+                return false;
             }
         }
         self.viz_last_scan = Some((viz_id.to_string(), Instant::now()));
         let dir = if let Some(ref explicit) = self.explicit_plugins_dir {
             explicit.clone()
         } else if crate::paths::is_test_sandbox() {
-            return None;
+            return false;
         } else {
             crate::paths::plugins_dir()
         };
-        let found = discover_viz_plugins(&dir)
-            .into_iter()
-            .find(|d| d.id == viz_id)?;
-        let (src, _hash) = found.read_shader_source().ok()?;
-        self.viz_loaded = Some((viz_id.to_string(), found.clone(), src.clone()));
-        Some((found, src))
+        let Some(found) = discover_viz_plugins(&dir).into_iter().find(|d| d.id == viz_id) else {
+            return false;
+        };
+        let Ok((src, _hash)) = found.read_shader_source() else {
+            return false;
+        };
+        self.viz_drawn = None;
+        self.viz_loaded = Some((viz_id.to_string(), found, src));
+        true
     }
 
     fn render_optional_viz_backdrop(
@@ -2572,9 +2637,9 @@ impl LyricsCanvasHost {
         if self.viz_gpu_failed {
             return;
         }
-        let Some((desc, hlsl_source)) = self.resolve_viz_shader(viz_id) else {
+        if !self.ensure_viz_shader(viz_id) {
             return;
-        };
+        }
         if self.viz_gpu.is_none() {
             let Some(dev) = r.d3d_device() else {
                 self.viz_gpu_failed = true;
@@ -2589,13 +2654,24 @@ impl LyricsCanvasHost {
                 }
             }
         }
-        let dpi = if r.dpi_scale.is_finite() {
-            r.dpi_scale.max(1.0)
-        } else {
-            1.0
+        let (w_px, h_px) = r.audiolink_target_px(stage);
+        let dt = finite_or(dt_sec, 0.016).clamp(0.001, 0.1);
+        self.viz_pending_sec += dt;
+        // A screen faster than 100 Hz shows each shader frame two or three times.
+        let recent = self.viz_drawn.is_some_and(|(at, w, h)| {
+            (w, h) == (w_px, h_px) && at.elapsed() < VIZ_FRAME_INTERVAL
+        });
+        if recent {
+            if let Some(bmp) = self.viz_gpu.as_ref().and_then(|g| g.last_custom_bitmap()) {
+                r.draw_d2d_bitmap(bmp, stage, 0.0, 1.0);
+                return;
+            }
+        }
+        let drawn_at = Instant::now();
+        let dt = std::mem::take(&mut self.viz_pending_sec).min(0.1);
+        let Some((_, ref desc, ref hlsl_source)) = self.viz_loaded else {
+            return;
         };
-        let w_px = (stage.w * dpi).round().clamp(64.0, 1280.0) as u32;
-        let h_px = (stage.h * dpi).round().clamp(64.0, 720.0) as u32;
         let params = desc.default_param_values();
         let guard_dir = if let Some(ref explicit) = self.explicit_plugins_dir {
             Some(explicit.join("_viz_guard"))
@@ -2606,7 +2682,7 @@ impl LyricsCanvasHost {
         };
         let bus = self.viz_bus.get_or_insert_with(AudioLinkBus::new);
         let t_sec = if reduce_motion { 0.0 } else { self.elapsed_sec };
-        let dt = finite_or(dt_sec, 0.016).clamp(0.001, 0.1);
+        feed_viz_bus(bus, viz, dt, reduce_motion);
         let kiai = viz.chorus_intensity.clamp(0.0, 1.0);
         let dc = r.d2d_dc().clone();
         let bmp_opt = if let Some(ref mut gpu) = self.viz_gpu {
@@ -2614,8 +2690,8 @@ impl LyricsCanvasHost {
                 &dc,
                 w_px,
                 h_px,
-                &desc,
-                &hlsl_source,
+                desc,
+                hlsl_source,
                 bus,
                 t_sec,
                 dt,
@@ -2627,7 +2703,10 @@ impl LyricsCanvasHost {
                 guard_dir.as_deref(),
                 false,
             ) {
-                CustomVizRenderOutcome::Ready(bmp) => Some(bmp.clone()),
+                CustomVizRenderOutcome::Ready(bmp) => {
+                    self.viz_drawn = Some((drawn_at, w_px, h_px));
+                    Some(bmp.clone())
+                }
                 CustomVizRenderOutcome::Compiling | CustomVizRenderOutcome::Error(_) => {
                     gpu.last_custom_bitmap().cloned()
                 }
@@ -3405,6 +3484,86 @@ mod tests {
             "last valid front frame must be reused with zero blanking"
         );
         assert_eq!(host.front().commands.len(), 1);
+    }
+
+    #[test]
+    fn script_colours_keep_their_shade() {
+        let near = |c: Color, want: [f32; 3]| {
+            let got = rgb_for_script(c);
+            got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.001)
+        };
+        assert!(near(Color::rgb(3, 128, 250), [0.012, 0.502, 0.980]));
+    }
+
+    #[test]
+    fn a_script_that_never_keeps_its_budget_is_tried_less_often() {
+        let ms = |n| overrun_pause(n).map(|d| d.as_millis());
+        assert_eq!([ms(1), ms(2), ms(3), ms(4)], [None, None, Some(250), Some(500)]);
+        assert_eq!(ms(u32::MAX), Some(8000));
+    }
+
+    #[test]
+    fn viz_backdrop_hears_the_music() {
+        let mut bus = AudioLinkBus::new();
+        let mut viz = LiveVisualizerSnapshot { active_signal: true, ..Default::default() };
+        for _ in 0..30 {
+            feed_viz_bus(&mut bus, &viz, 1.0 / 60.0, false);
+        }
+        viz.spectrum_32 = [0.8; 32];
+        feed_viz_bus(&mut bus, &viz, 1.0 / 60.0, false);
+        feed_viz_bus(&mut bus, &viz, 1.0 / 60.0, false);
+        assert!(bus.current_bands().iter().all(|&v| v > 0.1), "{:?}", bus.current_bands());
+    }
+
+    #[test]
+    fn running_plugin_is_not_read_from_disk_every_frame() {
+        const ID: &str = "test.recheck-canvas";
+        let tmp = ScopedTestDataDir::temp_unique("p4_canvas_recheck");
+        let dir = tmp.root().join("plugins").join(ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("index.js");
+        let script = |n: u32| {
+            format!("module.exports = {{ renderCanvas(s) {{ return {{ commands: [], n: {n} }}; }} }};")
+        };
+        std::fs::write(&entry, script(1)).unwrap();
+        let manifest = PluginManifest {
+            id: ID.to_string(),
+            name: ID.to_string(),
+            version: "1.0.0".to_string(),
+            kind: PluginKind::LyricsCanvas,
+            capabilities: vec![PluginCapability::LyricsCanvas],
+            entry: Some("index.js".to_string()),
+            ..PluginManifest::default()
+        };
+        let mut plugins = vec![PluginSummary {
+            id: ID.to_string(),
+            name: ID.to_string(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            description: String::new(),
+            kind: PluginKind::LyricsCanvas,
+            capabilities: vec![PluginCapability::LyricsCanvas],
+            dir,
+            manifest: Some(manifest),
+            enabled: true,
+            trusted: true,
+            status: PluginRuntimeStatus::Ready,
+            requires_trust: false,
+        }];
+        let js_host = Arc::new(JsPluginHost::new_for_test(tmp.root()));
+        let mut host = LyricsCanvasHost::new_with_js_host(js_host, None);
+        host.ensure_plugin_loaded(ID, &plugins, false).unwrap();
+        let first = host.loaded_code_hash;
+        std::fs::write(&entry, script(2)).unwrap();
+        host.entry_checked_at = Some(Instant::now());
+        host.ensure_plugin_loaded(ID, &plugins, false).unwrap();
+        assert_eq!(host.loaded_code_hash, first);
+        // The edit is still picked up at the next check, and switching the plugin off is at once.
+        host.entry_checked_at = None;
+        host.ensure_plugin_loaded(ID, &plugins, false).unwrap();
+        assert_ne!(host.loaded_code_hash, first);
+        plugins[0].enabled = false;
+        assert!(host.ensure_plugin_loaded(ID, &plugins, false).is_err());
     }
 
     #[test]

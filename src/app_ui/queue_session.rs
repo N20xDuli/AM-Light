@@ -108,7 +108,7 @@ impl SavedQueue {
         if fs::metadata(path).ok()?.len() > MAX_SAVED_QUEUE_BYTES {
             return None;
         }
-        let saved: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        let saved: Self = serde_json::from_slice(&crate::plugins::secret_store::read_own_file(path).ok()?).ok()?;
         (saved.version == SAVED_QUEUE_VERSION && saved.index < saved.tracks.len()).then_some(saved)
     }
 }

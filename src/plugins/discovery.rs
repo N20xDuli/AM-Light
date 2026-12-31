@@ -539,12 +539,124 @@ fn sanitize_local_slug(raw_stem: &str) -> String {
     }
 }
 
+/// Slug of the `local.<slug>` id for a plugin file. Letters outside ASCII cannot be part of an id,
+/// so `音乐.js` and `歌词.js` would share one and replace each other: such names get a tag. A plugin
+/// installed under the plain slug by the same file name keeps it, so that importing it again
+/// updates it.
+fn local_plugin_slug(root: &Path, raw_stem: &str) -> String {
+    let mut slug = sanitize_local_slug(raw_stem);
+    if !raw_stem.chars().any(|c| !c.is_ascii() && c.is_alphanumeric()) {
+        return slug;
+    }
+    let installed_as = read_bounded_utf8_file(
+        &root.join(format!("local.{slug}")).join("plugin.json"),
+        MAX_MANIFEST_BYTES,
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<PluginManifest>(&raw).ok());
+    if installed_as.is_some_and(|m| m.name == raw_stem.trim()) {
+        return slug;
+    }
+    let tag = crate::updater::sha256_hex(raw_stem.trim().as_bytes());
+    slug.truncate(64 - "local.".len() - 9);
+    format!("{}-{}", slug.trim_end_matches('-'), &tag[..8])
+}
+
+/// Digest of the names and contents of all files below `dir`.
+pub(crate) fn plugin_tree_digest(dir: &Path) -> Result<String, String> {
+    fn walk(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) -> std::io::Result<()> {
+        if depth > MAX_IMPORT_DIR_DEPTH {
+            return Err(std::io::Error::other("nested too deep"));
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if is_reparse_point(&meta) {
+                return Err(std::io::Error::other("link inside a plugin"));
+            }
+            if meta.is_dir() {
+                walk(base, &path, depth + 1, out)?;
+            } else {
+                let rel = path.strip_prefix(base).unwrap_or(&path);
+                let digest = crate::updater::sha256_hex(&std::fs::read(&path)?);
+                out.push(format!("{digest} {}", rel.display()));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, 0, &mut files).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    files.sort();
+    Ok(crate::updater::sha256_hex(files.join("\n").as_bytes()))
+}
+
+/// Moves an installed plugin out of `root`, so that it is gone or untouched but never half deleted.
+/// Stops its process first: Windows does not move the directory a process runs in.
+///
+/// The name says why it was moved: a replaced plugin (`BACKUP_PREFIX`) comes back at the next start
+/// if the new one never arrived, a removed one (`REMOVED_PREFIX`) does not.
+pub(crate) fn move_plugin_aside(
+    root: &Path,
+    plugin_id: &str,
+    prefix: &str,
+) -> Result<PathBuf, String> {
+    crate::plugins::bridge::stop_plugin_process(plugin_id, false);
+    let dest = root.join(plugin_id);
+    let aside = aside_path(root, plugin_id, prefix);
+    rename_dir_retry(&dest, &aside)
+        .map_err(|e| format!("failed to move plugin {}: {e}", dest.display()))?;
+    Ok(aside)
+}
+
+const BACKUP_PREFIX: &str = ".amlight_plugin_bak";
+pub(crate) const REMOVED_PREFIX: &str = ".amlight_plugin_del";
+
+fn aside_path(root: &Path, plugin_id: &str, prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    staging_parent_for(root)
+        .join(format!("{prefix}@{plugin_id}@{}_{nanos}_{seq}", std::process::id()))
+}
+
+/// Finishes what a crash in the middle of an update or a removal left behind. Call it before any
+/// plugin runs.
+pub(crate) fn finish_interrupted_changes(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(staging_parent_for(root)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let mut parts = name.to_str().unwrap_or_default().split('@');
+        let (prefix, Some(id)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !matches!(prefix, Some(BACKUP_PREFIX | REMOVED_PREFIX))
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+            || PluginId::parse(id).is_err()
+            || ensure_not_prod_appdata_in_sandbox(&entry.path()).is_err()
+        {
+            continue;
+        }
+        let dest = root.join(id);
+        if prefix == Some(BACKUP_PREFIX) && std::fs::symlink_metadata(&dest).is_err() {
+            let back = rename_dir_retry(&entry.path(), &dest);
+            crate::logger::warn("plugins", &format!("update of {id} was cut short: {back:?}"));
+        } else {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn rename_dir_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut last_err = None;
     for attempt in 0..5u64 {
         match std::fs::rename(src, dst) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+            // Access denied, or in use by a process that is just ending or by a virus scanner.
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && attempt < 4 => {
                 last_err = Some(e);
                 std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
             }
@@ -577,18 +689,7 @@ fn commit_staged_plugin(
         if !canon_dest.starts_with(&canon_root) || canon_dest == canon_root {
             return Err("destination escapes plugins root".to_string());
         }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let bak_path = staging_parent_for(root).join(format!(
-            ".amlight_plugin_bak_{}_{nanos}_{seq}",
-            std::process::id()
-        ));
-        rename_dir_retry(&dest, &bak_path)
-            .map_err(|e| format!("failed to back up existing plugin {}: {e}", dest.display()))?;
-        backup = Some(bak_path);
+        backup = Some(move_plugin_aside(root, plugin_id, BACKUP_PREFIX)?);
     }
 
     if let Err(e) = rename_dir_retry(stage_plugin_dir, &dest) {
@@ -602,7 +703,10 @@ fn commit_staged_plugin(
     }
 
     if let Some(bak) = backup {
-        let _ = std::fs::remove_dir_all(bak);
+        // Files still in use can outlast this; by then the plugin may have been removed.
+        let old = aside_path(root, plugin_id, REMOVED_PREFIX);
+        let old = if std::fs::rename(&bak, &old).is_ok() { old } else { bak };
+        let _ = std::fs::remove_dir_all(old);
     }
 
     let inspected = inspect_plugin_dir_with_expected_id(&canon_root, &dest, plugin_id);
@@ -706,7 +810,7 @@ pub fn import_local_path_into(root: &Path, src: &Path) -> Result<DiscoveredPlugi
             ));
         }
 
-        let slug = sanitize_local_slug(raw_stem);
+        let slug = local_plugin_slug(root, raw_stem);
         let id_str = format!("local.{slug}");
         let plugin_id = PluginId::parse(&id_str)?;
         let entry_stem = if is_windows_reserved_stem(&slug) {
@@ -821,7 +925,7 @@ pub async fn import_url_into(root: &Path, url_str: &str) -> Result<DiscoveredPlu
             .get(parsed)
             .send()
             .await
-            .map_err(|e| format!("failed to download plugin: {e}"))?;
+            .map_err(|e| format!("failed to download plugin: {}", e.without_url()))?;
         if !matches!(resp.url().scheme(), "http" | "https") {
             return Err("redirected to unsupported URL scheme".to_string());
         }
@@ -892,6 +996,38 @@ pub fn import_url_into_blocking(root: &Path, url_str: &str) -> Result<Discovered
 mod tests {
     use super::*;
     use crate::paths::ScopedTestDataDir;
+
+    #[test]
+    fn an_update_that_was_cut_short_keeps_the_plugin() {
+        let guard = ScopedTestDataDir::temp_unique("disc_cut_short");
+        let root = guard.root().join("plugins");
+        let install = |id: &str| {
+            std::fs::create_dir_all(root.join(id)).unwrap();
+            std::fs::write(root.join(id).join("plugin.json"), id).unwrap();
+        };
+        let leftovers = || {
+            let all = std::fs::read_dir(guard.root()).unwrap().flatten();
+            all.filter(|e| e.file_name().to_string_lossy().starts_with(".amlight")).count()
+        };
+        // Replaced, but the new one never arrived.
+        install("com.example.half");
+        move_plugin_aside(&root, "com.example.half", BACKUP_PREFIX).unwrap();
+        // Replaced; only the old one was still to be deleted.
+        install("com.example.done");
+        move_plugin_aside(&root, "com.example.done", BACKUP_PREFIX).unwrap();
+        install("com.example.done");
+        // Removed by the user.
+        install("com.example.gone");
+        move_plugin_aside(&root, "com.example.gone", REMOVED_PREFIX).unwrap();
+        assert_eq!(leftovers(), 3);
+
+        finish_interrupted_changes(&root);
+        assert_eq!(leftovers(), 0);
+        let back = std::fs::read_to_string(root.join("com.example.half/plugin.json")).unwrap();
+        assert_eq!(back, "com.example.half");
+        assert!(root.join("com.example.done").exists());
+        assert!(!root.join("com.example.gone").exists());
+    }
 
     #[test]
     fn scan_handles_missing_root_and_rejects_invalid_plugins() {

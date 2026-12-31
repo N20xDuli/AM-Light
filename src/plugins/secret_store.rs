@@ -8,16 +8,20 @@
 use crate::plugins::PluginId;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ENTROPY_PREFIX: &str = "AMLight.PluginSecret.v1:";
 const VAULT_SCHEMA_VERSION: u32 = 1;
 const MAX_STATE_FILE_BYTES: usize = 4 * 1024 * 1024;
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Serializes every read-modify-write of a vault file: the plugin center (UI thread) and
+/// `am.secrets` (QuickJS worker) both edit the same file.
+static VAULT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Overwrites every byte of `buf` with zero using volatile writes and a `SeqCst` compiler fence
 /// so the compiler cannot elide scrubbing before the buffer is dropped or freed.
@@ -97,6 +101,43 @@ fn unique_tmp_path(target: &Path) -> PathBuf {
     }
 }
 
+/// Files of ours that exist but could not be read, so what they hold is not in memory.
+static UNREAD_FILES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Remembers whether a file could be read, for [`set_unread_aside`].
+pub(crate) fn note_read<T>(path: &Path, res: &std::io::Result<T>) {
+    let mut unread = UNREAD_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    match res {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound && path.is_file() => {
+            crate::logger::warn("Storage", &format!("could not read {}: {e}", path.display()));
+            unread.insert(path.to_path_buf());
+        }
+        _ => {
+            unread.remove(path);
+        }
+    }
+}
+
+/// Moves a file that was never read out of the way of a write, as `<name>.unread`. Where that
+/// fails the write must not go on, or it would replace what the file holds with less.
+pub(crate) fn set_unread_aside(path: &Path) -> Result<(), String> {
+    let mut unread = UNREAD_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if !unread.contains(path) {
+        return Ok(());
+    }
+    let mut kept = path.as_os_str().to_owned();
+    kept.push(".unread");
+    match std::fs::rename(path, &kept) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{} could not be read and is not replaced: {e}", path.display()))
+        }
+        _ => {
+            unread.remove(path);
+            Ok(())
+        }
+    }
+}
+
 /// Atomically writes `data` to `path` via a unique same-directory `.tmp` file (`create_new`)
 /// followed by `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows (`rename` elsewhere).
 pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -105,6 +146,7 @@ pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String>
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     }
+    set_unread_aside(path)?;
 
     let tmp = unique_tmp_path(path);
     let write_res = (|| -> Result<(), String> {
@@ -124,7 +166,16 @@ pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String>
         return Err(err);
     }
 
-    if let Err(err) = replace_file_atomic(&tmp, path) {
+    let mut replaced = replace_file_atomic(&tmp, path);
+    // Another program may hold the old file for a moment.
+    for _ in 0..4 {
+        if replaced.is_ok() || !path.is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        replaced = replace_file_atomic(&tmp, path);
+    }
+    if let Err(err) = replaced {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
@@ -181,11 +232,72 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     })
 }
 
+/// Reads a JSON file that is about to be changed and written back; a missing one is empty.
+///
+/// One that cannot be read (e.g. locked by a scanner) is an error, or the next write would replace
+/// it with next to nothing. One that cannot be parsed is set aside as `<name>.json.damaged`.
+pub(crate) fn read_json_for_edit<T: Default + serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<T, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        _ => {}
+    }
+    let raw = read_bounded_file(path, max_bytes)?;
+    match serde_json::from_slice(raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw)) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            crate::logger::warn("plugins", &format!("{} is damaged: {e}", path.display()));
+            ensure_not_prod_appdata_in_sandbox(path)?;
+            std::fs::rename(path, path.with_extension("json.damaged"))
+                .map_err(|e| format!("failed to set {} aside: {e}", path.display()))?;
+            Ok(T::default())
+        }
+    }
+}
+
+/// Opens a file for reading. A virus scanner or a backup may hold it for a moment; callers that
+/// went on without its content would replace it with an empty one on their next save.
+fn open_patiently(path: &Path) -> std::io::Result<std::fs::File> {
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    let mut tries = 0;
+    loop {
+        match std::fs::File::open(path) {
+            Err(e)
+                if matches!(e.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION))
+                    && tries < 8 =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            res => {
+                note_read(path, &res);
+                return res;
+            }
+        }
+    }
+}
+
+/// Reads a file of ours whose content a later [`atomic_write_bytes`] replaces.
+pub(crate) fn read_own_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    open_patiently(path)?.read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
 /// Reads a UTF-8 file with a strict byte ceiling, guarding against oversized files.
 pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    String::from_utf8(read_bounded_file(path, max_bytes)?)
+        .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let file =
+        open_patiently(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
@@ -209,7 +321,7 @@ pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<St
             path.display()
         ));
     }
-    String::from_utf8(buf).map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+    Ok(buf)
 }
 
 #[cfg(target_os = "windows")]
@@ -383,7 +495,7 @@ pub fn unprotect_secret_for_plugin(plugin_id: &str, encoded: &str) -> Result<Str
     })
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct EncryptedSecretVaultFile {
     schema_version: u32,
@@ -403,7 +515,7 @@ impl SecretStore {
         crate::paths::plugin_secrets_path()
     }
 
-    /// Loads an existing vault file, recovering cleanly to an empty vault if missing or corrupt.
+    /// Loads an existing vault file for reading; one that is missing or corrupt counts as empty.
     pub fn load_from(path: PathBuf) -> Self {
         let vault = read_bounded_utf8_file(&path, MAX_STATE_FILE_BYTES)
             .ok()
@@ -416,6 +528,24 @@ impl SecretStore {
                 entries: BTreeMap::new(),
             });
         Self { path, vault }
+    }
+
+    /// Applies `edit` to the vault as it is on disk right now and saves it if it changed.
+    /// Fails without writing when an existing vault cannot be read, and keeps a damaged one next to
+    /// it (see [`read_json_for_edit`]).
+    pub fn update<R>(
+        path: &Path,
+        edit: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let _guard = VAULT_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vault = read_json_for_edit(path, MAX_STATE_FILE_BYTES)?;
+        let mut store = Self { path: path.to_path_buf(), vault };
+        let before = store.vault.clone();
+        let out = edit(&mut store)?;
+        if store.vault != before {
+            store.save_atomic()?;
+        }
+        Ok(out)
     }
 
     pub fn path(&self) -> &Path {
@@ -542,6 +672,19 @@ impl PluginConfigStore {
         )
     }
 
+    /// Changes one setting and keeps the others. Callers take turns.
+    pub fn set(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            read_json_for_edit(&self.path_for(plugin_id)?, MAX_STATE_FILE_BYTES)?;
+        map.insert(key.to_string(), value);
+        self.write(plugin_id, &map)
+    }
+
     pub fn write(
         &self,
         plugin_id: &str,
@@ -553,17 +696,25 @@ impl PluginConfigStore {
         atomic_write_bytes(&path, json.as_bytes())
     }
 
+    /// Deletes the settings of a plugin and what it kept in `am.storage`.
     pub fn delete(&self, plugin_id: &str) -> Result<(), String> {
-        let path = self.path_for(plugin_id)?;
-        ensure_not_prod_appdata_in_sandbox(&path)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!(
-                "failed to remove plugin config {}: {e}",
-                path.display()
-            )),
+        let settings = self.path_for(plugin_id)?;
+        let storage = settings.with_extension("storage.json");
+        let damaged = [&settings, &storage].map(|p| p.with_extension("json.damaged"));
+        for path in [settings, storage].into_iter().chain(damaged) {
+            ensure_not_prod_appdata_in_sandbox(&path)?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to remove plugin config {}: {e}",
+                        path.display()
+                    ))
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -654,6 +805,99 @@ mod tests {
         let store_b = SecretStore::load_from(path);
         assert!(store_b.has_secret("com.example.plugin_b", "token"));
         assert_eq!(store_b.get_secret("com.example.plugin_b", "token"), None);
+    }
+
+    #[test]
+    fn changing_a_setting_never_discards_a_file_it_cannot_use() {
+        let guard = ScopedTestDataDir::temp_unique("plugin_cfg_edit");
+        let store = PluginConfigStore::new(guard.root().join("plugin_configs"));
+        let id = "com.example.cfg";
+        let set = |k: &str| store.set(id, k, serde_json::json!(k));
+        set("a").unwrap();
+        set("b").unwrap();
+        assert_eq!(store.read(id).unwrap().len(), 2);
+
+        // Typed by hand, with a comma too many.
+        let path = store.path_for(id).unwrap();
+        std::fs::write(&path, "{\"a\": 1,}").unwrap();
+        set("c").unwrap();
+        assert_eq!(store.read(id).unwrap().len(), 1);
+        let damaged = path.with_extension("json.damaged");
+        assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "{\"a\": 1,}");
+
+        // Not even text.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        set("d").unwrap();
+        assert_eq!(std::fs::read(&damaged).unwrap(), [0xff, 0xfe, 0x00]);
+
+        // There, but another program holds it.
+        let before = std::fs::read(&path).unwrap();
+        let held = hold(&path);
+        assert!(set("e").is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        store.delete(id).unwrap();
+        assert!(!path.exists() && !damaged.exists());
+    }
+
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[test]
+    fn a_damaged_vault_is_kept_when_a_secret_is_saved() {
+        let guard = ScopedTestDataDir::temp_unique("vault_damaged");
+        let path = guard.root().join("secrets_dpapi.json");
+        std::fs::write(&path, "{\"entries\": {\"com.example.a\"").unwrap();
+        SecretStore::update(&path, |s| s.set_secret("com.example.b", "key", "value")).unwrap();
+        assert!(SecretStore::load_from(path.clone()).has_secret("com.example.b", "key"));
+        let kept = std::fs::read_to_string(path.with_extension("json.damaged")).unwrap();
+        assert!(kept.contains("com.example.a"));
+    }
+
+    #[test]
+    fn a_file_that_was_never_read_is_moved_before_a_write_replaces_it() {
+        let guard = ScopedTestDataDir::temp_unique("unread");
+        let path = guard.root().join("state.json");
+        let kept = guard.root().join("state.json.unread");
+        std::fs::write(&path, "old").unwrap();
+
+        let held = hold(&path);
+        assert!(read_own_file(&path).is_err());
+        assert!(atomic_write_bytes(&path, b"new").is_err(), "still held");
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+
+        atomic_write_bytes(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+
+        // Read in the meantime: nothing to keep.
+        std::fs::remove_file(&kept).unwrap();
+        let held = hold(&path);
+        assert!(read_own_file(&path).is_err());
+        drop(held);
+        assert_eq!(read_own_file(&path).unwrap(), b"new");
+        atomic_write_bytes(&path, b"newer").unwrap();
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn a_write_waits_for_a_reader_that_holds_the_file_for_a_moment() {
+        let guard = ScopedTestDataDir::temp_unique("held_write");
+        let path = guard.root().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        let held = hold(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            drop(held);
+        });
+        atomic_write_bytes(&path, b"new").unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(guard.root()).unwrap().count(), 1);
     }
 
     #[test]

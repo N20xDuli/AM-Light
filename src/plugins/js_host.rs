@@ -1,15 +1,18 @@
 //! Resident QuickJS 5-in-1 script plugin host (Phase 2a).
 //!
 //! Architecture & isolation guarantees:
-//! - A **single lazy resident OS thread** named `"amlight-qjs-host"` (4 MiB stack) owns every
-//!   QuickJS `Runtime` and `Context` in the process — both registered 5-in-1 script plugins and
-//!   ephemeral `custom_sources` (LX Music / MusicFree / SimpleJs) scripts.
+//! - Two lazy resident OS threads (4 MiB stack each) own every QuickJS `Runtime` and `Context`:
+//!   `"amlight-qjs-host"` runs the registered 5-in-1 script plugins, `"amlight-qjs-source"` the
+//!   ephemeral `custom_sources` (LX Music / MusicFree / SimpleJs) scripts. A request made by a
+//!   script holds its thread until the server answers, and plugin hooks (canvas lyrics on every
+//!   frame) must not wait for a custom source to do so.
 //! - Each plugin and each cached custom-source script runs inside its **own** `(Runtime, Context)`
 //!   with a strict `32 MiB` heap limit (`JS_MEMORY_LIMIT_BYTES`) and `512 KiB` stack limit
 //!   (`JS_MAX_STACK_BYTES`), so one plugin's OOM or infinite loop can never poison another.
-//! - A fast step-counted monotonic deadline interrupt handler checks `Instant::now()` only once
-//!   every 64 QuickJS polls (`count & 0x3F == 0`) while aborting tight loops promptly; `0` means
-//!   no active deadline. Any slot that hits timeout or OOM is immediately evicted (freeing its
+//! - A monotonic deadline interrupt handler reads `Instant::now()` on every QuickJS interrupt poll.
+//!   QuickJS itself only polls once per 10 000 calls and loop back-edges, so no further gating is
+//!   applied: with a costly loop body it would stretch a 50 ms budget to seconds. `0` means no
+//!   active deadline. Any slot that hits timeout or OOM is immediately evicted (freeing its
 //!   entire QuickJS heap) and recreated cleanly on the next call.
 //! - Registered plugins receive only a frozen, controlled `am.*` host object (`am.plugin`,
 //!   `am.fetch` with strict `allow_hosts` whitelist and redirect verification, pure-Rust
@@ -25,13 +28,15 @@ use crate::backends::{
     ShelfMoreTarget, StreamResolveRequest, TrackRecord, TransportControlRequest,
 };
 use crate::custom_sources::js_runtime::{
-    aes128_decrypt_bytes, aes128_encrypt_bytes, execute_bridged_http_with_policy,
-    extract_js_error, hmac_sha256_hex, install_rust_bridges, settle_js_value_to_json,
-    validate_http_url, JS_BOOTSTRAP_SHIM, JS_HTTP_RUNTIME,
+    aes128_decrypt_bytes, aes128_encrypt_bytes, current_call_cancel, drain_jobs_and_timers,
+    execute_bridged_http_with_policy, extract_js_error, finish_promise, hmac_sha256_hex,
+    install_rust_bridges, run_cancellable, settle_js_value_to_json,
+    validate_http_url, JS_BOOTSTRAP_SHIM, JS_HTTP_RUNTIME, JS_TIMER_SHIM,
 };
 use crate::plugins::discovery::is_reparse_point;
 use crate::plugins::secret_store::{
     atomic_write_bytes, ensure_not_prod_appdata_in_sandbox, read_bounded_utf8_file,
+    read_json_for_edit,
 };
 use crate::plugins::{
     PluginConfigStore, PluginId, PluginKind, PluginManifest, PluginRegistry, SecretStore,
@@ -47,9 +52,9 @@ use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Hard per-plugin QuickJS heap limit (`32 MiB`).
@@ -70,6 +75,17 @@ pub const EPHEMERAL_SLOT_CAP: usize = 16;
 
 const WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
 const INIT_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the UI thread waits past a canvas frame's own budget for a busy plugin thread before it
+/// keeps the previous frame. Unit tests share the thread with each other and simply wait.
+const CANVAS_WAIT_GRACE: Duration = if cfg!(test) {
+    Duration::from_secs(20)
+} else {
+    Duration::from_millis(30)
+};
+/// Error of [`JsPluginHost::eval_canvas_frame`] when the plugin thread was occupied by another call.
+pub(crate) const CANVAS_HOST_BUSY: &str = "plugin thread busy; frame skipped";
+/// Time a call may spend writing to `am.storage` and `am.secrets` on top of its budget.
+const MAX_WRITE_CREDIT: Duration = Duration::from_millis(500);
 const MAX_LOG_MESSAGE_BYTES: usize = 2048;
 
 static MONOTONIC_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
@@ -108,22 +124,36 @@ fn current_os_thread_id() -> u64 {
 pub(crate) struct CallGuardState {
     /// Monotonic nanoseconds since [`MONOTONIC_EPOCH`]; `0` = no active deadline.
     pub(crate) deadline_ns: AtomicU64,
-    /// Step counter so the interrupt handler reads `Instant::now()` only when `count & 0x3F == 0`.
-    pub(crate) poll_count: AtomicU32,
     /// Set to `true` by the interrupt handler when `deadline_ns` expires.
     pub(crate) timed_out: AtomicBool,
     /// Outbound HTTP request count for the current call (reset to `0` before every call).
     pub(crate) http_requests: AtomicUsize,
+    /// What is left of [`MAX_WRITE_CREDIT`] in the current call.
+    write_credit_ns: AtomicU64,
+    /// Set once nobody waits for the current call any more; ends its HTTP request early.
+    cancel: Mutex<Option<CancelFlag>>,
 }
+
+/// Raised by the caller of a custom source script when it no longer wants the answer.
+pub(crate) type CancelFlag = Arc<AtomicBool>;
 
 impl CallGuardState {
     fn new() -> Self {
         Self {
             deadline_ns: AtomicU64::new(0),
-            poll_count: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
             http_requests: AtomicUsize::new(0),
+            write_credit_ns: AtomicU64::new(0),
+            cancel: Mutex::new(None),
         }
+    }
+
+    fn set_cancel(&self, flag: Option<CancelFlag>) {
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = flag;
+    }
+
+    pub(crate) fn cancel_flag(&self) -> Option<CancelFlag> {
+        self.cancel.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn arm(&self, timeout: Duration) -> ActiveCallGuard<'_> {
@@ -131,10 +161,29 @@ impl CallGuardState {
         let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
         let deadline = now.saturating_add(timeout_ns.max(1)).max(1);
         self.timed_out.store(false, Ordering::Release);
-        self.poll_count.store(0, Ordering::Release);
         self.http_requests.store(0, Ordering::Release);
+        self.write_credit_ns
+            .store(MAX_WRITE_CREDIT.as_nanos() as u64, Ordering::Release);
         self.deadline_ns.store(deadline, Ordering::Release);
         ActiveCallGuard { state: self }
+    }
+
+    /// Runs a write to disk without charging it to the script: it is flushed to the drive, which can
+    /// take longer than the whole budget of a hook that stores a value or two. Limited to
+    /// [`MAX_WRITE_CREDIT`] per call.
+    fn off_the_clock<T>(&self, write: impl FnOnce() -> T) -> T {
+        let started = now_epoch_ns();
+        let out = write();
+        let took = now_epoch_ns().saturating_sub(started);
+        let left = self.write_credit_ns.load(Ordering::Acquire);
+        let granted = took.min(left);
+        self.write_credit_ns.store(left - granted, Ordering::Release);
+        let deadline = self.deadline_ns.load(Ordering::Acquire);
+        if deadline != 0 {
+            self.deadline_ns
+                .store(deadline.saturating_add(granted), Ordering::Release);
+        }
+        out
     }
 
     pub(crate) fn remaining_or(&self, fallback: Duration) -> Duration {
@@ -166,10 +215,6 @@ fn install_interrupt_handler(rt: &Runtime, guard: &Arc<CallGuardState>) {
     rt.set_interrupt_handler(Some(Box::new(move || {
         let dl = g.deadline_ns.load(Ordering::Relaxed);
         if dl == 0 {
-            return false;
-        }
-        let c = g.poll_count.fetch_add(1, Ordering::Relaxed);
-        if (c & 0x3F) != 0 {
             return false;
         }
         if now_epoch_ns() >= dl {
@@ -811,15 +856,7 @@ fn storage_path_for(root: &DataRoot, plugin_id: &str) -> Result<PathBuf, String>
 }
 
 fn read_storage_map(root: &DataRoot, plugin_id: &str) -> Result<BTreeMap<String, JsonValue>, String> {
-    let path = storage_path_for(root, plugin_id)?;
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let raw = read_bounded_utf8_file(&path, MAX_PLUGIN_STORAGE_BYTES)?;
-    Ok(
-        serde_json::from_str::<BTreeMap<String, JsonValue>>(raw.trim_start_matches('\u{feff}'))
-            .unwrap_or_default(),
-    )
+    read_json_for_edit(&storage_path_for(root, plugin_id)?, MAX_PLUGIN_STORAGE_BYTES)
 }
 
 fn write_storage_map(
@@ -1115,8 +1152,7 @@ const PLUGIN_BOOTSTRAP_JS: &str = r#"
   const __hasOwn = Object.prototype.hasOwnProperty;
 
   let __registered = null;
-  let __timerSeq = 1;
-  const __cancelled = Object.create(null);
+  const __timers = globalThis.__amlight_run_timer;
 
   function toQuery(params) {
     if (!params || typeof params !== 'object') return '';
@@ -1168,20 +1204,6 @@ const PLUGIN_BOOTSTRAP_JS: &str = r#"
     error: function() { bridge.log('error', joinArgs(arguments)); },
     debug: function() { bridge.log('debug', joinArgs(arguments)); }
   });
-
-  globalThis.setTimeout = function(fn) {
-    const id = __timerSeq++;
-    const args = Array.prototype.slice.call(arguments, 2);
-    __Promise.resolve().then(function() {
-      if (!__cancelled[id] && typeof fn === 'function') {
-        fn.apply(null, args);
-      }
-    });
-    return id;
-  };
-  globalThis.clearTimeout = function(id) {
-    __cancelled[id] = true;
-  };
 
   globalThis.module = { exports: {} };
   globalThis.exports = globalThis.module.exports;
@@ -1372,14 +1394,8 @@ const PLUGIN_BOOTSTRAP_JS: &str = r#"
     return null;
   }
 
-  function resetTimers() {
-    for (const k in __cancelled) {
-      if (__hasOwn.call(__cancelled, k)) delete __cancelled[k];
-    }
-  }
-
   return function __dispatch(op, payloadJson) {
-    resetTimers();
+    __timers.clear();
     const plugin = getExport();
 
     if (op === 'canvas.render') {
@@ -1592,6 +1608,7 @@ enum HostCmd {
         op: String,
         payload_json: String,
         timeout: Duration,
+        cancel: Option<CancelFlag>,
         reply: SyncSender<Result<JsonValue, String>>,
     },
     CallPluginRaw {
@@ -1600,6 +1617,8 @@ enum HostCmd {
         op: String,
         payload_json: String,
         timeout: Duration,
+        /// The caller has stopped waiting after this moment.
+        expires_at: Instant,
         reply: SyncSender<Result<String, String>>,
     },
     WarmSlotCount {
@@ -1614,6 +1633,7 @@ enum HostCmd {
         header_meta: HashMap<String, String>,
         driver_js: String,
         timeout: Duration,
+        cancel: Option<CancelFlag>,
         reply: SyncSender<Result<JsonValue, String>>,
     },
 }
@@ -1776,10 +1796,15 @@ impl WorkerState {
                 op,
                 payload_json,
                 timeout,
+                cancel,
                 reply,
             } => {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return;
+                }
                 LAST_PLUGIN_HOOK_TID.store(current_os_thread_id(), Ordering::Release);
-                let res = self.invoke_plugin_json(host_id, &plugin_id, &op, &payload_json, timeout);
+                let res =
+                    self.invoke_plugin_json(host_id, &plugin_id, &op, &payload_json, timeout, cancel);
                 let _ = reply.send(res);
             }
             HostCmd::CallPluginRaw {
@@ -1788,8 +1813,12 @@ impl WorkerState {
                 op,
                 payload_json,
                 timeout,
+                expires_at,
                 reply,
             } => {
+                if Instant::now() >= expires_at {
+                    return;
+                }
                 LAST_PLUGIN_HOOK_TID.store(current_os_thread_id(), Ordering::Release);
                 let res = self.invoke_plugin_raw(host_id, &plugin_id, &op, &payload_json, timeout);
                 let _ = reply.send(res);
@@ -1810,10 +1839,15 @@ impl WorkerState {
                 header_meta,
                 driver_js,
                 timeout,
+                cancel,
                 reply,
             } => {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return;
+                }
                 LAST_CUSTOM_SOURCE_TID.store(current_os_thread_id(), Ordering::Release);
-                let res = self.run_custom_source(&script_code, &header_meta, &driver_js, timeout);
+                let res =
+                    self.run_custom_source(&script_code, &header_meta, &driver_js, timeout, cancel);
                 let _ = reply.send(res);
             }
         }
@@ -1847,6 +1881,8 @@ impl WorkerState {
                     self.rt_handle.clone(),
                 )?;
 
+                ctx.eval::<(), _>(JS_TIMER_SHIM)
+                    .map_err(|e| extract_plugin_error(&ctx, e, &guard.timed_out).0)?;
                 let mut boot_opts = EvalOptions::default();
                 boot_opts.global = true;
                 boot_opts.strict = true;
@@ -1919,6 +1955,7 @@ impl WorkerState {
         op: &str,
         payload_json: &str,
         timeout: Duration,
+        cancel: Option<CancelFlag>,
     ) -> Result<JsonValue, String> {
         self.ensure_plugin_slot(host_id, plugin_id)?;
         let key = (host_id, plugin_id.to_string());
@@ -1939,6 +1976,7 @@ impl WorkerState {
                 .dispatch
                 .as_ref()
                 .ok_or_else(|| format!("plugin '{plugin_id}' dispatch unavailable"))?;
+            slot.guard.set_cancel(cancel);
             let _active = slot.guard.arm(timeout);
             let res: Result<JsonValue, (String, bool)> = ctx.with(|ctx| {
                 let func = dispatch
@@ -1988,6 +2026,7 @@ impl WorkerState {
                 .dispatch
                 .as_ref()
                 .ok_or_else(|| format!("plugin '{plugin_id}' dispatch unavailable"))?;
+            slot.guard.set_cancel(None);
             let _active = slot.guard.arm(timeout);
             let res: Result<String, (String, bool)> = ctx.with(|ctx| {
                 let func = dispatch
@@ -1999,7 +2038,7 @@ impl WorkerState {
                     .map_err(|e| extract_plugin_error(&ctx, e, &slot.guard.timed_out))?;
                 let resolved = if let Some(promise) = val.as_promise() {
                     let p: Promise<'_> = promise.clone();
-                    p.finish::<Value<'_>>()
+                    finish_promise(&ctx, &p)
                         .map_err(|e| extract_plugin_error(&ctx, e, &slot.guard.timed_out))?
                 } else {
                     val
@@ -2049,6 +2088,7 @@ impl WorkerState {
         header_meta: &HashMap<String, String>,
         driver_js: &str,
         timeout: Duration,
+        cancel: Option<CancelFlag>,
     ) -> Result<JsonValue, String> {
         let cache_key = crate::updater::sha256_hex(script_code.as_bytes());
         let lru = self.next_lru();
@@ -2078,6 +2118,7 @@ impl WorkerState {
                 .context
                 .as_ref()
                 .ok_or_else(|| "custom source context unavailable".to_string())?;
+            slot.guard.set_cancel(cancel);
             let _active = slot.guard.arm(timeout);
             let res = ctx.with(|ctx| -> Result<JsonValue, String> {
                 let _ = ctx.eval::<(), _>(
@@ -2131,6 +2172,8 @@ impl WorkerState {
             ctx.with(|ctx| -> Result<(), String> {
                 install_rust_bridges(&ctx, Arc::clone(&guard), self.rt_handle.clone())?;
 
+                ctx.eval::<(), _>(JS_TIMER_SHIM)
+                    .map_err(|e| extract_js_error(&ctx, e, &guard.timed_out))?;
                 let mut shim_opts = EvalOptions::default();
                 shim_opts.global = true;
                 shim_opts.strict = false;
@@ -2151,6 +2194,12 @@ impl WorkerState {
                 );
                 ctx.eval::<(), _>(set_info_script)
                     .map_err(|e| extract_js_error(&ctx, e, &guard.timed_out))?;
+                // LX scripts read their own text to check their version or integrity.
+                ctx.globals()
+                    .get::<_, Object<'_>>("lx")
+                    .and_then(|lx| lx.get::<_, Object<'_>>("currentScriptInfo"))
+                    .and_then(|info| info.set("rawScript", script_code))
+                    .map_err(|e| extract_js_error(&ctx, e, &guard.timed_out))?;
 
                 let mut user_opts = EvalOptions::default();
                 user_opts.global = true;
@@ -2159,7 +2208,7 @@ impl WorkerState {
                 ctx.eval_with_options::<Value<'_>, _>(script_code, user_opts)
                     .map_err(|e| extract_js_error(&ctx, e, &guard.timed_out))?;
 
-                if let Err(job_err) = ctx.drain_jobs() {
+                if let Err(job_err) = drain_jobs_and_timers(&ctx) {
                     if guard.timed_out.load(Ordering::Acquire) {
                         return Err("脚本初始化超时，已安全终止".to_string());
                     }
@@ -2239,7 +2288,7 @@ fn extract_plugin_error(ctx: &Ctx<'_>, err: rquickjs::Error, timed_out: &AtomicB
 }
 
 fn drain_plugin_jobs(ctx: &Ctx<'_>, timed_out: &AtomicBool) -> Result<(), (String, bool)> {
-    if let Err(job_err) = ctx.drain_jobs() {
+    if let Err(job_err) = drain_jobs_and_timers(ctx) {
         if timed_out.load(Ordering::Acquire) {
             return Err(("plugin execution timed out".to_string(), true));
         }
@@ -2260,7 +2309,7 @@ fn settle_plugin_json<'js>(
 ) -> Result<JsonValue, (String, bool)> {
     let resolved = if let Some(promise) = val.as_promise() {
         let p: Promise<'_> = promise.clone();
-        p.finish::<Value<'_>>()
+        finish_promise(ctx, &p)
             .map_err(|e| extract_plugin_error(ctx, e, timed_out))?
     } else {
         val
@@ -2293,6 +2342,9 @@ fn build_plugin_bridge_object<'js>(
     let obj = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
 
     let allow_owned = allow_hosts.to_vec();
+    let storage_clock = Arc::clone(&guard);
+    let remove_clock = Arc::clone(&guard);
+    let secret_clock = Arc::clone(&guard);
     let http_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
         let remaining = guard.remaining_or(NETWORK_HOOK_TIMEOUT);
         let deadline = Instant::now() + remaining;
@@ -2302,6 +2354,7 @@ fn build_plugin_bridge_object<'js>(
             &guard.http_requests,
             &rt_handle,
             Some(&allow_owned),
+            guard.cancel_flag(),
         )
     })
     .map_err(|e| e.to_string())?;
@@ -2403,7 +2456,8 @@ fn build_plugin_bridge_object<'js>(
             let mut map = read_storage_map(&root_ss, &pid_ss)
                 .map_err(|e| Exception::throw_message(&ctx, &e))?;
             map.insert(key, val);
-            write_storage_map(&root_ss, &pid_ss, &map)
+            storage_clock
+                .off_the_clock(|| write_storage_map(&root_ss, &pid_ss, &map))
                 .map_err(|e| Exception::throw_message(&ctx, &e))
         },
     )
@@ -2419,7 +2473,8 @@ fn build_plugin_bridge_object<'js>(
             .map_err(|e| Exception::throw_message(&ctx, &e))?;
         let removed = map.remove(&key).is_some();
         if removed {
-            write_storage_map(&root_sr, &pid_sr, &map)
+            remove_clock
+                .off_the_clock(|| write_storage_map(&root_sr, &pid_sr, &map))
                 .map_err(|e| Exception::throw_message(&ctx, &e))?;
         }
         Ok(removed)
@@ -2457,13 +2512,12 @@ fn build_plugin_bridge_object<'js>(
         ctx.clone(),
         move |ctx: Ctx<'_>, key: String, value: String| -> rquickjs::Result<()> {
             validate_key("secret", &key).map_err(|e| Exception::throw_message(&ctx, &e))?;
-            let mut store = SecretStore::load_from(root_sec_s.secrets_path());
-            store
-                .set_secret(&pid_sec_s, &key, &value)
-                .map_err(|e| Exception::throw_message(&ctx, &e))?;
-            store
-                .save_atomic()
-                .map_err(|e| Exception::throw_message(&ctx, &e))
+            secret_clock.off_the_clock(|| {
+                SecretStore::update(&root_sec_s.secrets_path(), |s| {
+                    s.set_secret(&pid_sec_s, &key, &value)
+                })
+            })
+            .map_err(|e| Exception::throw_message(&ctx, &e))
         },
     )
     .map_err(|e| e.to_string())?;
@@ -2485,14 +2539,10 @@ fn build_plugin_bridge_object<'js>(
     let root_sec_d = data_root.clone();
     let secret_del = Function::new(ctx.clone(), move |ctx: Ctx<'_>, key: String| -> rquickjs::Result<bool> {
         validate_key("secret", &key).map_err(|e| Exception::throw_message(&ctx, &e))?;
-        let mut store = SecretStore::load_from(root_sec_d.secrets_path());
-        let removed = store.delete_secret(&pid_sec_d, &key);
-        if removed {
-            store
-                .save_atomic()
-                .map_err(|e| Exception::throw_message(&ctx, &e))?;
-        }
-        Ok(removed)
+        SecretStore::update(&root_sec_d.secrets_path(), |s| {
+            Ok(s.delete_secret(&pid_sec_d, &key))
+        })
+        .map_err(|e| Exception::throw_message(&ctx, &e))
     })
     .map_err(|e| e.to_string())?;
     obj.set("secretDelete", secret_del)
@@ -2549,62 +2599,100 @@ fn build_plugin_bridge_object<'js>(
 struct ResidentWorkerHandle {
     tx: Sender<HostCmd>,
     thread_id: u64,
+    /// [`now_epoch_ns`] at which the command being run was started; `0` while idle.
+    busy_since_ns: Arc<AtomicU64>,
 }
 
-static RESIDENT_WORKER: Lazy<ResidentWorkerHandle> = Lazy::new(|| {
-    Lazy::force(&MONOTONIC_EPOCH);
-    let (tx, rx) = mpsc::channel::<HostCmd>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<u64>(1);
-    std::thread::Builder::new()
-        .name("amlight-qjs-host".to_string())
-        .stack_size(WORKER_STACK_BYTES)
-        .spawn(move || {
-            let tid = current_os_thread_id();
-            let _ = ready_tx.send(tid);
-            let mut state = WorkerState::new();
-            while let Ok(cmd) = rx.recv() {
-                state.handle_cmd(cmd);
-            }
-        })
-        .expect("spawn resident QuickJS host thread");
-    let thread_id = ready_rx
-        .recv()
-        .expect("resident QuickJS host thread startup");
-    ResidentWorkerHandle { tx, thread_id }
-});
+impl ResidentWorkerHandle {
+    fn spawn(name: &str) -> Self {
+        Lazy::force(&MONOTONIC_EPOCH);
+        let (tx, rx) = mpsc::channel::<HostCmd>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<u64>(1);
+        let busy_since_ns = Arc::new(AtomicU64::new(0));
+        let busy = Arc::clone(&busy_since_ns);
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || {
+                let tid = current_os_thread_id();
+                let _ = ready_tx.send(tid);
+                let mut state = WorkerState::new();
+                while let Ok(cmd) = rx.recv() {
+                    busy.store(now_epoch_ns(), Ordering::Release);
+                    state.handle_cmd(cmd);
+                    busy.store(0, Ordering::Release);
+                }
+            })
+            .expect("spawn resident QuickJS thread");
+        let thread_id = ready_rx.recv().expect("resident QuickJS thread startup");
+        Self {
+            tx,
+            thread_id,
+            busy_since_ns,
+        }
+    }
+
+    fn busy_for(&self) -> Duration {
+        match self.busy_since_ns.load(Ordering::Acquire) {
+            0 => Duration::ZERO,
+            since => Duration::from_nanos(now_epoch_ns().saturating_sub(since)),
+        }
+    }
+
+    fn send_and_recv<T>(
+        &self,
+        make_cmd: impl FnOnce(SyncSender<T>) -> HostCmd,
+    ) -> Result<T, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(make_cmd(reply_tx))
+            .map_err(|_| "resident QuickJS host thread is unavailable".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "resident QuickJS host thread terminated before replying".to_string())
+    }
+}
+
+static RESIDENT_WORKER: Lazy<ResidentWorkerHandle> =
+    Lazy::new(|| ResidentWorkerHandle::spawn("amlight-qjs-host"));
+static SOURCE_WORKER: Lazy<ResidentWorkerHandle> =
+    Lazy::new(|| ResidentWorkerHandle::spawn("amlight-qjs-source"));
 
 fn send_and_recv<T, F>(make_cmd: F) -> Result<T, String>
 where
     F: FnOnce(SyncSender<T>) -> HostCmd,
 {
-    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    RESIDENT_WORKER
-        .tx
-        .send(make_cmd(reply_tx))
-        .map_err(|_| "resident QuickJS host thread is unavailable".to_string())?;
-    reply_rx
-        .recv()
-        .map_err(|_| "resident QuickJS host thread terminated before replying".to_string())
+    RESIDENT_WORKER.send_and_recv(make_cmd)
 }
 
-/// Returns the OS thread ID of the single lazy resident QuickJS worker thread (`amlight-qjs-host`).
+/// Returns the OS thread ID of the lazy resident plugin worker thread (`amlight-qjs-host`).
 pub fn global_resident_worker_thread_id() -> u64 {
     RESIDENT_WORKER.thread_id
 }
 
+/// Returns the OS thread ID of the lazy resident custom source thread (`amlight-qjs-source`).
+pub fn custom_source_worker_thread_id() -> u64 {
+    SOURCE_WORKER.thread_id
+}
+
 /// Dispatches an ephemeral `custom_sources` script (LX Music / MusicFree / SimpleJs) onto the
-/// single resident QuickJS worker thread, reusing a SHA-256-cached isolated `(Runtime, Context)`.
+/// custom source worker thread, reusing a SHA-256-cached isolated `(Runtime, Context)`.
+///
+/// A call whose `cancel` flag is raised is skipped if it still waits in the queue; if it already
+/// runs, its HTTP request is dropped.
 pub(crate) fn run_custom_source_js(
     script_code: &str,
     header_meta: &HashMap<String, String>,
     driver_js: &str,
     timeout: Duration,
+    cancel: Option<CancelFlag>,
 ) -> Result<JsonValue, String> {
-    send_and_recv(|reply| HostCmd::RunCustomSource {
+    SOURCE_WORKER.send_and_recv(|reply| HostCmd::RunCustomSource {
         script_code: script_code.to_string(),
         header_meta: header_meta.clone(),
         driver_js: driver_js.to_string(),
         timeout,
+        cancel,
         reply,
     })?
 }
@@ -2615,7 +2703,7 @@ pub(crate) fn run_custom_source_js(
 
 /// Thread-safe handle to the single resident QuickJS 5-in-1 script plugin host.
 ///
-/// Multiple isolated hosts created via [`JsPluginHost::new_for_test`] share the exact same single
+/// Multiple isolated hosts created via [`JsPluginHost::new_for_test`] share the exact same
 /// `"amlight-qjs-host"` OS worker thread while keeping completely separate plugin slots (keyed by
 /// unique `host_id`) and isolated storage/secrets/config directories.
 pub struct JsPluginHost {
@@ -2820,6 +2908,7 @@ impl JsPluginHost {
             op: op.to_string(),
             payload_json,
             timeout,
+            cancel: current_call_cancel(),
             reply,
         })?
     }
@@ -3171,20 +3260,45 @@ impl JsPluginHost {
     /// Invokes `plugin.renderCanvas(state)` / `lyricsCanvas.render(state)` inside the plugin's
     /// warm QuickJS context under a strict `budget` (e.g. `2 ms`), returning serialized
     /// draw-command JSON.
+    ///
+    /// Runs on the UI thread for every frame, so it does not wait for a hook that is in the middle
+    /// of a request: the answer is then [`CANVAS_HOST_BUSY`].
     pub fn eval_canvas_frame(
         &self,
         plugin_id: &str,
         frame_state_json: &str,
         budget: Duration,
     ) -> Result<String, String> {
-        send_and_recv(|reply| HostCmd::CallPluginRaw {
-            host_id: self.host_id,
-            plugin_id: plugin_id.to_string(),
-            op: "canvas.render".to_string(),
-            payload_json: frame_state_json.to_string(),
-            timeout: budget,
-            reply,
-        })?
+        self.eval_canvas_frame_within(plugin_id, frame_state_json, budget, CANVAS_WAIT_GRACE)
+    }
+
+    fn eval_canvas_frame_within(
+        &self,
+        plugin_id: &str,
+        frame_state_json: &str,
+        budget: Duration,
+        grace: Duration,
+    ) -> Result<String, String> {
+        if RESIDENT_WORKER.busy_for() > grace {
+            return Err(CANVAS_HOST_BUSY.to_string());
+        }
+        let wait = budget + grace;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        RESIDENT_WORKER
+            .tx
+            .send(HostCmd::CallPluginRaw {
+                host_id: self.host_id,
+                plugin_id: plugin_id.to_string(),
+                op: "canvas.render".to_string(),
+                payload_json: frame_state_json.to_string(),
+                timeout: budget,
+                expires_at: Instant::now() + wait,
+                reply: reply_tx,
+            })
+            .map_err(|_| "resident QuickJS host thread is unavailable".to_string())?;
+        reply_rx
+            .recv_timeout(wait)
+            .unwrap_or_else(|_| Err(CANVAS_HOST_BUSY.to_string()))
     }
 }
 
@@ -3406,9 +3520,7 @@ impl MusicBackend for JsMusicBackendAdapter {
         let host = Arc::clone(&self.host);
         let pid = self.plugin_id.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || host.music_home(&pid).map(|p| p.to_home_page_data()))
-                .await
-                .map_err(|e| format!("plugin home task failed: {e}"))?
+            run_cancellable(move || host.music_home(&pid).map(|p| p.to_home_page_data())).await
         })
     }
 
@@ -3420,12 +3532,11 @@ impl MusicBackend for JsMusicBackendAdapter {
         let host = Arc::clone(&self.host);
         let pid = self.plugin_id.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_cancellable(move || {
                 host.music_search(&pid, &query, 1, 30)
                     .map(|p| p.tracks.iter().map(PluginTrack::to_agent_track).collect())
             })
             .await
-            .map_err(|e| format!("plugin search task failed: {e}"))?
         })
     }
 
@@ -3437,12 +3548,11 @@ impl MusicBackend for JsMusicBackendAdapter {
         let host = Arc::clone(&self.host);
         let pid = self.plugin_id.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_cancellable(move || {
                 host.music_search(&pid, &query, 1, 30)
                     .map(|p| p.to_platform_search_result())
             })
             .await
-            .map_err(|e| format!("plugin catalog search task failed: {e}"))?
         })
     }
 
@@ -3456,12 +3566,11 @@ impl MusicBackend for JsMusicBackendAdapter {
         let host = Arc::clone(&self.host);
         let pid = self.plugin_id.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_cancellable(move || {
                 host.music_detail(&pid, &kind, &id)
                     .map(|d| d.to_platform_detail())
             })
             .await
-            .map_err(|e| format!("plugin detail task failed: {e}"))?
         })
     }
 
@@ -3487,11 +3596,10 @@ impl MusicBackend for JsMusicBackendAdapter {
             quality
         };
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_cancellable(move || {
                 host.music_resolve_stream(&pid, &track_owned, &quality)
             })
             .await
-            .map_err(|e| format!("plugin resolve_stream task failed: {e}"))?
         })
     }
 }
@@ -3558,13 +3666,14 @@ mod tests {
     }
 
     #[test]
-    fn single_resident_worker_thread_across_custom_sources_and_plugin_host() {
+    fn plugins_share_one_resident_thread_and_custom_sources_another() {
         let guard = ScopedTestDataDir::temp_unique("qjs_tid");
         let host = JsPluginHost::new_for_test(guard.root());
         let expected_tid = global_resident_worker_thread_id();
         assert_ne!(expected_tid, 0);
         assert_eq!(host.resident_worker_thread_id(), expected_tid);
-        assert_eq!(js_runtime::worker_thread_id(), expected_tid);
+        let source_tid = js_runtime::worker_thread_id();
+        assert_ne!(source_tid, expected_tid);
 
         let cs_script = r#"
 module.exports = {
@@ -3575,7 +3684,7 @@ module.exports = {
         for _ in 0..3 {
             let meta = js_runtime::inspect_and_validate_script(cs_script).unwrap();
             assert_eq!(meta.name, "TidCheck");
-            assert_eq!(LAST_CUSTOM_SOURCE_TID.load(Ordering::Acquire), expected_tid);
+            assert_eq!(LAST_CUSTOM_SOURCE_TID.load(Ordering::Acquire), source_tid);
         }
 
         host.load_plugin_from_manifest(
@@ -3597,6 +3706,160 @@ module.exports = {
         let guard2 = ScopedTestDataDir::temp_unique("qjs_tid2");
         let host2 = JsPluginHost::new_for_test(guard2.root());
         assert_eq!(host2.resident_worker_thread_id(), expected_tid);
+    }
+
+    /// A frame must not wait for a server that another hook of the plugin is talking to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canvas_frame_is_skipped_while_a_plugin_request_is_in_flight() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        tokio::task::spawn_blocking(move || {
+            let guard = ScopedTestDataDir::temp_unique("qjs_busy");
+            let host = Arc::new(JsPluginHost::new_for_test(guard.root()));
+            let id = "com.example.busy";
+            let code = format!(
+                "module.exports = {{ renderCanvas(s) {{ return {{ n: s.n }}; }},
+                   onSettingsAction() {{ return am.fetch('{url}').then(() => 'done'); }} }};"
+            );
+            host.load_plugin_from_manifest(guard.root(), make_manifest(id, &["127.0.0.1"]), &code)
+                .unwrap();
+
+            let caller = Arc::clone(&host);
+            let request = std::thread::spawn(move || caller.invoke_settings_action(id, "go"));
+            let rt = tokio::runtime::Handle::current();
+            let (sock, _) = rt.block_on(listener.accept()).unwrap();
+
+            let frame = |n: u32| {
+                host.eval_canvas_frame_within(
+                    id,
+                    &format!(r#"{{"n":{n}}}"#),
+                    Duration::from_millis(2),
+                    Duration::from_millis(1),
+                )
+            };
+            assert_eq!(frame(1).unwrap_err(), CANVAS_HOST_BUSY);
+            assert!(!request.is_finished());
+
+            drop(sock);
+            let _ = request.join().unwrap();
+            let next = host.eval_canvas_frame(id, r#"{"n":2}"#, Duration::from_secs(1)).unwrap();
+            assert_eq!(next, r#"{"n":2}"#);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_plugin_search_frees_the_thread_for_the_next_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let guard = ScopedTestDataDir::temp_unique("qjs_drop");
+        let host = Arc::new(JsPluginHost::new_for_test(guard.root()));
+        let manifest = make_manifest("com.example.search", &["127.0.0.1"]);
+        let code = format!(
+            "module.exports = {{ async search(q) {{
+               if (q !== 'last') await am.fetch('{url}');
+               return {{ tracks: [{{ id: '1', title: q, artist: 'A' }}] }}; }} }};"
+        );
+        host.load_plugin_from_manifest(guard.root(), manifest.clone(), &code)
+            .unwrap();
+        let backend = Arc::new(JsMusicBackendAdapter::from_manifest(
+            &manifest,
+            crate::backends::intern_plugin_backend_id("com.example.search"),
+            Arc::clone(&host),
+        ));
+        let search = |q: &str| {
+            let (backend, q) = (Arc::clone(&backend), q.to_string());
+            tokio::spawn(async move { backend.search_tracks(q, Default::default()).await })
+        };
+        let first = search("a");
+        let (_sock, _) = listener.accept().await.unwrap();
+        first.abort();
+        let found = tokio::time::timeout(Duration::from_secs(5), search("last"))
+            .await
+            .expect("the dropped search no longer holds the thread")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found[0].name, "last");
+    }
+
+    #[test]
+    fn timers_fire_in_order_and_only_when_nothing_else_is_left() {
+        let guard = ScopedTestDataDir::temp_unique("qjs_timers");
+        let host = JsPluginHost::new_for_test(guard.root());
+        let id = "com.example.timers";
+        let code = "
+            const log = [];
+            let ticks = 0;
+            setInterval(() => ticks++, 60000);
+            const later = (ms, v) => new Promise(r => setTimeout(r, ms, v));
+            async function steps() { for (let i = 0; i < 20; i++) await null; return 'work'; }
+            module.exports = { async onSettingsAction(key) {
+              log.length = 0;
+              if (key === 'ticks') return String(ticks);
+              if (key === 'guard') {
+                return Promise.race([later(8000, 'timeout'), steps()]);
+              }
+              if (key === 'hang') {
+                return Promise.race([later(8000, 'timeout'), new Promise(() => {})]);
+              }
+              setTimeout(() => log.push('c'), 30);
+              setTimeout(() => log.push('a'), 10);
+              const gone = setTimeout(() => log.push('x'), 15);
+              clearTimeout(gone);
+              const every = setInterval(() => { log.push('i'); if (log.length > 4) clearInterval(every); }, 12);
+              await later(100);
+              return log.join('');
+            } };";
+        host.load_plugin_from_manifest(guard.root(), make_manifest(id, &[]), code)
+            .unwrap();
+        let run = |key: &str| host.invoke_settings_action(id, key).unwrap().unwrap();
+        assert_eq!(run("ticks"), "0");
+        assert_eq!(run("guard"), "work");
+        assert_eq!(run("hang"), "timeout");
+        assert_eq!(run("order"), "aiici");
+    }
+
+    #[test]
+    fn time_spent_writing_is_not_charged_to_the_script() {
+        let guard = CallGuardState::new();
+        let _active = guard.arm(Duration::from_millis(40));
+        guard.off_the_clock(|| std::thread::sleep(Duration::from_millis(60)));
+        assert!(guard.remaining_or(Duration::ZERO) > Duration::from_millis(5));
+        guard.off_the_clock(|| std::thread::sleep(MAX_WRITE_CREDIT + Duration::from_millis(50)));
+        assert_eq!(guard.remaining_or(Duration::MAX), Duration::ZERO);
+    }
+
+    /// Each edit of the search field drops the previous search. Its script must neither run later
+    /// nor keep the thread until the server answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_custom_source_call_frees_the_thread_for_the_next_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let script = format!(
+            "module.exports = {{ platform: 'Slow', async search(q) {{
+               if (q !== 'last') await lx_get('{url}?q=' + q);
+               return [{{ id: '1', title: q, artist: 'A' }}]; }} }};
+             function lx_get(u) {{ return require('axios').get(u); }}"
+        );
+        let search = |q: &str| {
+            let (script, q) = (script.clone(), q.to_string());
+            tokio::spawn(js_runtime::run_cancellable(move || {
+                js_runtime::search_tracks(&script, "Slow", &q, 1)
+            }))
+        };
+        let first = search("a");
+        let (_sock, _) = listener.accept().await.unwrap();
+        let second = search("ab");
+        first.abort();
+        second.abort();
+        // The scripts have a limit of 12 s each.
+        let found = tokio::time::timeout(Duration::from_secs(6), search("last"))
+            .await
+            .expect("the dropped searches no longer hold the thread")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found[0].title, "last");
     }
 
     #[test]
@@ -3676,6 +3939,42 @@ module.exports = {
             .unwrap();
         assert_eq!(gen.as_deref(), Some("1"));
         assert_eq!(host.warm_slot_count(), 2);
+    }
+
+    #[test]
+    fn hot_budget_holds_when_each_loop_iteration_is_expensive() {
+        let guard = ScopedTestDataDir::temp_unique("qjs_heavy_loop");
+        let host = JsPluginHost::new_for_test(guard.root());
+        host.load_plugin_from_manifest(
+            guard.root(),
+            make_manifest("com.example.heavy", &[]),
+            r#"
+const data = [];
+for (let i = 0; i < 40; i++) data.push('word' + i);
+module.exports = {
+  lyricsTransform(doc) {
+    let total = 0;
+    while (true) { total += data.join(' ').length; }
+  }
+};
+"#,
+        )
+        .unwrap();
+        let start = Instant::now();
+        let err = host
+            .call_json(
+                "com.example.heavy",
+                "lyrics.transform",
+                &serde_json::json!({ "doc": PluginLyricsDoc::default() }),
+                HOT_HOOK_TIMEOUT,
+            )
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected timeout err: {err}");
+        assert!(
+            start.elapsed() < Duration::from_millis(1200),
+            "50ms budget overshot: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

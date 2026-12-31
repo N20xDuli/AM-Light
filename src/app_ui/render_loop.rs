@@ -2151,7 +2151,9 @@ impl AppUi {
             return;
         }
 
-        if !self.show_lyrics_overlay && self.lyrics_webview_host.is_mounted() {
+        if !self.show_lyrics_overlay
+            && (self.lyrics_webview_host.is_mounted() || self.lyrics_webview_host.has_failed())
+        {
             self.unmount_lyrics_webview();
         }
         if !self.show_lyrics_overlay && lyr_open_t <= 0.004 {
@@ -3284,6 +3286,7 @@ impl AppUi {
 
     pub(in crate::app_ui) fn unmount_lyrics_webview(&mut self) {
         if self.lyrics_webview_host.is_mounted()
+            || self.lyrics_webview_host.has_failed()
             || !self.webview_last_plugin_id.is_empty()
             || !self.webview_last_track_key.is_empty()
             || !self.webview_last_lyrics_key.is_empty()
@@ -3421,6 +3424,7 @@ impl AppUi {
                                     .then(|| crate::plugins::global_registry().get(&plugin_id))
                                     .flatten()
                             })
+                            .filter(|p| p.enabled)
                             .map(|p| WebViewPluginSpec::Directory {
                                 plugin_id: p.id,
                                 root_dir: p.dir,
@@ -3461,7 +3465,8 @@ impl AppUi {
                                     self.webview_fallback_notified = None;
                                     self.reset_webview_push_cache();
                                 }
-                                let occluded = self.context_menu.is_some()
+                                let occluded = self.is_window_minimized
+                                    || self.context_menu.is_some()
                                     || (self.closing_context_menu.is_some()
                                         && self.context_menu_open_spring.value > 0.012)
                                     || self.comments_modal.open

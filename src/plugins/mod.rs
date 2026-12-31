@@ -51,9 +51,12 @@ pub use super::secret_store::{
     protect_secret_for_plugin, unprotect_secret_for_plugin, PluginConfigStore, SecretStore,
 };
 
-use crate::plugins::discovery::is_reparse_point;
+use crate::plugins::discovery::{
+    finish_interrupted_changes, is_reparse_point, move_plugin_aside, plugin_tree_digest,
+    REMOVED_PREFIX,
+};
 use crate::plugins::secret_store::{
-    atomic_write_bytes, ensure_not_prod_appdata_in_sandbox, read_bounded_utf8_file,
+    atomic_write_bytes, ensure_not_prod_appdata_in_sandbox, read_json_for_edit,
 };
 use crate::sync_guard::TrackedMutex;
 use once_cell::sync::Lazy;
@@ -444,7 +447,6 @@ struct BreakerEntry {
 struct PluginRegistryInner {
     discovered: BTreeMap<String, DiscoveredPlugin>,
     state: PersistedPluginState,
-    secrets: SecretStore,
     breakers: BTreeMap<String, BreakerEntry>,
     active_ids: BTreeSet<String>,
     safe_mode_override: Option<SafeModePolicy>,
@@ -561,6 +563,7 @@ pub struct PluginRegistry {
     plugins_dir: PathBuf,
     state_path: PathBuf,
     config_store: PluginConfigStore,
+    secrets_path: PathBuf,
     inner: TrackedMutex<PluginRegistryInner>,
 }
 
@@ -572,13 +575,9 @@ impl PluginRegistry {
         secrets_path: PathBuf,
         lock_name: &'static str,
     ) -> Self {
-        let state = read_bounded_utf8_file(&state_path, MAX_STATE_BYTES)
-            .ok()
-            .and_then(|s| {
-                serde_json::from_str::<PersistedPluginState>(s.trim_start_matches('\u{feff}')).ok()
-            })
-            .unwrap_or_default();
-        let secrets = SecretStore::load_from(secrets_path);
+        let state: PersistedPluginState =
+            read_json_for_edit(&state_path, MAX_STATE_BYTES).unwrap_or_default();
+        finish_interrupted_changes(&plugins_dir);
         let discovered = scan_plugins_dir(&plugins_dir)
             .into_iter()
             .map(|p| (p.id.clone(), p))
@@ -587,12 +586,12 @@ impl PluginRegistry {
             plugins_dir,
             state_path,
             config_store: PluginConfigStore::new(configs_dir),
+            secrets_path,
             inner: TrackedMutex::new(
                 lock_name,
                 PluginRegistryInner {
                     discovered,
                     state,
-                    secrets,
                     breakers: BTreeMap::new(),
                     active_ids: BTreeSet::new(),
                     safe_mode_override: None,
@@ -711,6 +710,8 @@ impl PluginRegistry {
 
         let prev = guard.state.enabled_ids.clone();
         if enabled {
+            // Switching a plugin that was stopped off and on again gives it a new chance.
+            guard.breakers.remove(pid.as_str());
             guard.state.enabled_ids.insert(pid.as_str().to_string());
         } else {
             guard.state.enabled_ids.remove(pid.as_str());
@@ -864,56 +865,32 @@ impl PluginRegistry {
                 ));
             }
         }
-        let mut map = self.config_store.read(pid.as_str())?;
-        map.insert(key.to_string(), value);
-        self.config_store.write(pid.as_str(), &map)
+        self.config_store.set(pid.as_str(), key, value)
     }
 
     pub fn set_secret(&self, id: &str, key: &str, value: &str) -> Result<(), String> {
         let pid = PluginId::parse(id)?;
-        let mut guard = self
-            .inner
-            .lock_timeout(REGISTRY_LOCK_TIMEOUT, "plugins::set_secret")?;
-        let prev = guard.secrets.clone();
-        guard.secrets.set_secret(pid.as_str(), key, value)?;
-        if let Err(err) = guard.secrets.save_atomic() {
-            guard.secrets = prev;
-            return Err(err);
-        }
-        Ok(())
+        SecretStore::update(&self.secrets_path, |s| s.set_secret(pid.as_str(), key, value))
     }
 
     pub fn get_secret(&self, id: &str, key: &str) -> Option<String> {
         let pid = PluginId::parse(id).ok()?;
-        let guard = self
-            .inner
-            .recover_poisoned_and_log("plugins::get_secret")
-            .ok()?;
-        guard.secrets.get_secret(pid.as_str(), key)
+        SecretStore::load_from(self.secrets_path.clone()).get_secret(pid.as_str(), key)
     }
 
     pub fn has_secret(&self, id: &str, key: &str) -> bool {
         let Ok(pid) = PluginId::parse(id) else {
             return false;
         };
-        self.inner
-            .recover_poisoned_and_log("plugins::has_secret")
-            .is_ok_and(|g| g.secrets.has_secret(pid.as_str(), key))
+        SecretStore::load_from(self.secrets_path.clone()).has_secret(pid.as_str(), key)
     }
 
     pub fn delete_secret(&self, id: &str, key: &str) -> Result<(), String> {
         let pid = PluginId::parse(id)?;
-        let mut guard = self
-            .inner
-            .lock_timeout(REGISTRY_LOCK_TIMEOUT, "plugins::delete_secret")?;
-        let prev = guard.secrets.clone();
-        if guard.secrets.delete_secret(pid.as_str(), key) {
-            if let Err(err) = guard.secrets.save_atomic() {
-                guard.secrets = prev;
-                return Err(err);
-            }
-        }
-        Ok(())
+        SecretStore::update(&self.secrets_path, |s| {
+            s.delete_secret(pid.as_str(), key);
+            Ok(())
+        })
     }
 
     pub fn remove_plugin(&self, id: &str) -> Result<(), String> {
@@ -940,8 +917,8 @@ impl PluginRegistry {
             return Err(format!("plugin path escapes plugins root: {}", pid.as_str()));
         }
 
-        std::fs::remove_dir_all(&target)
-            .map_err(|e| format!("failed to remove plugin directory {}: {e}", target.display()))?;
+        let aside = move_plugin_aside(&self.plugins_dir, pid.as_str(), REMOVED_PREFIX)?;
+        let _ = std::fs::remove_dir_all(aside);
 
         let prev_state = guard.state.clone();
         guard.state.enabled_ids.remove(pid.as_str());
@@ -954,21 +931,46 @@ impl PluginRegistry {
             return Err(err);
         }
         let _ = self.config_store.delete(pid.as_str());
-        if guard.secrets.delete_all_for_plugin(pid.as_str()) {
-            let _ = guard.secrets.save_atomic();
-        }
+        let _ = SecretStore::update(&self.secrets_path, |s| {
+            s.delete_all_for_plugin(pid.as_str());
+            Ok(())
+        });
         Ok(())
     }
 
     pub fn import_local_path(&self, src: &Path) -> Result<PluginSummary, String> {
-        let imported = import_local_path_into(&self.plugins_dir, src)?;
-        self.reload();
-        self.get(&imported.id)
-            .ok_or_else(|| format!("imported plugin '{}' missing after reload", imported.id))
+        self.import_with(|root| import_local_path_into(root, src))
     }
 
     pub fn import_from_url(&self, url: &str) -> Result<PluginSummary, String> {
-        let imported = import_url_into_blocking(&self.plugins_dir, url)?;
+        self.import_with(|root| import_url_into_blocking(root, url))
+    }
+
+    /// Runs an import and starts the plugin afresh. The user trusted the native code they saw: when
+    /// the import replaced it with other code, they are asked again.
+    fn import_with(
+        &self,
+        import: impl FnOnce(&Path) -> Result<DiscoveredPlugin, String>,
+    ) -> Result<PluginSummary, String> {
+        let trusted: BTreeMap<String, Option<String>> = self
+            .inner
+            .recover_poisoned_and_log("plugins::import")
+            .map(|g| g.state.trusted_ids.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| {
+                let digest = plugin_tree_digest(&self.plugins_dir.join(&id)).ok();
+                (id, digest)
+            })
+            .collect();
+        let imported = import(&self.plugins_dir)?;
+        if let Some(before) = trusted.get(&imported.id) {
+            if before.is_none() || *before != plugin_tree_digest(&imported.dir).ok() {
+                crate::plugins::bridge::stop_plugin_process(&imported.id, true);
+                self.revoke_trust(&imported.id)?;
+            }
+        }
+        self.reset_circuit_breaker(&imported.id);
         self.reload();
         self.get(&imported.id)
             .ok_or_else(|| format!("imported plugin '{}' missing after reload", imported.id))
@@ -1206,6 +1208,22 @@ mod tests {
         assert!(!reg.has_secret("com.example.demo", "api_token"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn registry_secret_edits_keep_what_a_running_plugin_stored() {
+        let guard = ScopedTestDataDir::temp_unique("plugin_vault_two_writers");
+        let reg = PluginRegistry::open_at(guard.root());
+        let vault = guard.root().join("secrets_dpapi.json");
+        // `am.secrets.set` from the QuickJS worker, after the registry was opened.
+        SecretStore::update(&vault, |s| s.set_secret("com.example.a", "session", "fresh")).unwrap();
+        assert!(reg.has_secret("com.example.a", "session"));
+
+        reg.set_secret("com.example.b", "token", "typed").unwrap();
+        reg.delete_secret("com.example.b", "missing").unwrap();
+        assert_eq!(reg.get_secret("com.example.a", "session").as_deref(), Some("fresh"));
+        assert_eq!(reg.get_secret("com.example.b", "token").as_deref(), Some("typed"));
+    }
+
     #[test]
     fn registry_circuit_breaker_trips_at_three_and_resets() {
         let guard = ScopedTestDataDir::temp_unique("reg_breaker");
@@ -1234,6 +1252,14 @@ mod tests {
             reg.get("com.example.flaky").unwrap().status,
             PluginRuntimeStatus::Ready
         );
+
+        // So does switching it off and on.
+        for err in ["1", "2", "3"] {
+            reg.record_failure("com.example.flaky", err);
+        }
+        reg.set_enabled("com.example.flaky", false).unwrap();
+        reg.set_enabled("com.example.flaky", true).unwrap();
+        assert!(reg.is_effectively_enabled("com.example.flaky"));
 
         // record_success also clears partial failure count.
         reg.record_failure("com.example.flaky", "transient");
@@ -1292,9 +1318,64 @@ mod tests {
             assert!(outside.join("keep.txt").is_file());
             let _ = std::fs::remove_dir(&jlink);
         }
+        let storage = guard.root().join("plugin_configs/com.example.dsp.storage.json");
+        std::fs::write(&storage, "{}").unwrap();
         reg.remove_plugin("com.example.dsp").unwrap();
+        assert!(!storage.exists());
         assert!(reg.get("com.example.dsp").is_none());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn importing_other_native_code_over_a_trusted_plugin_asks_again() {
+        let guard = ScopedTestDataDir::temp_unique("reg_retrust");
+        let reg = PluginRegistry::open_at(guard.root());
+        let id = "com.example.native";
+        let import = |version: &str, code: &str| {
+            let src = guard.root().join(format!("src-{version}"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("run.bat"), code).unwrap();
+            let manifest = serde_json::json!({
+                "id": id, "name": "Native", "version": version,
+                "kind": "subprocess", "command": "run.bat",
+            });
+            std::fs::write(src.join("plugin.json"), manifest.to_string()).unwrap();
+            reg.import_local_path(&src).unwrap()
+        };
+        import("1.0", "echo 1");
+        reg.set_enabled(id, true).unwrap();
+        reg.mark_trusted(id, "fp").unwrap();
+        reg.record_failure(id, "a");
+        reg.record_failure(id, "b");
+        reg.record_failure(id, "c");
+
+        // The same files again: a repair, starts afresh.
+        assert_eq!(import("1.0", "echo 1").status, PluginRuntimeStatus::Ready);
+        // Anything else is code the user has not seen.
+        assert_eq!(import("1.1", "echo 2").status, PluginRuntimeStatus::AwaitingTrust);
+    }
+
+    #[test]
+    fn files_named_in_chinese_do_not_replace_each_other() {
+        let guard = ScopedTestDataDir::temp_unique("reg_slug");
+        let reg = PluginRegistry::open_at(guard.root());
+        let import = |name: &str| {
+            let src = guard.root().join(name);
+            std::fs::write(&src, "module.exports = {};").unwrap();
+            reg.import_local_path(&src).unwrap().id
+        };
+        let music = import("音乐.js");
+        let lyrics = import("歌词.js");
+        assert_ne!(music, lyrics);
+        assert_eq!(import("音乐.js"), music);
+        assert_eq!(reg.list().len(), 2);
+
+        // Installed before names were told apart.
+        let old = reg.plugins_dir().join("local.plugin");
+        std::fs::rename(reg.plugins_dir().join(&lyrics), &old).unwrap();
+        let manifest = std::fs::read_to_string(old.join("plugin.json")).unwrap();
+        std::fs::write(old.join("plugin.json"), manifest.replace(&lyrics, "local.plugin")).unwrap();
+        assert_eq!(import("歌词.js"), "local.plugin");
     }
 
     #[test]

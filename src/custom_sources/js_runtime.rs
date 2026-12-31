@@ -1,7 +1,7 @@
 //! Sandboxed QuickJS runtime for AM-Light Custom Audio Sources (`自定义音源`).
 //!
 //! Security & isolation guarantees:
-//! - All invocations execute on the single resident QuickJS worker thread (`amlight-qjs-host`),
+//! - All invocations execute on one resident QuickJS worker thread (`amlight-qjs-source`),
 //!   with each cached script isolated inside its own QuickJS `Runtime` & `Context` (LRU-evicted
 //!   and immediately evicted on timeout or OOM).
 //! - Hard memory cap (`32 MiB`) via `Runtime::set_memory_limit` and stack cap (`512 KiB`).
@@ -12,13 +12,15 @@
 
 use base64::Engine as _;
 use once_cell::sync::Lazy;
-use rquickjs::{Ctx, Function, Promise, Value};
+use rquickjs::{Ctx, Function, JobError, Promise, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::plugins::js_host::CancelFlag;
 
 use super::{CustomSourceFormat, CustomSourceMeta, CustomSourceTrack, ResolvedCustomAudio};
 
@@ -30,6 +32,8 @@ pub const JS_MAX_STACK_BYTES: usize = 512 * 1024;
 pub const DEFAULT_JS_TIMEOUT: Duration = Duration::from_secs(12);
 /// Maximum HTTP response body returned to a sandboxed JS script (`4 MiB`).
 pub const MAX_JS_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Leads the error a script sees when a request never got a response (offline, DNS, refused).
+pub(crate) const NETWORK_REQUEST_FAILED: &str = "网络请求失败";
 /// Maximum HTTP requests allowed in a single JS invocation.
 pub(crate) const MAX_JS_HTTP_REQUESTS_PER_CALL: usize = 16;
 
@@ -311,6 +315,16 @@ fn same_origin(a: &url::Url, b: &url::Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// Completes once `flag` is raised; never without one.
+async fn raised(flag: Option<CancelFlag>) {
+    let Some(flag) = flag else {
+        return std::future::pending().await;
+    };
+    while !flag.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
 /// Executes a bridged HTTP request from the resident QuickJS host.
 ///
 /// When `allow_hosts` is `Some(list)`, every request (and every redirect hop) MUST match `list`
@@ -321,6 +335,7 @@ pub(crate) fn execute_bridged_http_with_policy(
     req_counter: &std::sync::atomic::AtomicUsize,
     rt_handle: &tokio::runtime::Handle,
     allow_hosts: Option<&[String]>,
+    cancel: Option<CancelFlag>,
 ) -> String {
     let fail = |msg: String| -> String {
         serde_json::to_string(&JsHttpResponsePayload {
@@ -390,7 +405,7 @@ pub(crate) fn execute_bridged_http_with_policy(
     let allow_owned: Option<Vec<String>> = allow_hosts.map(|s| s.to_vec());
     let mut cur_headers = payload.headers;
 
-    let resp_result = rt_handle.block_on(async move {
+    let exchange = async move {
         const MAX_REDIRECTS: usize = 5;
         let mut cur_url = parsed_url;
         let mut cur_method = initial_method;
@@ -434,7 +449,7 @@ pub(crate) fn execute_bridged_http_with_policy(
             let resp = builder
                 .send()
                 .await
-                .map_err(|e| format!("网络请求失败: {e}"))?;
+                .map_err(|e| format!("{NETWORK_REQUEST_FAILED}: {}", e.without_url()))?;
 
             if let Some(ref list) = allow_owned {
                 if !crate::plugins::js_host::host_matches_allowlist(resp.url(), list) {
@@ -511,6 +526,12 @@ pub(crate) fn execute_bridged_http_with_policy(
             body,
             error: None,
         })
+    };
+    let resp_result = rt_handle.block_on(async move {
+        tokio::select! {
+            res = exchange => res,
+            () = raised(cancel) => Err("调用已取消".to_string()),
+        }
     });
 
     match resp_result {
@@ -522,6 +543,95 @@ pub(crate) fn execute_bridged_http_with_policy(
 // ============================================================================
 // JS Sandbox Bootstrap Shims (LX Music + MusicFree + Simple AM-Light JS)
 // ============================================================================
+
+/// `setTimeout` & co. for both script hosts, evaluated before anything else.
+///
+/// Requests complete synchronously, so there is nothing to wait for in real time: when a script has
+/// no other work left, [`run_next_timer`] fires the timer that is due first. A guard such as
+/// `setTimeout(() => reject('timeout'), 8000)` thus never overtakes the request it guards.
+pub(crate) const JS_TIMER_SHIM: &str = r#"
+(function(global) {
+  'use strict';
+  const slice = Array.prototype.slice;
+  let lastId = 0;
+  let now = 0;
+  let timers = [];
+
+  function add(fn, delay, args, period) {
+    const id = ++lastId;
+    if (typeof fn === 'function') {
+      timers.push({ id: id, at: now + Math.max(0, Number(delay) || 0), fn: fn, args: args, period: period });
+    }
+    return id;
+  }
+  global.setTimeout = function(fn, delay) {
+    return add(fn, delay, slice.call(arguments, 2), 0);
+  };
+  global.setInterval = function(fn, delay) {
+    return add(fn, delay, slice.call(arguments, 2), Math.max(1, Number(delay) || 0));
+  };
+  global.setImmediate = function(fn) {
+    return add(fn, 0, slice.call(arguments, 1), 0);
+  };
+  global.clearTimeout = global.clearInterval = global.clearImmediate = function(id) {
+    timers = timers.filter(function(t) { return t.id !== id; });
+  };
+
+  function runNext(oneShotOnly) {
+    let next = null;
+    for (let i = 0; i < timers.length; i++) {
+      if (oneShotOnly && timers[i].period) continue;
+      if (!next || timers[i].at < next.at) next = timers[i];
+    }
+    if (!next) return false;
+    now = next.at;
+    // Behind timers of the same moment.
+    timers.splice(timers.indexOf(next), 1);
+    if (next.period) {
+      next.at += next.period;
+      timers.push(next);
+    }
+    try { next.fn.apply(null, next.args); } catch (_) {}
+    return true;
+  }
+  runNext.clear = function() { timers = []; };
+  Object.defineProperty(global, '__amlight_run_timer', { value: runNext });
+})(globalThis);
+"#;
+
+/// Timers a script may still fire after its call has returned.
+const MAX_TRAILING_TIMERS: usize = 64;
+
+fn run_next_timer(ctx: &Ctx<'_>, one_shot_only: bool) -> rquickjs::Result<bool> {
+    ctx.globals()
+        .get::<_, Function<'_>>("__amlight_run_timer")?
+        .call((one_shot_only,))
+}
+
+/// Runs jobs and timers until `promise` is settled.
+pub(crate) fn finish_promise<'js>(
+    ctx: &Ctx<'js>,
+    promise: &Promise<'js>,
+) -> rquickjs::Result<Value<'js>> {
+    loop {
+        match promise.finish::<Value<'js>>() {
+            Err(rquickjs::Error::WouldBlock) if run_next_timer(ctx, false)? => {}
+            settled => return settled,
+        }
+    }
+}
+
+/// Runs what a script left behind when its call returned. An interval has no end to wait for, so
+/// it does not fire here: a refresh every minute would become a burst of requests.
+pub(crate) fn drain_jobs_and_timers(ctx: &Ctx<'_>) -> Result<(), JobError> {
+    for _ in 0..MAX_TRAILING_TIMERS {
+        ctx.drain_jobs()?;
+        if !matches!(run_next_timer(ctx, true), Ok(true)) {
+            break;
+        }
+    }
+    ctx.drain_jobs()
+}
 
 pub(crate) const JS_BOOTSTRAP_SHIM: &str = r#"
 (function(global) {
@@ -545,29 +655,8 @@ pub(crate) const JS_BOOTSTRAP_SHIM: &str = r#"
     debug: function() {}
   };
 
-  // Minimal timer shims backed by Promise microtasks (deterministic & bounded)
-  let __timerId = 1;
-  const __cancelledTimers = Object.create(null);
-  global.setTimeout = function(fn) {
-    const id = __timerId++;
-    const args = Array.prototype.slice.call(arguments, 2);
-    Promise.resolve().then(function() {
-      if (!__cancelledTimers[id] && typeof fn === 'function') {
-        fn.apply(null, args);
-      }
-    });
-    return id;
-  };
-  global.clearTimeout = function(id) {
-    __cancelledTimers[id] = true;
-  };
-  global.setImmediate = function(fn) {
-    return global.setTimeout(fn, 0);
-  };
   global.__amlight_reset_call = function() {
-    for (const k in __cancelledTimers) {
-      delete __cancelledTimers[k];
-    }
+    global.__amlight_run_timer.clear();
     __state.lxUpdateAlerts.length = 0;
   };
 
@@ -1057,12 +1146,12 @@ pub(crate) fn settle_js_value_to_json<'js>(
 ) -> Result<JsonValue, String> {
     let resolved = if let Some(promise) = val.as_promise() {
         let p: Promise<'_> = promise.clone();
-        p.finish::<Value<'_>>()
+        finish_promise(ctx, &p)
             .map_err(|e| extract_js_error(ctx, e, timed_out))?
     } else {
         val
     };
-    if let Err(job_err) = ctx.drain_jobs() {
+    if let Err(job_err) = drain_jobs_and_timers(ctx) {
         if timed_out.load(Ordering::Acquire) {
             return Err("脚本执行超时，已安全终止".to_string());
         }
@@ -1097,7 +1186,7 @@ pub(crate) fn install_rust_bridges(
     let http_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
         let remaining = guard.remaining_or(DEFAULT_JS_TIMEOUT);
         let deadline = Instant::now() + remaining;
-        execute_bridged_http_with_policy(&req_json, deadline, &guard.http_requests, &rt_handle, None)
+        execute_bridged_http_with_policy(&req_json, deadline, &guard.http_requests, &rt_handle, None, guard.cancel_flag())
     })
     .map_err(|e| format!("注册 HTTP 桥失败: {e}"))?;
     g.set("__amlight_http_request", http_fn)
@@ -1210,12 +1299,45 @@ pub(crate) fn install_rust_bridges(
     Ok(())
 }
 
-/// Returns the OS thread ID of the shared resident QuickJS worker thread (`amlight-qjs-host`).
+/// Returns the OS thread ID of the resident custom source worker thread (`amlight-qjs-source`).
 pub fn worker_thread_id() -> u64 {
-    crate::plugins::js_host::global_resident_worker_thread_id()
+    crate::plugins::js_host::custom_source_worker_thread_id()
 }
 
-/// Runs a sandboxed QuickJS session on the single resident `"amlight-qjs-host"` worker thread,
+thread_local! {
+    static CALL_CANCEL: std::cell::RefCell<Option<CancelFlag>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The flag of the [`run_cancellable`] call this thread is in.
+pub(crate) fn current_call_cancel() -> Option<CancelFlag> {
+    CALL_CANCEL.with(|c| c.borrow().clone())
+}
+
+/// Runs a script call on a blocking thread. Dropping the returned future (search field edited,
+/// track skipped) takes the call out of the worker's queue or ends its request, so that the next
+/// one does not have to wait behind it.
+pub(crate) async fn run_cancellable<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct CancelOnDrop(CancelFlag);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let flag = CancelFlag::default();
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&flag));
+    tokio::task::spawn_blocking(move || {
+        CALL_CANCEL.with(|c| c.replace(Some(flag)));
+        let res = call();
+        CALL_CANCEL.with(|c| c.replace(None));
+        res
+    })
+    .await
+    .map_err(|e| format!("脚本线程错误: {e}"))?
+}
+
+/// Runs a sandboxed QuickJS session on the resident `"amlight-qjs-source"` worker thread,
 /// reusing a SHA-256-cached isolated `(Runtime, Context)` slot (evicted on timeout/OOM or LRU cap),
 /// and evaluates `driver_js` returning its settled JSON value.
 fn run_isolated_js(
@@ -1224,7 +1346,13 @@ fn run_isolated_js(
     timeout: Duration,
 ) -> Result<JsonValue, String> {
     let header_meta = parse_jsdoc_header(script_code);
-    crate::plugins::js_host::run_custom_source_js(script_code, &header_meta, driver_js, timeout)
+    crate::plugins::js_host::run_custom_source_js(
+        script_code,
+        &header_meta,
+        driver_js,
+        timeout,
+        current_call_cancel(),
+    )
 }
 
 // ============================================================================

@@ -41,6 +41,9 @@ pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default per-call RPC timeout.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Budget for a hot hook whose subprocess has not answered anything yet: starting an interpreter
+/// takes longer than the hook's own budget, and idle plugins are put to sleep between songs.
+const COLD_START_BUDGET: Duration = Duration::from_secs(3);
 
 const WRITE_CHANNEL_CAPACITY: usize = 128;
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 256;
@@ -767,6 +770,8 @@ struct SessionShared {
     session_id: u64,
     plugin_id: String,
     alive: AtomicBool,
+    /// Set once the subprocess has produced a valid frame, i.e. finished starting up.
+    answered: AtomicBool,
     in_flight: AtomicUsize,
     last_activity_ms: AtomicU64,
     pending: StdMutex<PendingMap>,
@@ -952,6 +957,7 @@ fn dispatch_incoming_payload(shared: &SessionShared, payload: &[u8]) {
         );
         return;
     }
+    shared.answered.store(true, Ordering::Release);
 
     let id_val = map.get("id");
     let has_non_null_id = id_val.is_some_and(|v| !v.is_null());
@@ -973,6 +979,16 @@ fn dispatch_incoming_payload(shared: &SessionShared, payload: &[u8]) {
                 ),
             );
         }
+        return;
+    }
+
+    // A plugin counts its own requests from 1 as well, so its ids say nothing about our calls.
+    let is_answer = map.contains_key("result") || map.contains_key("error");
+    if map.contains_key("method") && !is_answer {
+        crate::logger::warn(
+            "plugins.rpc",
+            &format!("[{}] ignoring a request; the host takes none", shared.plugin_id),
+        );
         return;
     }
 
@@ -1115,6 +1131,7 @@ fn spawn_session_blocking(
         session_id,
         plugin_id: config.plugin_id.clone(),
         alive: AtomicBool::new(true),
+        answered: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
         last_activity_ms: AtomicU64::new(monotonic_now_ms()),
         pending: StdMutex::new(HashMap::new()),
@@ -1479,6 +1496,28 @@ impl RpcPluginClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, RpcError> {
+        self.call_with_budget(method, params, timeout, timeout).await
+    }
+
+    /// Like [`Self::call`] for hot hooks: `budget` applies once the subprocess is up, while the
+    /// first exchange with a freshly started one may take up to `COLD_START_BUDGET`.
+    pub async fn call_hot(
+        &self,
+        method: &str,
+        params: Value,
+        budget: Duration,
+    ) -> Result<Value, RpcError> {
+        self.call_with_budget(method, params, budget, budget.max(COLD_START_BUDGET))
+            .await
+    }
+
+    async fn call_with_budget(
+        &self,
+        method: &str,
+        params: Value,
+        warm: Duration,
+        cold: Duration,
+    ) -> Result<Value, RpcError> {
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let frame = encode_request_frame(req_id, method, params)?;
         let mut call_guard = self.acquire_or_spawn_session().await?;
@@ -1497,6 +1536,11 @@ impl RpcPluginClient {
             pending.insert(req_id, resp_tx);
         }
         call_guard.arm_pending(req_id);
+        let timeout = if call_guard.session.shared.answered.load(Ordering::Acquire) {
+            warm
+        } else {
+            cold
+        };
 
         let write_tx = call_guard.session.write_tx.clone();
         let wait_fut = async move {
@@ -1529,15 +1573,21 @@ impl RpcPluginClient {
     }
 
     /// Sends a fire-and-forget JSON-RPC 2.0 notification (omitting `id`).
-    pub async fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
+    ///
+    /// `timeout` bounds only the hand-over to a plugin that stopped reading. Cancelling the launch
+    /// itself would drop the new session and kill the process that was just started.
+    pub async fn notify(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(), RpcError> {
         let frame = encode_notification_frame(method, params)?;
         let call_guard = self.acquire_or_spawn_session().await?;
-        call_guard
-            .session
-            .write_tx
-            .send(frame)
-            .await
-            .map_err(|_| RpcError::Disconnected)
+        match tokio::time::timeout(timeout, call_guard.session.write_tx.send(frame)).await {
+            Ok(sent) => sent.map_err(|_| RpcError::Disconnected),
+            Err(_) => Err(RpcError::Timeout),
+        }
     }
 
     /// Terminates and reclaims the active subprocess if no calls are in flight and it has been
@@ -1672,10 +1722,16 @@ impl RpcPluginClient {
         .await
     }
 
-    pub async fn emit_event(&self, event: &str, payload: Value) -> Result<(), RpcError> {
+    pub async fn emit_event(
+        &self,
+        event: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<(), RpcError> {
         self.notify(
             "hooks.event",
             json!({ "event": event, "payload": payload }),
+            timeout,
         )
         .await
     }
@@ -2215,6 +2271,29 @@ impl Drop for RpcPluginManager {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_request_of_the_plugin_does_not_answer_a_call_with_the_same_id() {
+        let (notify_tx, _keep) = broadcast::channel(4);
+        let shared = SessionShared {
+            session_id: 1,
+            plugin_id: "com.example.rpc".into(),
+            alive: AtomicBool::new(true),
+            answered: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(1),
+            last_activity_ms: AtomicU64::new(0),
+            pending: StdMutex::new(HashMap::new()),
+            notify_tx,
+            session_slot: Weak::new(),
+        };
+        let (tx, mut rx) = oneshot::channel();
+        shared.pending.lock().unwrap().insert(1, tx);
+        dispatch_incoming_payload(&shared, br#"{"jsonrpc":"2.0","id":1,"method":"host.info"}"#);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shared.pending_count(), 1);
+        dispatch_incoming_payload(&shared, br#"{"jsonrpc":"2.0","id":1,"result":"pong"}"#);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), json!("pong"));
+    }
 
     #[test]
     fn frame_codec_roundtrips_and_rejects_empty_and_oversized() {
@@ -2789,6 +2868,29 @@ fn main() {
                     .unwrap(),
                 json!("ok")
             );
+            client.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn hot_calls_allow_for_startup_and_events_survive_a_cold_launch() {
+            let client = trusted_client("test.cold_start");
+            // The event itself launches the process and must leave it running.
+            client
+                .emit_event("track_changed", json!({}), Duration::from_millis(50))
+                .await
+                .unwrap();
+            assert!(client.child_pid().is_some());
+
+            let slow = json!({ "ms": 400, "value": "up" });
+            let first = client
+                .call_hot("sleep_echo", slow.clone(), Duration::from_millis(50))
+                .await
+                .unwrap();
+            assert_eq!(first, json!("up"));
+            let second = client
+                .call_hot("sleep_echo", slow, Duration::from_millis(50))
+                .await;
+            assert!(matches!(second, Err(RpcError::Timeout)));
             client.shutdown();
         }
 

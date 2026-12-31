@@ -3783,7 +3783,7 @@ pub fn check_local_am_media_ingested(
 
 /// Reads a stored list. A damaged file is kept beside the original before it gets replaced.
 fn read_store<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
-    let Ok(raw) = fs::read(path) else {
+    let Ok(raw) = crate::plugins::secret_store::read_own_file(path) else {
         return Vec::new();
     };
     serde_json::from_slice(&raw).unwrap_or_else(|e| {
