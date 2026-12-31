@@ -1552,6 +1552,7 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
             .get(insert_pos)
             .is_some_and(|t| t.id == track.id && !t.id.is_empty())
         {
+            g.play_next_end = g.play_next_end.max(insert_pos + 1);
             (true, false, None)
         } else {
             if !g.original_queue.is_empty() {
@@ -1582,8 +1583,10 @@ pub fn insert_next_in_queue(track: AgentTrackInput) -> bool {
 }
 
 fn go_to_queue_index_locked(g: &mut PlayerShared, idx: usize) {
+    // From further back, the songs in between would pass for "play next" ones too.
+    let far_back = idx + 1 < g.queue_index;
     g.queue_index = idx;
-    if g.play_next_end <= idx + 1 {
+    if far_back || g.play_next_end <= idx + 1 {
         g.play_next_end = 0;
     }
 }
@@ -12947,6 +12950,22 @@ mod tests {
         go_to_queue_index_locked(&mut g, 0);
         assert!(apply_shuffle_locked(&mut g, true, 5));
         assert_ne!(ids(&g)[1..3], ["ne:1", "ne:2"]);
+    }
+
+    #[test]
+    fn going_back_in_the_queue_does_not_turn_its_songs_into_play_next_ones() {
+        let queue: Vec<AgentTrackInput> = (0..40)
+            .map(|i| AgentTrackInput { id: format!("ne:{i}"), ..Default::default() })
+            .collect();
+        // 31 waits behind the current song 30.
+        let mut g = PlayerShared { queue, queue_index: 30, play_next_end: 32, ..Default::default() };
+        go_to_queue_index_locked(&mut g, 29);
+        assert_eq!(g.play_next_end, 32, "back by one, the song still waits");
+        go_to_queue_index_locked(&mut g, 0);
+        assert_eq!(g.play_next_end, 0);
+        assert!(apply_shuffle_locked(&mut g, true, 77));
+        let ids: Vec<&str> = g.queue[1..].iter().map(|t| t.id.as_str()).collect();
+        assert_ne!(ids[..29], (1..30).map(|i| format!("ne:{i}")).collect::<Vec<_>>());
     }
 
     #[test]
