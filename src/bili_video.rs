@@ -14,7 +14,7 @@
 
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::io::{ErrorKind, Read};
@@ -94,6 +94,15 @@ const VIDEO_SEED_BYTES: u64 = 512 * 1024;
 const VIDEO_PROXY_BLOCK_BYTES: u64 = 512 * 1024;
 /// Maximum aligned blocks held in RAM LRU per active video stream (`24 × 512 KiB = 12 MiB`).
 const VIDEO_PROXY_RAM_BLOCKS: usize = 24;
+/// How much playing time the proxy keeps downloaded ahead of the decoder (seconds).
+const VIDEO_PROXY_READ_AHEAD_SEC: f64 = 6.0;
+/// Bounds of that read-ahead in blocks (`1..8 MiB`); what is left of the cache serves short seeks back.
+const VIDEO_PROXY_MIN_AHEAD_BLOCKS: u64 = 2;
+const VIDEO_PROXY_MAX_AHEAD_BLOCKS: u64 = 16;
+/// Blocks read ahead at the same time.
+const VIDEO_PROXY_PREFETCH_TASKS: usize = 2;
+/// Waits between the attempts to fetch a block the decoder needs (network loss, sleep, roaming).
+const VIDEO_PROXY_RETRY_WAITS_MS: [u64; 6] = [500, 1_000, 2_000, 4_000, 8_000, 8_000];
 /// Maximum small `200 OK` (non-Range) body size cached directly in RAM (`12 MiB`).
 const VIDEO_PROXY_MAX_NON_RANGE_BYTES: u64 = VIDEO_PROXY_BLOCK_BYTES * VIDEO_PROXY_RAM_BLOCKS as u64;
 /// Upstream HTTP connect/probe timeout for fast CDN mirror failover (`12 s`).
@@ -1158,7 +1167,7 @@ impl BiliVideoEngine {
 
                 let (video_res, audio_res) = tokio::join!(
                     prefetch_portrait_video_blocks(
-                        &meta.referer,
+                        &meta,
                         &ordered_streams,
                         &preloader.gen,
                         my_gen,
@@ -1767,10 +1776,11 @@ impl BiliVideoEngine {
                         return;
                     }
                     let stream = &ordered_streams[idx];
-                    if let Ok(seeded) =
+                    if let Ok(mut seeded) =
                         probe_and_seed_video_stream(&referer, stream, active_sess, &shared, &wake)
                             .await
                     {
+                        seeded.renew = renew_links_of(&bvid, cid, stream);
                         let paused_flag = match shared.0.lock() {
                             Ok(st) if st.clock.active && st.clock.session_id == active_sess => {
                                 Arc::clone(&st.proxy_paused)
@@ -2363,6 +2373,37 @@ struct VideoProxyStats {
     mirror_failures: AtomicUsize,
     total_bytes: AtomicU64,
     cached_blocks: AtomicUsize,
+    /// The last block the decoder asked for could not be had, so a read error is not its fault.
+    upstream_lost: AtomicBool,
+}
+
+/// Asks for new links to the same stream; the signed ones stop working after about two hours.
+type RenewLinks = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+fn renew_links_of(bvid: &str, cid: u64, stream: &BiliDashVideoStream) -> Option<RenewLinks> {
+    if bvid.is_empty() || cid == 0 {
+        return None;
+    }
+    let (bvid, qn, codec) = (bvid.to_string(), stream.qn, stream.codec);
+    Some(Arc::new(move || {
+        let bvid = bvid.clone();
+        Box::pin(async move {
+            crate::bilibili_api::renew_dash_video_urls(
+                &bvid,
+                cid,
+                qn,
+                codec,
+                crate::app_ui::active_bili_cookie().as_deref(),
+                crate::app_ui::active_bili_cdn_pref(),
+            )
+            .await
+        })
+    }))
 }
 
 struct SeededVideoStream {
@@ -2371,7 +2412,9 @@ struct SeededVideoStream {
     referer: String,
     total_len: Option<u64>,
     accepts_ranges: bool,
+    bandwidth_bps: u64,
     initial_blocks: Vec<(u64, Arc<Vec<u8>>)>,
+    renew: Option<RenewLinks>,
 }
 
 // ============================================================================
@@ -2577,7 +2620,7 @@ fn collect_video_stream_candidates(meta: &BiliVideoAndDanmakuMeta) -> Vec<BiliDa
 }
 
 async fn prefetch_portrait_video_blocks(
-    referer: &str,
+    meta: &BiliVideoAndDanmakuMeta,
     ordered_streams: &[BiliDashVideoStream],
     gen_atomic: &AtomicU64,
     my_gen: u64,
@@ -2592,7 +2635,7 @@ async fn prefetch_portrait_video_blocks(
             }
             let req = crate::http_client::browser_api()
                 .get(url)
-                .header("Referer", referer)
+                .header("Referer", &meta.referer)
                 .header("Origin", "https://www.bilibili.com")
                 .header("Range", &seed_range)
                 .timeout(Duration::from_secs(8));
@@ -2704,10 +2747,12 @@ async fn prefetch_portrait_video_blocks(
                 SeededVideoStream {
                     urls: stream.urls.clone(),
                     active_idx: url_idx,
-                    referer: referer.to_string(),
+                    referer: meta.referer.clone(),
                     total_len: final_total,
                     accepts_ranges,
+                    bandwidth_bps: stream.bandwidth,
                     initial_blocks,
+                    renew: renew_links_of(&meta.bvid, meta.cid, stream),
                 },
             ));
         }
@@ -2773,7 +2818,32 @@ struct ProxyUpstreamState {
     accepts_ranges: bool,
     cache: BlockCache,
     inflight: HashMap<u64, Arc<tokio::sync::Notify>>,
-    prefetching: HashSet<u64>,
+    renew: Option<RenewLinks>,
+    /// Block last handed to the decoder; reading ahead follows it, also across a seek.
+    read_block: u64,
+    ahead_blocks: u64,
+    prefetch_tasks: usize,
+}
+
+impl ProxyUpstreamState {
+    fn next_block_ahead(&self) -> Option<u64> {
+        if !self.accepts_ranges {
+            return None;
+        }
+        (self.read_block + 1..=self.read_block + self.ahead_blocks)
+            .take_while(|b| {
+                self.total_len
+                    .is_none_or(|t| b.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) < t)
+            })
+            .find(|b| !self.cache.map.contains_key(b) && !self.inflight.contains_key(b))
+    }
+}
+
+/// Blocks to keep ready for a stream of `bandwidth_bps`.
+fn read_ahead_blocks(bandwidth_bps: u64) -> u64 {
+    let bytes = bandwidth_bps as f64 / 8.0 * VIDEO_PROXY_READ_AHEAD_SEC;
+    ((bytes / VIDEO_PROXY_BLOCK_BYTES as f64).ceil() as u64)
+        .clamp(VIDEO_PROXY_MIN_AHEAD_BLOCKS, VIDEO_PROXY_MAX_AHEAD_BLOCKS)
 }
 
 struct InflightGuard {
@@ -2860,7 +2930,10 @@ impl VideoRangeProxy {
             accepts_ranges: seed_accepts_ranges,
             cache,
             inflight: HashMap::new(),
-            prefetching: HashSet::new(),
+            renew: seeded.renew,
+            read_block: 0,
+            ahead_blocks: read_ahead_blocks(seeded.bandwidth_bps),
+            prefetch_tasks: 0,
         }));
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -2873,16 +2946,16 @@ impl VideoRangeProxy {
             .cached_blocks
             .store(initial_cached_blocks, Ordering::Release);
 
-        // Kick off block-1 prefetch immediately on cold start when only block 0 was seeded
-        // so TCP slow-start never stalls `ReadSample` during the first 1-3 seconds.
+        // Read ahead immediately on cold start when only block 0 was seeded so TCP slow-start
+        // never stalls `ReadSample` during the first 1-3 seconds.
         if seed_accepts_ranges
             && initial_cached_blocks < 2
             && seed_total_len.is_none_or(|t| VIDEO_PROXY_BLOCK_BYTES < t)
         {
-            maybe_spawn_next_block_prefetch(
+            spawn_read_ahead(
                 rt,
                 &state,
-                1,
+                0,
                 &paused,
                 &stop,
                 &notify,
@@ -2962,10 +3035,12 @@ impl Drop for VideoRangeProxy {
 
 async fn wait_proxy_stop(stop: &AtomicBool, notify: &tokio::sync::Notify) {
     loop {
+        // Created before the check: a stop in between still wakes it.
+        let stopped = notify.notified();
         if stop.load(Ordering::Acquire) {
             return;
         }
-        notify.notified().await;
+        stopped.await;
     }
 }
 
@@ -3088,6 +3163,21 @@ async fn write_all_cancelable(
     matches!(res, Ok(Ok(())))
 }
 
+struct BlockFetchError {
+    /// A mirror answered but refused the link, which is what an expired one looks like.
+    refused: bool,
+    msg: String,
+}
+
+impl BlockFetchError {
+    fn stopped() -> Self {
+        Self {
+            refused: false,
+            msg: "视频流代理已停止".to_string(),
+        }
+    }
+}
+
 async fn fetch_block_from_mirrors(
     urls: &[String],
     start_idx: usize,
@@ -3098,9 +3188,12 @@ async fn fetch_block_from_mirrors(
     stop: &AtomicBool,
     notify: &tokio::sync::Notify,
     stats: &VideoProxyStats,
-) -> Result<(usize, Arc<Vec<u8>>, Option<u64>), String> {
+) -> Result<(usize, Arc<Vec<u8>>, Option<u64>), BlockFetchError> {
     if !accepts_ranges {
-        return Err("上游视频节点不支持随机分片范围请求".to_string());
+        return Err(BlockFetchError {
+            refused: false,
+            msg: "上游视频节点不支持随机分片范围请求".to_string(),
+        });
     }
     let start_byte = block_idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES);
     let mut end_byte = start_byte.saturating_add(VIDEO_PROXY_BLOCK_BYTES - 1);
@@ -3113,10 +3206,11 @@ async fn fetch_block_from_mirrors(
 
     let range_hdr = format!("bytes={start_byte}-{end_byte}");
     let mut last_err = "所有 B 站视频 CDN 节点均不可用".to_string();
+    let mut refused = false;
 
     for offset in 0..urls.len() {
         if stop.load(Ordering::Acquire) {
-            return Err("视频流代理已停止".to_string());
+            return Err(BlockFetchError::stopped());
         }
         let url_idx = (start_idx + offset) % urls.len();
         let url = &urls[url_idx];
@@ -3130,7 +3224,7 @@ async fn fetch_block_from_mirrors(
         let send_fut = tokio::time::timeout(VIDEO_PROXY_CONNECT_TIMEOUT, req.send());
         let resp_res = tokio::select! {
             biased;
-            _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+            _ = wait_proxy_stop(stop, notify) => return Err(BlockFetchError::stopped()),
             r = send_fut => r,
         };
         let mut resp = match resp_res {
@@ -3148,11 +3242,12 @@ async fn fetch_block_from_mirrors(
         };
 
         let status = resp.status();
-        if status.as_u16() == 416 {
+        if status.as_u16() == 416 && total_len.is_none() {
             return Ok((url_idx, Arc::new(Vec::new()), total_len));
         }
         if !status.is_success() {
             stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+            refused |= status.is_client_error();
             last_err = format!("视频 CDN 返回 HTTP {}", status.as_u16());
             continue;
         }
@@ -3169,7 +3264,8 @@ async fn fetch_block_from_mirrors(
             .and_then(parse_content_range_total)
             .or(total_len);
 
-        let expected_len = (end_byte - start_byte + 1) as usize;
+        let last_byte = discovered_total.map_or(end_byte, |t| end_byte.min(t.saturating_sub(1)));
+        let expected_len = (last_byte.saturating_sub(start_byte) + 1) as usize;
         let mut data = Vec::with_capacity(expected_len.min(VIDEO_PROXY_BLOCK_BYTES as usize));
         let mut chunk_failed = false;
 
@@ -3177,7 +3273,7 @@ async fn fetch_block_from_mirrors(
             let chunk_fut = tokio::time::timeout(VIDEO_PROXY_CHUNK_IDLE_TIMEOUT, resp.chunk());
             let chunk_res = tokio::select! {
                 biased;
-                _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+                _ = wait_proxy_stop(stop, notify) => return Err(BlockFetchError::stopped()),
                 r = chunk_fut => r,
             };
             match chunk_res {
@@ -3208,72 +3304,48 @@ async fn fetch_block_from_mirrors(
         if chunk_failed {
             continue;
         }
+        if discovered_total.is_some() && data.len() < expected_len {
+            // Kept, it would leave a hole the decoder can never read past.
+            stats.mirror_failures.fetch_add(1, Ordering::Relaxed);
+            last_err = "视频分片不完整".to_string();
+            continue;
+        }
         stats.upstream_block_hits.fetch_add(1, Ordering::Relaxed);
         return Ok((url_idx, Arc::new(data), discovered_total));
     }
 
-    Err(last_err)
+    Err(BlockFetchError {
+        refused,
+        msg: last_err,
+    })
 }
 
-async fn get_or_fetch_proxy_block(
+/// Fetches a block, trying again while the network is away and with new links once the old ones are
+/// refused. Reading ahead (`patient == false`) gives up at once: the block is asked for again when
+/// the decoder gets there.
+async fn fetch_block_with_retries(
     state: &Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
     block_idx: u64,
+    patient: bool,
     stop: &AtomicBool,
     notify: &tokio::sync::Notify,
     stats: &VideoProxyStats,
-) -> Result<(Arc<Vec<u8>>, Option<u64>), String> {
+) -> Result<(usize, Arc<Vec<u8>>, Option<u64>), String> {
+    let mut waits = VIDEO_PROXY_RETRY_WAITS_MS.iter();
+    let mut may_renew = true;
     loop {
-        if stop.load(Ordering::Acquire) {
-            return Err("视频流代理已停止".to_string());
-        }
-
-        let (wait_notify, fetch_params) = {
-            let mut guard = state.lock().await;
-            if let Some(cached) = guard.cache.get(block_idx) {
-                return Ok((cached, guard.total_len));
-            }
-            if let Some(total) = guard.total_len {
-                if block_idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) >= total {
-                    return Ok((Arc::new(Vec::new()), Some(total)));
-                }
-            }
-            if let Some(existing) = guard.inflight.get(&block_idx) {
-                (Some(Arc::clone(existing)), None)
-            } else {
-                let n = Arc::new(tokio::sync::Notify::new());
-                guard.inflight.insert(block_idx, Arc::clone(&n));
-                (
-                    None,
-                    Some((
-                        n,
-                        guard.urls.clone(),
-                        guard.active_url_idx,
-                        guard.referer.clone(),
-                        guard.total_len,
-                        guard.accepts_ranges,
-                    )),
-                )
-            }
+        let (urls, active_idx, referer, total_len, accepts_ranges, renew) = {
+            let guard = state.lock().await;
+            (
+                guard.urls.clone(),
+                guard.active_url_idx,
+                guard.referer.clone(),
+                guard.total_len,
+                guard.accepts_ranges,
+                guard.renew.clone(),
+            )
         };
-
-        if let Some(wait_n) = wait_notify {
-            tokio::select! {
-                biased;
-                _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
-                _ = wait_n.notified() => {}
-            }
-            continue;
-        }
-
-        let (block_notify, urls, active_idx, referer, total_len, accepts_ranges) =
-            fetch_params.expect("fetch_params present when not waiting");
-        let _inflight_guard = InflightGuard {
-            state: Arc::clone(state),
-            block_idx,
-            notify: Arc::clone(&block_notify),
-        };
-
-        let (used_idx, data, discovered_total) = fetch_block_from_mirrors(
+        let err = match fetch_block_from_mirrors(
             &urls,
             active_idx,
             &referer,
@@ -3284,7 +3356,106 @@ async fn get_or_fetch_proxy_block(
             notify,
             stats,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => {
+                if patient {
+                    stats.upstream_lost.store(false, Ordering::Release);
+                }
+                return Ok(v);
+            }
+            Err(e) => e,
+        };
+        if !patient || !accepts_ranges || stop.load(Ordering::Acquire) {
+            return Err(err.msg);
+        }
+        if let Some(renew) = renew.filter(|_| err.refused && may_renew) {
+            let fresh = tokio::select! {
+                biased;
+                _ = wait_proxy_stop(stop, notify) => return Err(err.msg),
+                r = renew() => r,
+            };
+            if let Ok(fresh) = fresh {
+                may_renew = false;
+                if !fresh.is_empty() {
+                    let mut guard = state.lock().await;
+                    guard.urls = fresh;
+                    guard.active_url_idx = 0;
+                    continue;
+                }
+            }
+        }
+        let Some(&wait_ms) = waits.next() else {
+            stats.upstream_lost.store(true, Ordering::Release);
+            return Err(err.msg);
+        };
+        tokio::select! {
+            biased;
+            _ = wait_proxy_stop(stop, notify) => return Err(err.msg),
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+        }
+    }
+}
+
+async fn get_or_fetch_proxy_block(
+    state: &Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
+    block_idx: u64,
+    patient: bool,
+    stop: &AtomicBool,
+    notify: &tokio::sync::Notify,
+    stats: &VideoProxyStats,
+) -> Result<(Arc<Vec<u8>>, Option<u64>), String> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("视频流代理已停止".to_string());
+        }
+
+        let (block_notify, is_ours) = {
+            let mut guard = state.lock().await;
+            if let Some(cached) = guard.cache.get(block_idx) {
+                return Ok((cached, guard.total_len));
+            }
+            if let Some(total) = guard.total_len {
+                if block_idx.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) >= total {
+                    return Ok((Arc::new(Vec::new()), Some(total)));
+                }
+            }
+            if let Some(existing) = guard.inflight.get(&block_idx) {
+                (Arc::clone(existing), false)
+            } else {
+                let n = Arc::new(tokio::sync::Notify::new());
+                guard.inflight.insert(block_idx, Arc::clone(&n));
+                (n, true)
+            }
+        };
+
+        if !is_ours {
+            let arrived = block_notify.notified();
+            // It may have arrived between the look above and this wait, which would then never end.
+            let still_loading = state
+                .lock()
+                .await
+                .inflight
+                .get(&block_idx)
+                .is_some_and(|n| Arc::ptr_eq(n, &block_notify));
+            if still_loading {
+                tokio::select! {
+                    biased;
+                    _ = wait_proxy_stop(stop, notify) => return Err("视频流代理已停止".to_string()),
+                    _ = arrived => {}
+                }
+            }
+            continue;
+        }
+
+        let _inflight_guard = InflightGuard {
+            state: Arc::clone(state),
+            block_idx,
+            notify: Arc::clone(&block_notify),
+        };
+
+        let (used_idx, data, discovered_total) =
+            fetch_block_with_retries(state, block_idx, patient, stop, notify, stats).await?;
 
         let mut guard = state.lock().await;
         guard.active_url_idx = used_idx;
@@ -3307,55 +3478,47 @@ async fn get_or_fetch_proxy_block(
     }
 }
 
-fn maybe_spawn_next_block_prefetch(
+/// Notes that the decoder has got `read_block` and keeps the next blocks coming.
+fn spawn_read_ahead(
     rt: &tokio::runtime::Handle,
     state: &Arc<tokio::sync::Mutex<ProxyUpstreamState>>,
-    next_block: u64,
-    paused: &AtomicBool,
+    read_block: u64,
+    paused: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
     notify: &Arc<tokio::sync::Notify>,
     stats: &Arc<VideoProxyStats>,
 ) {
-    if stop.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
-        return;
-    }
-    let state_clone = Arc::clone(state);
-    let stop_clone = Arc::clone(stop);
-    let notify_clone = Arc::clone(notify);
-    let stats_clone = Arc::clone(stats);
+    let state = Arc::clone(state);
+    let paused = Arc::clone(paused);
+    let stop = Arc::clone(stop);
+    let notify = Arc::clone(notify);
+    let stats = Arc::clone(stats);
     rt.spawn(async move {
-        let should_fetch = {
-            let mut guard = state_clone.lock().await;
-            if let Some(total) = guard.total_len {
-                if next_block.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) >= total {
-                    return;
-                }
+        {
+            let mut guard = state.lock().await;
+            guard.read_block = read_block;
+            if guard.prefetch_tasks >= VIDEO_PROXY_PREFETCH_TASKS {
+                return;
             }
-            if !guard.accepts_ranges
-                || guard.prefetching.len() >= 2
-                || guard.prefetching.contains(&next_block)
-                || guard.cache.map.contains_key(&next_block)
-                || guard.inflight.contains_key(&next_block)
-            {
-                false
-            } else {
-                guard.prefetching.insert(next_block);
-                true
-            }
-        };
-        if !should_fetch {
-            return;
+            guard.prefetch_tasks += 1;
         }
-        let _ = get_or_fetch_proxy_block(
-            &state_clone,
-            next_block,
-            &stop_clone,
-            &notify_clone,
-            &stats_clone,
-        )
-        .await;
-        let mut guard = state_clone.lock().await;
-        guard.prefetching.remove(&next_block);
+        loop {
+            let next = if stop.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
+                None
+            } else {
+                state.lock().await.next_block_ahead()
+            };
+            let fetched = match next {
+                Some(block) => {
+                    get_or_fetch_proxy_block(&state, block, false, &stop, &notify, &stats).await
+                }
+                None => break,
+            };
+            if fetched.is_err() {
+                break;
+            }
+        }
+        state.lock().await.prefetch_tasks -= 1;
     });
 }
 
@@ -3463,13 +3626,15 @@ async fn serve_proxy_connection(
             let block_idx = pos / VIDEO_PROXY_BLOCK_BYTES;
             let block_off = (pos % VIDEO_PROXY_BLOCK_BYTES) as usize;
 
-            let Ok((block_bytes, known_total)) =
-                get_or_fetch_proxy_block(&state, block_idx, &stop, &notify, &stats).await
+            let Ok((block_bytes, _)) =
+                get_or_fetch_proxy_block(&state, block_idx, true, &stop, &notify, &stats).await
             else {
                 aborted = true;
                 break;
             };
             if block_bytes.is_empty() || block_off >= block_bytes.len() {
+                // Less than the announced length: only closing tells the client.
+                aborted = range_end_opt.is_some();
                 break;
             }
 
@@ -3495,22 +3660,7 @@ async fn serve_proxy_connection(
             }
             pos = pos.saturating_add(to_send as u64);
 
-            for ahead in 1..=2u64 {
-                let prefetch_blk = block_idx + ahead;
-                if known_total
-                    .is_none_or(|t| prefetch_blk.saturating_mul(VIDEO_PROXY_BLOCK_BYTES) < t)
-                {
-                    maybe_spawn_next_block_prefetch(
-                        &rt,
-                        &state,
-                        prefetch_blk,
-                        &paused,
-                        &stop,
-                        &notify,
-                        &stats,
-                    );
-                }
-            }
+            spawn_read_ahead(&rt, &state, block_idx, &paused, &stop, &notify, &stats);
         }
 
         if aborted || conn_close || close_after_unknown_len {
@@ -3653,7 +3803,9 @@ async fn probe_and_seed_video_stream(
             referer: referer.to_string(),
             total_len: final_total,
             accepts_ranges,
+            bandwidth_bps: stream.bandwidth,
             initial_blocks,
+            renew: None,
         });
     }
 
@@ -3665,8 +3817,8 @@ fn spawn_stream_start(
     rt: &tokio::runtime::Handle,
     sess_id: u64,
     start_idx: usize,
-    _bvid: String,
-    _cid: u64,
+    bvid: String,
+    cid: u64,
     referer: String,
     ordered_streams: Vec<BiliDashVideoStream>,
     shared: Arc<(Mutex<SharedVideoState>, Condvar)>,
@@ -3683,7 +3835,8 @@ fn spawn_stream_start(
             }
             let stream = &ordered_streams[idx];
             match probe_and_seed_video_stream(&referer, stream, sess_id, &shared, &wake).await {
-                Ok(seeded) => {
+                Ok(mut seeded) => {
+                    seeded.renew = renew_links_of(&bvid, cid, stream);
                     let paused_flag = match shared.0.lock() {
                         Ok(st) if st.clock.active && st.clock.session_id == sess_id => {
                             Arc::clone(&st.proxy_paused)
@@ -8136,7 +8289,12 @@ fn video_decoder_worker_loop(
                 drop(decoder);
                 errors.push(format!("{}: {err}", reported_backend.badge_label()));
 
-                let next_attempt = attempt_idx.saturating_add(1);
+                let stream_lost = shared.0.lock().is_ok_and(|st| {
+                    st.proxy
+                        .as_ref()
+                        .is_some_and(|p| p.stats.upstream_lost.load(Ordering::Acquire))
+                });
+                let next_attempt = attempt_idx + usize::from(!stream_lost);
                 if let Some((new_idx, mut new_decoder, first_frame)) = open_slot_from_attempt(
                     mf_opt,
                     &source,
@@ -9094,6 +9252,91 @@ mod tests {
         good_abort.abort();
     }
 
+    fn seeded_for_test(
+        url: String,
+        total: usize,
+        bandwidth_bps: u64,
+        renew: Option<RenewLinks>,
+    ) -> SeededVideoStream {
+        SeededVideoStream {
+            urls: vec![url],
+            active_idx: 0,
+            referer: "https://www.bilibili.com".to_string(),
+            total_len: Some(total as u64),
+            accepts_ranges: true,
+            bandwidth_bps,
+            initial_blocks: Vec::new(),
+            renew,
+        }
+    }
+
+    #[tokio::test]
+    async fn video_range_proxy_asks_for_new_links_once_the_old_ones_are_refused() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..900_000).map(|i| (i % 251) as u8).collect());
+        let (dead_url, dead_hits, dead_abort) =
+            spawn_mock_range_origin(Arc::clone(&payload), true).await;
+        let (live_url, live_hits, live_abort) =
+            spawn_mock_range_origin(Arc::clone(&payload), false).await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let asked_in = Arc::clone(&asked);
+        let renew: RenewLinks = Arc::new(move || {
+            asked_in.fetch_add(1, Ordering::Relaxed);
+            let url = live_url.clone();
+            Box::pin(async move { Ok(vec![url]) })
+        });
+        let seeded = seeded_for_test(dead_url, payload.len(), 0, Some(renew));
+        let paused = Arc::new(AtomicBool::new(true));
+        let proxy = VideoRangeProxy::start(&tokio::runtime::Handle::current(), seeded, paused)
+            .expect("proxy starts");
+        let body = reqwest::Client::new()
+            .get(proxy.local_url())
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .expect("GET succeeds")
+            .bytes()
+            .await
+            .expect("whole body");
+        assert_eq!(body.as_ref(), payload.as_slice());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(dead_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(live_hits.load(Ordering::Relaxed), 2);
+        assert!(!proxy.stats.upstream_lost.load(Ordering::Relaxed));
+        dead_abort.abort();
+        live_abort.abort();
+    }
+
+    #[test]
+    fn read_ahead_covers_seconds_of_the_stream_and_follows_the_reader() {
+        assert_eq!(read_ahead_blocks(0), VIDEO_PROXY_MIN_AHEAD_BLOCKS);
+        assert_eq!(read_ahead_blocks(3_000_000), 5);
+        assert_eq!(read_ahead_blocks(40_000_000), VIDEO_PROXY_MAX_AHEAD_BLOCKS);
+
+        let mut st = ProxyUpstreamState {
+            urls: Vec::new(),
+            active_url_idx: 0,
+            referer: String::new(),
+            total_len: Some(VIDEO_PROXY_BLOCK_BYTES * 10 + 1),
+            accepts_ranges: true,
+            cache: BlockCache::new(),
+            inflight: HashMap::new(),
+            renew: None,
+            read_block: 0,
+            ahead_blocks: 3,
+            prefetch_tasks: 0,
+        };
+        st.cache.insert(1, Arc::new(vec![1]));
+        st.inflight.insert(2, Arc::new(tokio::sync::Notify::new()));
+        assert_eq!(st.next_block_ahead(), Some(3));
+        st.cache.insert(3, Arc::new(vec![1]));
+        assert_eq!(st.next_block_ahead(), None);
+        // After a seek close to the end only what is left of the file counts.
+        st.read_block = 9;
+        assert_eq!(st.next_block_ahead(), Some(10));
+        st.cache.insert(10, Arc::new(vec![1]));
+        assert_eq!(st.next_block_ahead(), None);
+    }
+
     #[test]
     fn real_mp4_fixtures_decode_over_http_range_proxy() {
         let Ok(dir) = std::env::var("AM_LIGHT_REAL_MP4_DIR") else {
@@ -9349,7 +9592,9 @@ mod tests {
                 referer: "https://www.bilibili.com".to_string(),
                 total_len: Some(2_000_000),
                 accepts_ranges: true,
+                bandwidth_bps: 2_000_000,
                 initial_blocks: vec![(0, Arc::new(vec![0u8; 4096]))],
+                renew: None,
             },
             stored_at,
         };

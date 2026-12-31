@@ -10437,6 +10437,27 @@ fn store_playurl_cache(key: (String, u64, u64), val: Value) {
     }
 }
 
+/// New signed mirror links for the stream `(qn, codec)` of a video whose links have expired.
+pub async fn renew_dash_video_urls(
+    bvid: &str,
+    cid: u64,
+    qn: u32,
+    codec: BiliVideoCodec,
+    cookie: Option<&str>,
+    cdn_pref: BilibiliCdnPref,
+) -> Result<Vec<String>, String> {
+    let key = (canonical_bvid(bvid), cid, playurl_cookie_session_hash(cookie));
+    if let Ok(mut guard) = PLAYURL_CACHE.write() {
+        guard.remove(&key);
+    }
+    let json = fetch_playurl_dash_json_cached(bvid, cid, qn, None, cookie, true).await?;
+    build_dash_video_streams(&extract_dash_video_candidates(&json), cdn_pref)
+        .into_iter()
+        .find(|s| s.qn == qn && s.codec == codec)
+        .map(|s| s.urls)
+        .ok_or_else(|| format!("稿件 {bvid} 未返回可用的视频流"))
+}
+
 fn playurl_has_dash_streams(json: &Value, need_video: bool) -> bool {
     if json.get("code").and_then(Value::as_i64).unwrap_or(-1) != 0 {
         return false;
