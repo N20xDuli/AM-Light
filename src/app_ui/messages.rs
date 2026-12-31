@@ -3392,6 +3392,21 @@ impl AppUi {
                         }
                     }
                 }
+                AsyncMsg::NetEaseInboxMarkedRead { account, res } => {
+                    if account != self.ne_inbox.account {
+                        continue;
+                    }
+                    match res {
+                        Ok(()) => {
+                            self.set_banner("已将所有网易云消息标为已读".to_string(), false)
+                        }
+                        Err(e) => {
+                            // The counts were cleared at once; they come back with the next poll.
+                            self.ne_inbox.last_unread_poll = None;
+                            self.set_banner(e, true);
+                        }
+                    }
+                }
                 AsyncMsg::NetEaseInboxUnreadLoaded { account, counts } => {
                     if account == self.ne_inbox.account {
                         self.ne_inbox.unread = counts;

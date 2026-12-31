@@ -446,11 +446,15 @@ impl AppUi {
                 }
                 let ck = self.settings.netease_cookie.clone();
                 if netease_api::has_music_u_cookie(&ck) {
+                    let account = self.ne_inbox.account;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
                     self.rt.spawn(async move {
-                        let _ = netease_api::mark_all_messages_read(&ck).await;
+                        let res = netease_api::mark_all_messages_read(&ck).await;
+                        let _ = tx.send(AsyncMsg::NetEaseInboxMarkedRead { account, res });
+                        Self::post_ui_wake(hwnd);
                     });
                 }
-                self.set_banner("已将所有网易云消息标为已读".to_string(), false);
             }
             UiAction::NetEaseInboxRefresh => {
                 let tab = self.ne_inbox.active_tab;

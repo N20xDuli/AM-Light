@@ -1122,6 +1122,10 @@ pub enum AsyncMsg {
         res: Result<Vec<PlatformCard>, String>,
     },
     /// `account` is the `NetEaseInboxUiState::account` the answer was asked for.
+    NetEaseInboxMarkedRead {
+        account: u64,
+        res: Result<(), String>,
+    },
     NetEaseInboxUnreadLoaded {
         account: u64,
         counts: netease_api::NeMsgUnreadCounts,

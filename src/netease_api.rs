@@ -8547,9 +8547,9 @@ pub async fn mark_all_messages_read(cookie: &str) -> Result<(), String> {
     if !has_music_u_cookie(&norm) {
         return Ok(());
     }
-    let _ = ne_eapi_post_json("/api/msg/private/read", json!({}), Some(&norm)).await;
-    let _ = ne_eapi_post_json("/api/msg/notices/read", json!({}), Some(&norm)).await;
-    Ok(())
+    let private = ne_eapi_post_json("/api/msg/private/read", json!({}), Some(&norm)).await;
+    let notices = ne_eapi_post_json("/api/msg/notices/read", json!({}), Some(&norm)).await;
+    private.and(notices).map(drop)
 }
 
 #[cfg(test)]
