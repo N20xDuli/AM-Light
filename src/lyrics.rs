@@ -4889,7 +4889,65 @@ fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn decode_gbk_win32(bytes: &[u8]) -> Option<String> {
+fn guess_legacy_codepage(bytes: &[u8]) -> u32 {
+    // Walks the text as double bytes; `single` tells which high bytes stand alone.
+    let pairs = |single: fn(u8) -> bool| {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] < 0x80 || single(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            out.push((bytes[i], bytes.get(i + 1).copied().unwrap_or(0)));
+            i += 2;
+        }
+        out
+    };
+
+    // In Western text the high bytes are single letters between plain ones. A character of Big5 or GBK
+    // with a low second byte looks like that too, but Chinese text always has others next to it.
+    let runs = bytes.split(|b| *b < 0x80).map(<[u8]>::len).filter(|n| *n > 0);
+    let (mut lone, mut all, mut longest) = (0usize, 0usize, 0usize);
+    for run in runs {
+        lone += usize::from(run == 1);
+        all += run;
+        longest = longest.max(run);
+    }
+    if longest <= 3 && lone * 2 >= all {
+        return 1252;
+    }
+
+    let sjis = pairs(|b| matches!(b, 0xA0..=0xDF));
+    let kana = sjis
+        .iter()
+        .filter(|(a, b)| matches!((a, b), (0x82, 0x9F..=0xF1) | (0x83, 0x40..=0x96)))
+        .count();
+    if kana >= 2 && kana * 4 >= sjis.len() {
+        return 932;
+    }
+
+    let double = pairs(|_| false);
+    let low = double
+        .iter()
+        .filter(|(a, b)| matches!(a, 0xA4..=0xC6) && matches!(b, 0x40..=0x7E))
+        .count();
+    let foreign = double
+        .iter()
+        .filter(|(a, b)| *a < 0xA1 || matches!(b, 0..=0x3F | 0x7F..=0xA0))
+        .count();
+    if low >= 2 && low * 5 >= double.len() && foreign * 50 <= double.len() {
+        return 950;
+    }
+    // SAFETY: no arguments, no preconditions.
+    if unsafe { windows::Win32::Globalization::GetACP() } == 949 {
+        return 949;
+    }
+    936
+}
+
+#[cfg(target_os = "windows")]
+fn decode_legacy_win32(bytes: &[u8]) -> Option<String> {
     use windows::Win32::Globalization::{
         MultiByteToWideChar, MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
     };
@@ -4897,6 +4955,7 @@ fn decode_gbk_win32(bytes: &[u8]) -> Option<String> {
         return None;
     }
     for &(cp, flags) in &[
+        (guess_legacy_codepage(bytes), MB_ERR_INVALID_CHARS),
         (936u32, MB_ERR_INVALID_CHARS),
         (54936u32, MB_ERR_INVALID_CHARS),
         (936u32, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0)),
@@ -4917,7 +4976,8 @@ fn decode_gbk_win32(bytes: &[u8]) -> Option<String> {
 /// Decodes raw sidecar or lyrics-library bytes:
 /// 1. UTF-16LE / UTF-16BE BOM fast paths,
 /// 2. Strict UTF-8 fast path (stripping optional UTF-8 BOM),
-/// 3. Win32 `MultiByteToWideChar(936 / 54936)` GBK/GB18030 decoding for legacy Chinese `.lrc` files,
+/// 3. Win32 `MultiByteToWideChar`: the code page the bytes point to (Shift-JIS, Big5, Western),
+///    else GBK/GB18030 for legacy Chinese `.lrc` files,
 /// 4. `String::from_utf8_lossy` fallback.
 pub fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
@@ -4943,8 +5003,8 @@ pub fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
         return utf8.to_string();
     }
     #[cfg(target_os = "windows")]
-    if let Some(gbk) = decode_gbk_win32(body) {
-        return gbk;
+    if let Some(text) = decode_legacy_win32(body) {
+        return text;
     }
     String::from_utf8_lossy(body).into_owned()
 }
@@ -10469,6 +10529,29 @@ mod tests {
         assert!(!cache.map.contains_key("local:a"));
         assert!(cache.map.contains_key("local:b"));
         assert!(cache.map.contains_key("local:c"));
+    }
+
+    #[test]
+    fn lyrics_files_in_big5_shift_jis_and_western_code_pages_are_readable() {
+        let encode = |cp: u32, text: &str| -> Vec<u8> {
+            use windows::Win32::Globalization::WideCharToMultiByte;
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut out = vec![0u8; text.len() * 2];
+            let n = unsafe {
+                WideCharToMultiByte(cp, 0, &wide, Some(&mut out), windows::core::PCSTR::null(), None)
+            };
+            out.truncate(n as usize);
+            out
+        };
+        for (cp, text) in [
+            (950, "[00:01.00]你說把愛漸漸 放下會走更遠\n[00:05.00]又何必去改變 已錯過的時間\n[00:09.00]一二三四"),
+            (936, "[00:01.00]你说把爱渐渐 放下会走更远\n[00:05.00]又何必去改变 已错过的时间"),
+            (936, "[00:01.00]你說把愛漸漸 放下會走更遠\n[00:05.00]又何必去改變 已錯過的時間"),
+            (932, "[00:01.00]夜空の中を漂って\n[00:05.00]サクラ咲く季節に"),
+            (1252, "[00:01.00]Déjà vu à l’été\n[00:05.00]Für dich – schöne Grüße"),
+        ] {
+            assert_eq!(decode_sidecar_lyrics_bytes(&encode(cp, text)), text, "code page {cp}");
+        }
     }
 
     #[test]
