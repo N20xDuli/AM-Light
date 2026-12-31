@@ -7,6 +7,7 @@
 //! (mode 4) lanes cleanly parameterized by audio clock position and `reduce_motion`.
 
 use crate::theme::RectF;
+use std::collections::HashMap;
 use std::time::Duration;
 
 const BILI_REFERER: &str = "https://www.bilibili.com";
@@ -1029,6 +1030,65 @@ fn danmaku_items_fingerprint(items: &[DanmakuItem]) -> u64 {
     h
 }
 
+/// Text widths in units of the font size. A video brings thousands of comments that share most of
+/// their characters, so CJK text adds up from single characters and only the rest is measured by
+/// the run; a change of the font size needs no new measuring at all.
+#[derive(Clone, Debug, Default)]
+struct DanmakuTextMeter {
+    advances: HashMap<String, f32>,
+}
+
+impl DanmakuTextMeter {
+    const MEASURE_SIZE: f32 = 25.0;
+    const MAX_ENTRIES: usize = 8192;
+
+    /// What `c` counts as when it always takes the same room: any ideograph is as wide as another.
+    fn stand_in(c: char) -> Option<char> {
+        match c {
+            '\u{4E00}'..='\u{9FFF}' => Some('国'),
+            '\u{3000}'..='\u{30FF}' | '\u{FF00}'..='\u{FFEF}' => Some(c),
+            _ => None,
+        }
+    }
+
+    fn advance<F>(&mut self, text: &str, measure_width: &mut F) -> f32
+    where
+        F: FnMut(&str, f32) -> f32,
+    {
+        if let Some(&w) = self.advances.get(text) {
+            return w;
+        }
+        if self.advances.len() >= Self::MAX_ENTRIES {
+            self.advances.clear();
+        }
+        let w = measure_width(text, Self::MEASURE_SIZE) / Self::MEASURE_SIZE;
+        self.advances.insert(text.to_string(), w);
+        w
+    }
+
+    fn width<F>(&mut self, text: &str, measure_width: &mut F) -> f32
+    where
+        F: FnMut(&str, f32) -> f32,
+    {
+        let mut total = 0.0;
+        let mut run_start = 0usize;
+        for (i, c) in text.char_indices() {
+            let Some(unit) = Self::stand_in(c) else {
+                continue;
+            };
+            if run_start < i {
+                total += self.advance(&text[run_start..i], measure_width);
+            }
+            total += self.advance(unit.encode_utf8(&mut [0; 4]), measure_width);
+            run_start = i + c.len_utf8();
+        }
+        if run_start < text.len() {
+            total += self.advance(&text[run_start..], measure_width);
+        }
+        total
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CachedDanmakuEntry {
     time_sec: f64,
@@ -1053,16 +1113,19 @@ struct CachedDanmakuEntry {
 /// - Active danmaku never jump vertically between lanes when older entries expire.
 /// - Active danmaku never pop into existence mid-screen.
 /// - Scrolling rows never shift vertically when top-fixed banners appear or disappear.
-/// - Text widths are measured once per `(rev, font_scale, vp_fs_boost)` instead of every frame.
+/// - Text widths and blocklist matches are worked out once per list instead of every rebuild.
 /// - Viewport-adaptive speed & font scaling keep fullscreen danmaku crisp and readable.
 #[derive(Clone, Debug, Default)]
 pub struct DanmakuTimelineCache {
     key: Option<DanmakuCacheKey>,
     width_cache_sig: u64,
     width_cache_rev: u64,
-    width_cache_font_q: i32,
-    width_cache_boost_q: i32,
+    /// Width of each item in units of its font size.
     width_cache: Vec<f32>,
+    text_meter: DanmakuTextMeter,
+    /// Which items the blocklist hides, for the rules and the list named by the key.
+    blocked_key: (u64, u64, u64),
+    blocked: Vec<bool>,
     entries: Vec<CachedDanmakuEntry>,
     scratch_placed: Vec<PlacedDanmaku>,
     rebuild_count: u64,
@@ -1078,6 +1141,8 @@ impl DanmakuTimelineCache {
     pub fn clear(&mut self) {
         self.key = None;
         self.width_cache.clear();
+        self.text_meter.advances.clear();
+        self.blocked.clear();
         self.entries.clear();
         self.scratch_placed.clear();
         self.max_dur = 0.0;
@@ -1350,7 +1415,6 @@ impl DanmakuTimelineCache {
         self.rebuild_count = self.rebuild_count.wrapping_add(1);
         let vp_w = (key.vp_w_px as f32).max(80.0);
         let vp_h = (key.vp_h_px as f32).max(60.0);
-        let boost_q = key.font_boost_q;
         let scroll_dur =
             (((vp_w / 145.0).clamp(7.5, 13.5)) as f64 / (speed_scale as f64)).clamp(4.5, 18.0);
         let fixed_dur = (4.2f64 / (speed_scale.sqrt() as f64)).clamp(2.8, 6.0);
@@ -1373,21 +1437,24 @@ impl DanmakuTimelineCache {
 
         if self.width_cache_rev != rev
             || self.width_cache_sig != key.items_sig
-            || self.width_cache_font_q != key.font_scale_q
-            || self.width_cache_boost_q != boost_q
             || self.width_cache.len() != items.len()
         {
             self.width_cache.clear();
             self.width_cache.reserve(items.len());
             for item in items {
-                let fs = (item.font_size * 0.84 * font_scale * vp_fs_boost).clamp(14.0, 38.0);
-                self.width_cache.push(measure_width(&item.text, fs).max(24.0));
+                self.width_cache
+                    .push(self.text_meter.width(&item.text, measure_width));
             }
             self.width_measure_count = self.width_measure_count.wrapping_add(items.len() as u64);
             self.width_cache_rev = rev;
             self.width_cache_sig = key.items_sig;
-            self.width_cache_font_q = key.font_scale_q;
-            self.width_cache_boost_q = boost_q;
+        }
+        let blocked_key = (rev, key.items_sig, key.blocklist_hash);
+        if self.blocked.len() != items.len() || self.blocked_key != blocked_key {
+            self.blocked.clear();
+            self.blocked
+                .extend(items.iter().map(|item| self.blocklist.is_blocked(&item.text)));
+            self.blocked_key = blocked_key;
         }
 
         let max_static_rows = (scroll_band_h / lane_h)
@@ -1419,7 +1486,7 @@ impl DanmakuTimelineCache {
             if !item.time_sec.is_finite()
                 || item.time_sec < 0.0
                 || !danmaku_item_visible(item, config)
-                || self.blocklist.is_blocked(&item.text)
+                || self.blocked[idx]
             {
                 continue;
             }
@@ -1429,7 +1496,7 @@ impl DanmakuTimelineCache {
             }
             let entries_before = self.entries.len();
             let font_size = (item.font_size * 0.84 * font_scale * vp_fs_boost).clamp(14.0, 38.0);
-            let text_w = self.width_cache.get(idx).copied().unwrap_or(24.0);
+            let text_w = (self.width_cache[idx] * font_size).max(24.0);
 
             match item.mode {
                 DanmakuMode::Scroll | DanmakuMode::Reverse if reduce_motion => {
@@ -2121,7 +2188,7 @@ mod tests {
 
             let p_early = cache.layout_frame_cached(&items, 1, cfg, 6.0, vp, false, &mut measure);
             let calls_after_first = measure_calls.get();
-            assert!(calls_after_first >= items.len());
+            assert!(calls_after_first > 0);
             let y_early = p_early
                 .iter()
                 .find(|p| p.text == "应该保持稳定行号")
@@ -2153,6 +2220,49 @@ mod tests {
                 .unwrap();
             assert!((d_top_check.y - y_early).abs() < 0.001, "scroll lane shifted when Top danmaku appeared");
         }
+
+    #[test]
+    fn text_widths_add_up_and_survive_a_font_size_change() {
+        // Ideographs and kana take 1 em, everything else half of it.
+        let measure = |s: &str, fs: f32| {
+            s.chars()
+                .map(|c| if c as u32 >= 0x3000 { fs } else { fs * 0.5 })
+                .sum::<f32>()
+        };
+        let mut meter = DanmakuTextMeter::default();
+        for text in ["前方高能", "awsl", "这 BGM 是 lo-fi 吗？", "ありがとう233", "👍👍好"] {
+            let w = meter.width(text, &mut |s: &str, fs: f32| measure(s, fs)) * 21.0;
+            assert!((w - measure(text, 21.0)).abs() < 0.01, "{text}: {w}");
+        }
+
+        let items: Vec<DanmakuItem> = (0..400)
+            .map(|i| DanmakuItem {
+                time_sec: i as f64 * 0.5,
+                mode: DanmakuMode::Scroll,
+                font_size: 25.0,
+                color_rgb: 0xFFFFFF,
+                timestamp: i,
+                text: format!("第{}条弹幕哈哈哈", i % 10),
+                advanced: None,
+            })
+            .collect();
+        let calls = std::cell::Cell::new(0usize);
+        let mut count = |s: &str, fs: f32| {
+            calls.set(calls.get() + 1);
+            measure(s, fs)
+        };
+        let mut cache = DanmakuTimelineCache::default();
+        let vp = RectF::new(0.0, 0.0, 960.0, 540.0);
+        let mut cfg = DanmakuConfig::default();
+        let small = cache.layout_frame_cached(&items, 1, cfg, 10.0, vp, false, &mut count);
+        assert!(calls.get() <= 12, "{} measurements for 400 items", calls.get());
+        let after_load = calls.get();
+        cfg.font_scale = 1.3;
+        let large = cache.layout_frame_cached(&items, 1, cfg, 10.0, vp, false, &mut count);
+        assert_eq!(calls.get(), after_load);
+        let ratio = large[0].width / small[0].width;
+        assert!((ratio - large[0].font_size / small[0].font_size).abs() < 0.001);
+    }
 
     #[test]
     fn danmaku_scheduler_enforces_density_cap_and_fixed_huffman_deflate() {
