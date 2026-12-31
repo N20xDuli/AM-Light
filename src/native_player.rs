@@ -1966,6 +1966,12 @@ fn queue_state_locked(g: &PlayerShared) -> Option<QueueState> {
 }
 
 /// Keeps the player busy, as opening a song or a device does, until the sender is dropped.
+/// The current song has just been heard to its end.
+#[cfg(test)]
+pub(crate) fn end_song_for_test() {
+    dispatch_natural_eof(PLAY_SESSION_GEN.load(Ordering::Acquire), &AtomicBool::new(false));
+}
+
 #[cfg(test)]
 pub(crate) fn hold_busy_for_test() -> std::sync::mpsc::Sender<()> {
     let (release, released) = std::sync::mpsc::channel::<()>();

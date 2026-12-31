@@ -828,3 +828,55 @@ fn a_pause_is_not_listening() {
     assert_eq!(after(&mut ui, 4, "Playing"), 3.0, "the pause was not");
     assert_eq!(after(&mut ui, 1, "Playing"), 4.0);
 }
+
+#[test]
+fn play_after_the_sleep_timer_ended_a_song_starts_the_next_one() {
+    let mut ui = ui_playing(PlaybackBackend::Local, &[], "local:a");
+    ui.hybrid_queue = songs(&["local:a", "local:b"]);
+    ui.hybrid_queue_active = true;
+    let stop_at_end = |ui: &mut AppUi| {
+        native_player::begin_track_transition_gen();
+        native_player::end_song_for_test();
+        ui.clear_playback_loading();
+        ui.smtc.status = "Paused".to_string();
+        ui.smtc.position_sec = ui.smtc.duration_sec;
+    };
+    ui.apply_repeat_mode(RepeatMode::One);
+    stop_at_end(&mut ui);
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 0, "repeat one plays it again");
+    ui.apply_repeat_mode(RepeatMode::Off);
+    stop_at_end(&mut ui);
+    ui.smtc.position_sec = 60.0;
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 0, "sought back into the song");
+    stop_at_end(&mut ui);
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 1);
+    stop_at_end(&mut ui);
+    ui.execute_action(UiAction::TogglePlayPause);
+    assert_eq!(ui.hybrid_queue_index, 1);
+    assert_ne!(banner(&ui), "已是最后一首", "nothing follows: play the last one again");
+}
+
+#[test]
+fn the_sleep_timer_ends_a_song_on_repeat_one() {
+    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
+        let mut ui = ui_playing(be, &["sp:1", "sp:2"], "sp:1");
+        ui.apply_repeat_mode(RepeatMode::One);
+        ui.set_sleep_timer(999);
+        ui.on_playback_state_changed(state("sp:1", be, "Playing", 198.5, 200.0));
+        assert!(ui.sleep_timer.is_active());
+        ui.on_playback_state_changed(state("sp:1", be, "Playing", 0.4, 200.0));
+        assert!(!ui.sleep_timer.is_active(), "{be:?} plays on all night");
+        assert_eq!(ui.smtc.status, "Paused");
+
+        // Going back to the start by hand is no end.
+        let mut ui = ui_playing(be, &["sp:1", "sp:2"], "sp:1");
+        ui.set_sleep_timer(999);
+        ui.on_playback_state_changed(state("sp:1", be, "Playing", 198.5, 200.0));
+        ui.control_player("seek", Some(0.0));
+        ui.on_playback_state_changed(state("sp:1", be, "Playing", 0.4, 200.0));
+        assert!(ui.sleep_timer.is_active());
+    }
+}

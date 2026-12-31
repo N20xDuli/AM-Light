@@ -751,6 +751,22 @@ impl AppUi {
         }
     }
 
+    /// Whether the built-in player rests at the end of a song that others follow.
+    fn rests_before_next_song(&self, backend: PlaybackBackend) -> bool {
+        backend.uses_native_stream_player()
+            && !self.playback_loading
+            && !self.repeat_mode.is_one()
+            // Not after a seek back into the song.
+            && self.smtc.position_sec + 3.0 >= self.smtc.duration_sec
+            && native_player::ended_naturally()
+            && (!self.play_next_queue.is_empty()
+                || if self.hybrid_queue_active {
+                    self.hybrid_queue_index + 1 < self.hybrid_queue.len()
+                } else {
+                    native_player::get_queue_index() + 1 < native_player::queue_len()
+                })
+    }
+
     pub(in crate::app_ui) fn control_player(&mut self, action: &str, seek_sec: Option<f64>) {
         let backend = self.effective_playing_backend();
         // Deterministically resolve `"toggle"` on the UI thread into explicit `"pause"` / `"play"`
@@ -783,6 +799,13 @@ impl AppUi {
                 }
                 _ => {}
             }
+        }
+        // Stopped by the sleep timer at the end of a song: that song has been heard.
+        if effective_act == "play"
+            && !self.bili_video_stage.internal_seek_pause_guard
+            && self.rests_before_next_song(backend)
+        {
+            return self.control_player("next", None);
         }
         let is_next = effective_act.eq_ignore_ascii_case("next");
         let is_prev = effective_act.eq_ignore_ascii_case("prev");
