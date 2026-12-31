@@ -1740,7 +1740,11 @@ impl AppUi {
                             notice,
                         });
                     } else {
-                        let _ = tx.send(AsyncMsg::BannerNotice(notice));
+                        let _ = tx.send(AsyncMsg::PlaylistTracksAdded {
+                            backend,
+                            playlist_id,
+                            notice,
+                        });
                     }
                 }
                 Err(e) => {

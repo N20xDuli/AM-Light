@@ -25522,3 +25522,29 @@ fn toggle_lyrics_show_romaji_updates_lyrics_and_setting_cleanly() {
     assert!(ui.settings.lyrics_show_romaji);
     assert!(ui.lyrics_view.show_romaji);
 }
+
+#[test]
+fn a_playlist_is_read_again_after_a_song_was_added() {
+    let mut ui = AppUi::new(0);
+    let page = |id: &str| ContainerDetailData {
+        id: id.to_string(),
+        kind: "ne-playlist".to_string(),
+        title: String::new(),
+        subtitle: String::new(),
+        description: String::new(),
+        artwork_url: None,
+        motion_video_url: None,
+        tracks: Vec::new(),
+        related_albums: Vec::new(),
+        release_sections: Vec::new(),
+    };
+    let key = |id: &str| AppUi::detail_cache_key(PlaybackBackend::NetEase, "ne-playlist", id);
+    for id in ["12", "112"] {
+        ui.put_detail_history_cache(key(id), page(id), None);
+        ui.playlist_cache.upsert_detail(&page(id), 1000);
+    }
+    ui.forget_playlist_page(PlaybackBackend::NetEase, "12");
+    assert!(ui.get_detail_history_cache(&key("12")).is_none());
+    assert!(ui.get_detail_history_cache(&key("112")).is_some());
+    assert!(ui.playlist_cache.details.keys().eq(["112"]));
+}

@@ -4939,6 +4939,25 @@ impl AppUi {
         self.save_playlist_cache_async();
     }
 
+    /// Has a playlist read again the next time it is opened, because its songs changed.
+    pub(in crate::app_ui) fn forget_playlist_page(&mut self, backend: PlaybackBackend, id: &str) {
+        self.lib_route_fetched_at.remove(&Self::lib_route_cache_key(backend, "songs"));
+        let (start, end) = (format!("{backend:?}:"), format!(":{id}"));
+        let kinds: Vec<String> = self
+            .detail_mem_cache
+            .keys()
+            .chain(self.detail_history_cache.iter().map(|(key, _, _)| key))
+            .filter_map(|key| key.strip_prefix(&start)?.strip_suffix(&end))
+            .map(str::to_string)
+            .collect();
+        for kind in kinds {
+            self.invalidate_container_detail_cache(backend, &kind, id);
+        }
+        if self.playlist_cache.details.remove(id).is_some() {
+            self.save_playlist_cache_async();
+        }
+    }
+
     pub(in crate::app_ui) fn invalidate_container_detail_cache(
         &mut self,
         backend: PlaybackBackend,
