@@ -26,7 +26,7 @@ pub const LOCAL_AUDIO_EXTENSIONS: &[&str] = &[
 
 pub const LOCAL_LYRICS_EXTENSIONS: &[&str] = &["ttml", "yrc", "lrc"];
 
-const LYRICS_SUBFOLDER_NAMES: &[&str] = &["lyrics", "lrc", "歌词", "歌詞"];
+pub(crate) const LYRICS_SUBFOLDER_NAMES: &[&str] = &["lyrics", "lrc", "歌词", "歌詞"];
 const MAX_EMBEDDED_LYRICS_TAG_BYTES: usize = 2 * 1024 * 1024;
 
 const SIDECAR_ARTWORK_NAMES: &[&str] = &[

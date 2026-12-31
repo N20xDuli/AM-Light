@@ -5157,24 +5157,32 @@ pub fn parse_sidecar_lyrics_for_audio_path_ex(
     artist: &str,
 ) -> Option<ParsedLyrics> {
     const SIDECAR_EXTS: &[&str] = &["ttml", "yrc", "lrc"];
-    for ext in SIDECAR_EXTS {
-        let candidate = audio_path.with_extension(ext);
-        let Ok(bytes) = std::fs::read(&candidate) else {
-            continue;
-        };
-        if bytes.is_empty() {
-            continue;
-        }
-        let text = decode_sidecar_lyrics_bytes(&bytes);
-        if let Some(parsed) = parse_any_lyrics_file(&text) {
-            if !parsed.lines.is_empty() {
-                return Some(parsed);
+    let parent = audio_path.parent()?;
+    // Next to the song, then in the lyrics folder of its album: the library index knows only one file
+    // of a name, and "01 Intro" stands in many albums.
+    let beside = std::iter::once(audio_path.to_path_buf());
+    let in_album = audio_path.file_name().into_iter().flat_map(|name| {
+        let folders = crate::local_media::LYRICS_SUBFOLDER_NAMES.iter().map(|sub| parent.join(sub));
+        folders.filter(|folder| folder.is_dir()).map(move |folder| folder.join(name))
+    });
+    for place in beside.chain(in_album) {
+        for ext in SIDECAR_EXTS {
+            let Ok(bytes) = std::fs::read(place.with_extension(ext)) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let text = decode_sidecar_lyrics_bytes(&bytes);
+            if let Some(parsed) = parse_any_lyrics_file(&text) {
+                if !parsed.lines.is_empty() {
+                    return Some(parsed);
+                }
             }
         }
     }
 
     // Sibling normalized fallback within the exact parent folder (bounded to 1024 entries)
-    let parent = audio_path.parent()?;
     let read_dir = std::fs::read_dir(parent).ok()?;
     let mut sibling_index = LyricsLibraryIndex::default();
     let mut scanned = 0usize;
@@ -5393,6 +5401,17 @@ fn strip_leading_track_num_from_stem(stem: &str) -> &str {
     crate::local_media::strip_leading_track_number(stem).1
 }
 
+/// `true` for the names a CD copy gives to files without a title ("01", "Track 7"). They tell
+/// nothing about the song, only about its place on some disc.
+fn is_track_number_stem(stem: &str) -> bool {
+    let low = stem.trim().to_lowercase();
+    let named = ["track", "音轨", "音軌", "曲目"].iter().find_map(|word| low.strip_prefix(word));
+    let number = named.unwrap_or(&low).trim_matches(|c: char| !c.is_alphanumeric());
+    !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit())
+        && (named.is_some() || number.starts_with('0'))
+}
+
 fn split_lyrics_stem_pair(stem: &str) -> Option<(&str, &str)> {
     for sep in [" - ", " – ", " — ", " － "] {
         if let Some((l, r)) = stem.split_once(sep) {
@@ -5513,6 +5532,7 @@ impl LyricsLibraryIndex {
         if let Some(stem) = audio_path
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
+            .filter(|s| !is_track_number_stem(s))
         {
             let raw_k = normalize_lyrics_index_key(stem);
             if let Some(hit) = self.by_stem.get(&raw_k) {
@@ -5588,7 +5608,7 @@ impl LyricsLibraryIndex {
         }
 
         // 4. `<title>` (prefer bare-title files when artist is known so another artist's song never collides)
-        for tv in &title_variants {
+        for tv in title_variants.iter().filter(|tv| !is_track_number_stem(tv)) {
             let tk = normalize_lyrics_index_key(tv);
             if let Some(hit) = self.by_bare_title.get(&tk) {
                 return Some(hit.path.clone());
@@ -10872,6 +10892,40 @@ mod tests {
         }
         // Without a length there is nothing else to go by.
         assert!(!fits("Love", "Love Story", 0.0));
+    }
+
+    #[test]
+    fn songs_of_the_same_file_name_take_the_lyrics_of_their_own_album() {
+        let root = std::env::temp_dir().join(format!("amlight_album_lyrics_{}", std::process::id()));
+        let mut index = LyricsLibraryIndex::default();
+        for album in ["a", "b", "c"] {
+            let folder = root.join(album).join("Lyrics");
+            std::fs::create_dir_all(&folder).unwrap();
+            for name in ["01 Intro", "02"].iter().filter(|_| album != "c") {
+                let file = folder.join(format!("{name}.lrc"));
+                std::fs::write(&file, format!("[00:01.00]{name} of {album}")).unwrap();
+                index.insert_file(file);
+            }
+        }
+        let first = |album: &str, song: &str| {
+            let song = root.join(album).join(format!("{song}.flac"));
+            parse_sidecar_lyrics_for_audio_path(&song).map(|l| l.lines[0].text.clone())
+        };
+        assert_eq!(first("a", "01 Intro").as_deref(), Some("01 Intro of a"));
+        assert_eq!(first("b", "01 Intro").as_deref(), Some("01 Intro of b"));
+        assert_eq!(first("b", "02").as_deref(), Some("02 of b"));
+        assert_eq!(first("c", "02"), None);
+        // Nor does the library take a bare number for the name of a song.
+        let find = |name: &str| index.lookup_best_path(Some(&root.join("c").join(name)), "", "");
+        assert!(find("02.flac").is_none());
+        assert!(find("01 Intro.flac").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+
+        for (stem, number) in
+            [("01", true), ("Track 7", true), ("音轨 12", true), ("22", false), ("1999", false), ("Track", false)]
+        {
+            assert_eq!(is_track_number_stem(stem), number, "{stem}");
+        }
     }
 
     #[test]
