@@ -903,3 +903,17 @@ fn unmuting_goes_back_to_the_volume_that_was_chosen() {
     later.execute_action(UiAction::ToggleMute);
     assert_eq!(later.settings.playback_volume, 0.2);
 }
+
+#[test]
+fn only_a_list_without_files_is_given_up_when_offline() {
+    let mut ui = ui_playing(PlaybackBackend::NetEase, &["ne:1", "ne:2"], "ne:1");
+    assert!(ui.list_needs_the_network());
+    ui.play_next_queue = songs(&["local:a"]).into();
+    assert!(!ui.list_needs_the_network());
+    ui.play_next_queue.clear();
+    ui.hybrid_queue = songs(&["ne:1", "local:a"]);
+    ui.hybrid_queue_active = true;
+    assert!(!ui.list_needs_the_network());
+    let ui = ui_playing(PlaybackBackend::Local, &["local:a"], "local:a");
+    assert!(!ui.list_needs_the_network(), "a missing file is no matter of the network");
+}

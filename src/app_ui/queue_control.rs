@@ -488,12 +488,27 @@ impl AppUi {
         self.on_song_failed(fault.text, skip);
     }
 
+    /// Whether nothing in the list can be played without a network.
+    pub(in crate::app_ui) fn list_needs_the_network(&self) -> bool {
+        let on_disk = |t: &AgentTrackInput| t.id.starts_with("local:");
+        self.effective_playing_backend() != PlaybackBackend::Local
+            && !self.play_next_queue.iter().any(on_disk)
+            && !(self.hybrid_queue_active && self.hybrid_queue.iter().any(on_disk))
+    }
+
     /// Shows why a song did not play and, with `skip`, moves on to the next one.
     pub(in crate::app_ui) fn on_song_failed(&mut self, error: String, skip: bool) {
         self.clear_playback_loading();
         let is_rate_limited = error.contains("请求过于频繁");
         self.set_banner(error, true);
         if is_rate_limited || !skip || self.paused_by_user {
+            return;
+        }
+        if self.wake_hwnd != 0
+            && self.list_needs_the_network()
+            && crate::win_compat::is_offline()
+        {
+            // The songs behind it would fail as well. Play tries this one again.
             return;
         }
         self.consecutive_play_failures += 1;
