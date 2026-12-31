@@ -1632,3 +1632,21 @@ fn one_failed_request_does_not_shorten_a_list() {
         assert_eq!(got.len(), songs, "{failures} failures");
     }
 }
+
+#[tokio::test]
+async fn collected_playlists_are_read_past_the_first_hundred() {
+    let page = |from: usize, n: usize| (from..from + n).map(|i| json!({ "tid": i })).collect::<Vec<_>>();
+    let all = collect_qq_fav_list(page(0, 100), |offset| {
+        let next = page(offset, if offset == 100 { 100 } else { 30 });
+        async move { Ok(next) }
+    })
+    .await;
+    assert_eq!(all, page(0, 230));
+
+    let same = collect_qq_fav_list(page(0, 100), |_| async { Ok(page(0, 100)) }).await;
+    assert_eq!(same.len(), 100, "the offset was ignored");
+    let short = collect_qq_fav_list(page(0, 40), |_| async { panic!("nothing left to ask for") }).await;
+    assert_eq!(short.len(), 40);
+    let lost = collect_qq_fav_list(page(0, 100), |_| async { Err("reset".to_string()) }).await;
+    assert_eq!(lost.len(), 100);
+}

@@ -788,6 +788,37 @@ pub async fn verify_account(raw_cookie: &str) -> Result<QQAccountInfo, String> {
         .map(QQAccountProfile::into_account_info)
 }
 
+const QQ_FAV_LIST_PAGE: usize = 100;
+const QQ_FAV_LIST_MAX_PAGES: usize = 20;
+
+/// The collected playlists behind the `first` page. A page that cannot be read ends the list.
+pub(super) async fn collect_qq_fav_list<F, Fut>(first: Vec<Value>, more: F) -> Vec<Value>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
+    let mut all = first;
+    let mut last_len = all.len();
+    for _ in 1..QQ_FAV_LIST_MAX_PAGES {
+        if last_len < QQ_FAV_LIST_PAGE {
+            break;
+        }
+        match more(all.len()).await {
+            // A server that ignores the offset answers the first page again.
+            Ok(page) if page.first() != all.first() => {
+                last_len = page.len();
+                all.extend(page);
+            }
+            Ok(_) => break,
+            Err(e) => {
+                crate::logger::warn("qq", &format!("Collected playlists after {}: {e}", all.len()));
+                break;
+            }
+        }
+    }
+    all
+}
+
 /// Fetches the user's QQ Music playlists combining Liked Songs (`dirid=201`), Created playlists
 /// (`PlaylistBaseRead.GetPlaylistByUin`), and Collected/Favorited playlists
 /// (`PlaylistFavRead.CgiGetPlaylistFavInfo`), with legacy `fcg_get_profile_homepage.fcg` fallback.
@@ -813,7 +844,7 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
         "faved": {
             "module": "music.musicasset.PlaylistFavRead",
             "method": "CgiGetPlaylistFavInfo",
-            "param": {"uin": fav_uin, "offset": 0, "size": 100}
+            "param": {"uin": fav_uin, "offset": 0, "size": QQ_FAV_LIST_PAGE}
         }
     });
     let legacy_url = format!(
@@ -889,6 +920,7 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
 
     // 4. Collected / Favorited playlists from `CgiGetPlaylistFavInfo`
     //    If cookie lacked `euin` and legacy endpoint gave `encrypt_uin`, retry fav list once!
+    let mut fav_owner = fav_uin;
     let mut fav_arr_opt = musicu_json
         .pointer("/faved/data/v_list")
         .or_else(|| musicu_json.pointer("/faved/data/list"))
@@ -905,7 +937,7 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
                 "faved": {
                     "module": "music.musicasset.PlaylistFavRead",
                     "method": "CgiGetPlaylistFavInfo",
-                    "param": {"uin": euin, "offset": 0, "size": 100}
+                    "param": {"uin": euin, "offset": 0, "size": QQ_FAV_LIST_PAGE}
                 }
             });
                 if let Ok(fj) = qq_musicu_with_exact_comm(
@@ -916,6 +948,7 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
                 .await
                 {
                     record_user_playlist_dir_mappings(&auth.uin, &fj, &Value::Null);
+                    fav_owner = euin.to_string();
                     fav_arr_opt = fj
                         .pointer("/faved/data/v_list")
                         .or_else(|| fj.pointer("/faved/data/list"))
@@ -925,8 +958,29 @@ pub async fn fetch_user_playlists(raw_cookie: &str) -> Result<Vec<QQCard>, Strin
         }
     }
 
-    if let Some(arr) = fav_arr_opt {
-        for item in arr {
+    if let Some(first) = fav_arr_opt {
+        let more = |offset: usize| {
+            let payload = json!({
+                "faved": {
+                    "module": "music.musicasset.PlaylistFavRead",
+                    "method": "CgiGetPlaylistFavInfo",
+                    "param": {"uin": fav_owner, "offset": offset, "size": QQ_FAV_LIST_PAGE}
+                }
+            });
+            let comm = build_qq_web_comm(&auth, 24, &QQ_SESSION_GUID);
+            let request = qq_musicu_with_exact_comm(payload, safe_ck.as_deref(), comm);
+            async {
+                let page = request.await?;
+                record_user_playlist_dir_mappings(&auth.uin, &page, &Value::Null);
+                Ok(page
+                    .pointer("/faved/data/v_list")
+                    .or_else(|| page.pointer("/faved/data/list"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+        };
+        for item in collect_qq_fav_list(first, more).await {
             let Some(id) = item
                 .get("tid")
                 .or_else(|| item.get("dissid"))
