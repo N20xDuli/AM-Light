@@ -8010,7 +8010,7 @@ fn compact_title_key(s: &str) -> String {
 }
 
 /// `true` when `long` is the title `short` with an addition set apart from it by a dash, a colon,
-/// brackets or the like: "Title - From the Film", "作品名「Title」".
+/// brackets or the like, or guest artists: "Title - From the Film", "作品名「Title」", "Title feat. X".
 fn is_title_with_subtitle(long: &str, short: &str) -> bool {
     let Some(at) = long.find(short) else {
         return false;
@@ -8024,7 +8024,8 @@ fn is_title_with_subtitle(long: &str, short: &str) -> bool {
         }
     };
     sets_apart(before.trim_end().chars().next_back(), before.ends_with(' ') || before.ends_with(" -"))
-        && sets_apart(after.trim_start().chars().next(), after.starts_with(' ') || after.starts_with("- "))
+        && (["feat.", "feat ", "ft. "].iter().any(|guest| after.trim_start().starts_with(guest))
+            || sets_apart(after.trim_start().chars().next(), after.starts_with(' ') || after.starts_with("- ")))
 }
 
 fn split_artist_tokens(raw: &str) -> Vec<String> {
@@ -10887,6 +10888,7 @@ mod tests {
             ("Some Band - Hello", "Hello"),
             ("Hello Some Band", "Hello"),
             ("Hello (feat. Someone)", "Hello"),
+            ("Hello feat. Someone", "Hello"),
         ] {
             assert!(fits(q, c, 204.0), "{q} / {c}");
         }
