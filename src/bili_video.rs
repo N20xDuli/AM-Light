@@ -3561,9 +3561,11 @@ fn spawn_read_ahead(
                 }
                 None => break,
             };
-            if fetched.is_err() {
-                break;
+            // Nothing comes behind the end of a stream whose length is unknown.
+            if fetched.is_ok_and(|(data, _)| !data.is_empty()) {
+                continue;
             }
+            break;
         }
         state.lock().await.prefetch_tasks -= 1;
     });

@@ -2116,14 +2116,14 @@ async fn ensure_wbi_mixin_key(cookie: Option<&str>, force_refresh: bool) -> Resu
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("获取 B 站 WBI 密钥失败: {e}"))?;
+        .map_err(|e| format!("获取 B 站 WBI 密钥失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("B 站 nav 接口 HTTP {}", resp.status().as_u16()));
     }
     let json = resp
         .json::<Value>()
         .await
-        .map_err(|e| format!("解析 B 站 nav 响应失败: {e}"))?;
+        .map_err(|e| format!("解析 B 站 nav 响应失败: {}", e.without_url()))?;
     // Note: even when unauthenticated (`code == -101`), `data.wbi_img` is present and valid!
     cache_wbi_from_nav_json(&json)
         .ok_or_else(|| "未能从 B 站 nav 接口提取 WBI 签名密钥".to_string())
@@ -2144,7 +2144,7 @@ async fn bili_get_json(url: &str, cookie: Option<&str>) -> Result<Value, String>
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("B 站请求失败: {e}"))?;
+        .map_err(|e| format!("B 站请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(match resp.status().as_u16() {
             412 => format_bili_api_error("访问 B 站", -412, ""),
@@ -2154,7 +2154,7 @@ async fn bili_get_json(url: &str, cookie: Option<&str>) -> Result<Value, String>
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("B 站 JSON 解析失败: {e}"))?;
+        .map_err(|e| format!("B 站 JSON 解析失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(bytes.len() as u64);
     serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("B 站 JSON 解析失败: {e}"))
 }
@@ -2190,14 +2190,14 @@ async fn bili_post_csrf_json(
         .form(&form_pairs)
         .send()
         .await
-        .map_err(|e| format!("B 站提交请求失败: {e}"))?;
+        .map_err(|e| format!("B 站提交请求失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("B 站提交接口 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("B 站响应 JSON 解析失败: {e}"))?;
+        .map_err(|e| format!("B 站响应 JSON 解析失败: {}", e.without_url()))?;
     crate::perf_monitor::record_net_rx(bytes.len() as u64);
     serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("B 站响应 JSON 解析失败: {e}"))
 }
@@ -2359,7 +2359,7 @@ pub async fn poll_qr_login(qrcode_key: &str) -> Result<BiliQrPollResult, String>
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("轮询 B 站扫码状态失败: {e}"))?;
+        .map_err(|e| format!("轮询 B 站扫码状态失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("B 站扫码轮询 HTTP {}", resp.status().as_u16()));
     }
@@ -2374,7 +2374,7 @@ pub async fn poll_qr_login(qrcode_key: &str) -> Result<BiliQrPollResult, String>
     let json = resp
         .json::<Value>()
         .await
-        .map_err(|e| format!("解析 B 站扫码响应失败: {e}"))?;
+        .map_err(|e| format!("解析 B 站扫码响应失败: {}", e.without_url()))?;
 
     let poll_code = json
         .pointer("/data/code")
@@ -3406,14 +3406,14 @@ pub async fn fetch_search_suggestions(
         .header("Accept", "application/json, text/plain, */*")
         .send()
         .await
-        .map_err(|e| format!("获取 B 站搜索建议失败: {e}"))?;
+        .map_err(|e| format!("获取 B 站搜索建议失败: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("B 站搜索建议 HTTP {}", resp.status().as_u16()));
     }
     let json = resp
         .json::<Value>()
         .await
-        .map_err(|e| format!("解析 B 站搜索建议失败: {e}"))?;
+        .map_err(|e| format!("解析 B 站搜索建议失败: {}", e.without_url()))?;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     if let Some(arr) = json.pointer("/result/tag").and_then(Value::as_array) {
@@ -7834,7 +7834,7 @@ async fn resolve_short_link_target(short_url: &str) -> Result<BiliInputTarget, S
             .header("Referer", BILI_REFERER)
             .send()
             .await
-            .map_err(|e| format!("解析 b23.tv 短链接失败: {e}"))?;
+            .map_err(|e| format!("解析 b23.tv 短链接失败: {}", e.without_url()))?;
 
         let status = resp.status();
         if status.is_redirection() {
@@ -11364,7 +11364,7 @@ pub async fn fetch_subtitle_lrc(
             .header("Accept", "application/json, text/plain, */*")
             .send()
             .await
-            .map_err(|e| format!("下载 B 站字幕失败: {e}"))?;
+            .map_err(|e| format!("下载 B 站字幕失败: {}", e.without_url()))?;
         if resp.status().is_redirection() {
             let loc = resp
                 .headers()
