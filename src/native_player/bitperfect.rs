@@ -34,7 +34,7 @@ use windows::core::HRESULT;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_BUFFER_TOO_LARGE,
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
     AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_SERVICE_NOT_RUNNING,
     AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_NOPERSIST, WAVEFORMATEX, WAVEFORMATEXTENSIBLE_0,
@@ -480,9 +480,15 @@ fn channel_mask(ch: usize) -> u32 {
     }
 }
 
+/// Whether the format may also be offered with the plain `WAVE_FORMAT_PCM` header. Not 24-bit in three
+/// bytes: NVIDIA HDMI calls that supported, takes it and plays it at 4/3 of the speed.
+fn takes_plain_header(fmt: OutFormat) -> bool {
+    usize::from(fmt.valid_bits) == fmt.container_bytes * 8 && fmt.container_bytes != 3
+}
+
 fn make_wave_format_ex(sr: u32, ch: usize, fmt: OutFormat, decl: u8) -> WAVEFORMATEXTENSIBLE {
     let block_align = (ch * fmt.container_bytes) as u16;
-    if decl == 2 && ch <= 2 && usize::from(fmt.valid_bits) == fmt.container_bytes * 8 {
+    if decl == 2 && ch <= 2 && takes_plain_header(fmt) {
         let tag = if fmt.is_float {
             WAVE_FORMAT_IEEE_FLOAT_TAG
         } else {
@@ -1220,6 +1226,11 @@ unsafe fn init_exclusive_client(
         periods.push(200_000);
     }
 
+    // HDMI drivers answer `Initialize` with "endpoint create failed" for a format they have just
+    // called unsupported: the next format is to be tried then, not playback given up.
+    let refused = |e: &windows::core::Error| {
+        hr == AUDCLNT_E_UNSUPPORTED_FORMAT && hr_eq(e, AUDCLNT_E_ENDPOINT_CREATE_FAILED)
+    };
     let mut last_err: Option<InitOutcome> = None;
     for base_period in periods {
         let mut period = base_period;
@@ -1257,6 +1268,10 @@ unsafe fn init_exclusive_client(
                 Err(e) if hr_eq(&e, AUDCLNT_E_DEVICE_IN_USE) => return InitOutcome::Busy,
                 Err(e) if hr_eq(&e, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) => {
                     return InitOutcome::Failed(BpError::ExclusiveNotAllowed);
+                }
+                Err(e) if refused(&e) => {
+                    last_err = Some(InitOutcome::Unsupported);
+                    break;
                 }
                 Err(e) => {
                     last_err = Some(classify_init_error(&e));
@@ -1341,7 +1356,7 @@ pub(super) unsafe fn open_stereo_exclusive_client(
         let mut chosen = None;
         'probe: for &rate in &rates {
             for &fmt in &fmts {
-                let decls: &[u8] = if usize::from(fmt.valid_bits) == fmt.container_bytes * 8 {
+                let decls: &[u8] = if takes_plain_header(fmt) {
                     &[0, 1, 2]
                 } else {
                     &[0, 1]
@@ -1436,7 +1451,7 @@ unsafe fn open_exclusive_sink(
         'probe: for &rate in &rates {
             for &fmt in &candidates {
                 let decls: &[u8] =
-                    if src.ch <= 2 && usize::from(fmt.valid_bits) == fmt.container_bytes * 8 {
+                    if src.ch <= 2 && takes_plain_header(fmt) {
                         &[0, 1, 2]
                     } else {
                         &[0, 1]
@@ -3239,6 +3254,15 @@ mod tests {
         );
         drop(second);
         assert!(!audio_viz::is_synthetic_mode_active());
+    }
+
+    #[test]
+    fn packed_24_bit_is_never_offered_with_the_plain_header() {
+        let fmt = |container_bytes, valid_bits| OutFormat { container_bytes, valid_bits, is_float: false };
+        assert!(takes_plain_header(fmt(2, 16)) && takes_plain_header(fmt(4, 32)));
+        assert!(!takes_plain_header(fmt(3, 24)) && !takes_plain_header(fmt(4, 24)));
+        let tag = make_wave_format_ex(96_000, 2, fmt(3, 24), 2).Format.wFormatTag;
+        assert_eq!(u32::from(tag), WAVE_FORMAT_EXTENSIBLE_TAG);
     }
 
     #[test]
