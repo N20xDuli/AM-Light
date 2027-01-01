@@ -350,8 +350,8 @@ fn test_v027_multi_backend_switching_cookies_flac_specs_and_live_apis() {
     assert_eq!(legacy.netease_quality, NetEaseQuality::ExHigh);
     assert_eq!(legacy.qq_quality, QQQuality::Mp3_320);
 
-    // 2. Roundtrip serialization of all 8 PlaybackBackend variants + headings & motion support
-    assert_eq!(PlaybackBackend::ALL.len(), 10);
+    // 2. Roundtrip serialization of all 11 PlaybackBackend variants + headings & motion support
+    assert_eq!(PlaybackBackend::ALL.len(), 11);
     for &be in &PlaybackBackend::ALL {
         let s = serde_json::to_string(&be).unwrap();
         let back: PlaybackBackend = serde_json::from_str(&s).unwrap();
@@ -3418,9 +3418,11 @@ fn test_scoped_dropped_audio_files_local_vs_apple_music_and_cancel_sync() {
         "AmSyncVerifyFinished must never leave any entry stranded in Syncing"
     );
 
-    let _ = std::fs::remove_dir_all(&tmp);
     ui.playing_backend = None;
+    drop(ui);
+    am_light_lib::native_player::stop_and_clear();
     am_light_lib::app_ui::set_active_playing_backend(PlaybackBackend::AppleMusicNative);
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 fn build_minimal_valid_flac_with_vorbis_and_cover(

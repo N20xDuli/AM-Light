@@ -1825,6 +1825,7 @@ fn test_phase2_perf_gpu_strip_vram_true_lru_caches_and_lyrics_o1() {
     assert!(r.effective_lyrics_blur_scale() >= 1.25);
 
     let mut lv = LyricsViewState::default();
+    lv.backdrop_style = am_light_lib::d2d_renderer::LyricsBackdropStyle::Lightweight;
     let win_rect = RectF::new(0.0, 0.0, 2560.0, 1440.0);
     let smtc = SmtcState {
         active: true,
@@ -2867,6 +2868,7 @@ fn test_audit_part3_hardening_cleanup_throttle_height_snap_and_dirty_rects() {
         assert!(renderer.upload_decoded_artwork(art_key.clone(), decoded, true));
 
         let mut lv = LyricsViewState::default();
+        lv.backdrop_style = am_light_lib::d2d_renderer::LyricsBackdropStyle::Lightweight;
         let smtc = SmtcState {
             title: "Dirty Rect Lyric".to_string(),
             artist: "QA".to_string(),
@@ -3762,6 +3764,7 @@ fn test_hard_gate_4_zero_disk_pollution_and_visual_png_export() {
         );
         let parsed = parse_ttml_lyrics(showcase_ttml, "Apple Music TTML").expect("showcase ttml");
 
+        am_light_lib::native_player::stop_and_clear();
         let mut ui = AppUi::new(0);
         ui.settings.reduce_motion = false;
         ui.settings.lyrics_auto_emphasis = false; // Plan A default!

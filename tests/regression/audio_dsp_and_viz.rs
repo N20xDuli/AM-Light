@@ -40,11 +40,11 @@ fn test_parse_enhanced_hls_variants_all_tiers() {
     assert_eq!(hires.sample_rate_hz, 88_200);
     assert_eq!(hires.bit_depth, Some(24));
 
-    let atmos_fb =
+    let atmos_selected =
         parse_enhanced_hls_variants_with_endpoint(&sample_m3u8, true, 20, 20, false)
-            .expect("atmos fallback specs");
-    assert_eq!(atmos_fb.codec, "ALAC");
-    assert!(atmos_fb.atmos_fallback_reason.is_some());
+            .expect("atmos specs");
+    assert_eq!(atmos_selected.codec, "EC-3");
+    assert!(atmos_selected.atmos_fallback_reason.is_none());
 }
 
 #[test]
