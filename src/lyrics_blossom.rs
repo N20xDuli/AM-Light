@@ -1769,6 +1769,7 @@ mod tests {
 
         // Artist finishes at 2.0 + 7.0 = 9.0s and starts its 2.0s pause -> ready at 11.0s.
         // At 9.5s Title MUST wait in SyncBarrier instead of restarting ahead of Artist!
+        group.step(9.0, false);
         group.step(9.5, false);
         assert_eq!(group.slot_state(0).0, 0.0, "title must hold at SyncBarrier");
         assert_eq!(group.slot_state(1).0, 0.0, "artist must still be resting");

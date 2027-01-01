@@ -25012,6 +25012,7 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
     let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightDev051Proof"));
     r.resize(1280, 800, 1.0);
     let mut ui = AppUi::new(0);
+    ui.settings.language = i18n::AppLanguage::ZhCn;
     ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
     ui.settings.theme_mode = AppThemeMode::Dark;
     ui.settings.reduce_motion = true;
@@ -25332,6 +25333,7 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
         "Adjusting lyrics offset must keep 歌词 submenu open"
     );
     ui.execute_action(UiAction::ResetLyricsOffset);
+    assert_eq!(i18n::active_language(), i18n::AppLanguage::ZhCn);
     ui.step_and_render_ex(&mut r, 0.016, false);
     if let Some(ref d) = proof_dir {
         r.save_backbuffer_to_png(&d.join("03_lyrics_more_lyrics_submenu_expanded.png")).expect("save 03");
