@@ -31,12 +31,15 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 use windows::core::HRESULT;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE,
+    AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_BUFFER_TOO_LARGE,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE,
     AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_SERVICE_NOT_RUNNING,
     AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_NOPERSIST, WAVEFORMATEX, WAVEFORMATEXTENSIBLE_0,
 };
+use windows::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects};
 
 /// `KSDATAFORMAT_SUBTYPE_PCM` (integer PCM).
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
@@ -996,7 +999,10 @@ struct ExclusiveSink {
     client: IAudioClient,
     render: IAudioRenderClient,
     clock: (IAudioClock, u64),
+    /// Set by the device alone, once for every buffer it wants. `None`: timer-driven.
     evt: Option<EventHandleGuard>,
+    /// Set by the player for a pause, a seek or a stop.
+    wake: EventHandleGuard,
     buf_frames: u32,
     fmt: OutFormat,
     out_sr: u32,
@@ -1014,14 +1020,24 @@ impl ExclusiveSink {
         pos as f64 / self.clock.1 as f64
     }
 
-    fn wait_for_period(&self, timeout_ms: u32) {
-        if let Some(ref ev) = self.evt {
-            unsafe {
-                let _ = WaitForSingleObject(ev.handle, timeout_ms);
-            }
-        } else {
-            thread::sleep(Duration::from_millis(8));
+    /// Waits for the device or the player and returns how many frames the device takes now.
+    ///
+    /// An event-driven exclusive stream has two buffers and is to be given a whole one for each
+    /// event. Its padding does not say whether it wants one: some drivers report 0 at that
+    /// moment, others (USB Audio Class 2, HDMI) a full buffer, the one that is playing.
+    unsafe fn wait_for_room(&self, timeout_ms: u32) -> windows::core::Result<u32> {
+        let Some(ref evt) = self.evt else {
+            let _ = WaitForSingleObject(self.wake.handle, 8);
+            let padding = self.client.GetCurrentPadding()?;
+            return Ok(self.buf_frames.saturating_sub(padding));
+        };
+        let woken_by =
+            WaitForMultipleObjects(&[evt.handle, self.wake.handle], false, timeout_ms);
+        if woken_by == WAIT_OBJECT_0 {
+            return Ok(self.buf_frames);
         }
+        // Only to hear of a device that is gone.
+        self.client.GetCurrentPadding().map(|_| 0)
     }
 }
 
@@ -1458,6 +1474,11 @@ unsafe fn open_exclusive_sink(
             ch: src.ch,
         });
     };
+    // Apart from the device's own event: a wake-up by the player is no request for audio.
+    let handle = CreateEventW(None, false, false, PCWSTR::null())
+        .map_err(|e| format!("创建音频事件失败: {e}"))?;
+    let wake = EventHandleGuard { handle };
+    let _ = register_player_wake_event_for_gen(gen, wake.handle.0 as usize);
     let buf_frames = client
         .GetBufferSize()
         .map_err(|e| format!("GetBufferSize: {e}"))?;
@@ -1478,6 +1499,7 @@ unsafe fn open_exclusive_sink(
         render,
         clock: (clk, freq),
         evt,
+        wake,
         buf_frames,
         fmt,
         out_sr,
@@ -1904,6 +1926,8 @@ fn wait_for_audio(dec: &DecShared, min_samples: usize, interrupted: impl Fn() ->
 // ---------------------------------------------------------------------------------------------
 
 enum WriteError {
+    /// The device has no free buffer yet; nothing was taken from the decoder.
+    NotReady,
     /// The device stopped working (unplugged, invalidated): reopen it.
     Device(String),
     /// Decoding failed and nothing is left to play.
@@ -2074,16 +2098,30 @@ unsafe fn write_frames(
             drained: false,
         });
     }
+    // Asked for first: samples must not leave the queue for a buffer the device does not give.
+    let ptr = match sink.render.GetBuffer(frames) {
+        Ok(p) => p,
+        Err(e) if hr_eq(&e, AUDCLNT_E_BUFFER_TOO_LARGE) || hr_eq(&e, AUDCLNT_E_BUFFER_ERROR) => {
+            return Err(WriteError::NotReady);
+        }
+        Err(e) => return Err(WriteError::Device(format!("GetBuffer: {e}"))),
+    };
     let ch = info.ch;
     scratch.clear();
     let (real, drained) = if let Some(rs) = resampler {
-        let (n, dr) = rs.render(dec, frames as usize, scratch)?;
-        (n as usize, dr)
+        match rs.render(dec, frames as usize, scratch) {
+            Ok((n, dr)) => (n as usize, dr),
+            Err(e) => {
+                let _ = sink.render.ReleaseBuffer(0, 0);
+                return Err(e);
+            }
+        }
     } else {
         let mut g = lock_dec(dec);
         let n = (g.queue.len() / ch).min(frames as usize);
         if n == 0 {
             if let Some(e) = g.error.clone() {
+                let _ = sink.render.ReleaseBuffer(0, 0);
                 return Err(WriteError::Decoder(e));
             }
         }
@@ -2130,10 +2168,6 @@ unsafe fn write_frames(
         check.underruns += 1;
     }
 
-    let ptr = sink
-        .render
-        .GetBuffer(frames)
-        .map_err(|e| WriteError::Device(format!("GetBuffer: {e}")))?;
     std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, total_bytes);
 
     sink.render
@@ -3030,10 +3064,15 @@ unsafe fn render_bitperfect_inner(
                     viz.push(&scratch, ch);
                     drained |= fed.drained;
                 }
+                Err(WriteError::NotReady) => recover_device!("the first buffer was refused"),
                 Err(WriteError::Device(e)) => recover_device!(e),
                 Err(WriteError::Decoder(e)) => return Err(e.into()),
             }
             onset_ref_sec = sink.played_sec();
+            // A request from before a seek is not one of the stream that starts now.
+            if let Some(ref evt) = sink.evt {
+                let _ = ResetEvent(evt.handle);
+            }
             if let Err(e) = sink.client.Start() {
                 recover_device!(e);
             }
@@ -3045,15 +3084,14 @@ unsafe fn render_bitperfect_inner(
         }
 
         // 4. Wait for the device to ask for the next buffer.
-        sink.wait_for_period(200);
+        let room = sink.wait_for_room(200);
         if is_session_over(stop, gen) {
             break;
         }
-        let padding = match sink.client.GetCurrentPadding() {
-            Ok(p) => p,
+        let avail = match room {
+            Ok(frames) => frames,
             Err(e) => recover_device!(e),
         };
-        let avail = sink.buf_frames.saturating_sub(padding);
         if avail == 0 {
             if last_feed.elapsed() > DEVICE_STALL_LIMIT
                 && !PENDING_SEEK_ARMED.load(Ordering::Acquire)
@@ -3061,7 +3099,6 @@ unsafe fn render_bitperfect_inner(
                 recover_device!("device stopped requesting audio for 3 s");
             }
         } else {
-            last_feed = Instant::now();
             match write_frames(
                 &sink,
                 &dec,
@@ -3074,10 +3111,17 @@ unsafe fn render_bitperfect_inner(
                 compat_resampler.as_mut(),
             ) {
                 Ok(fed) => {
+                    last_feed = Instant::now();
                     tl.record(avail, &fed);
                     viz.push(&scratch, ch);
                     drained |= fed.drained;
                     device_failures = 0;
+                }
+                // Asks again with the next period; the stall limit ends a device that never takes one.
+                Err(WriteError::NotReady) => {
+                    if last_feed.elapsed() > DEVICE_STALL_LIMIT {
+                        recover_device!("device refused every buffer for 3 s");
+                    }
                 }
                 Err(WriteError::Device(e)) => recover_device!(e),
                 Err(WriteError::Decoder(e)) => return Err(e.into()),
