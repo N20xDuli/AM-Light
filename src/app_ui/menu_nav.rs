@@ -63,6 +63,7 @@ fn opens_submenu(action: &UiAction) -> Option<u8> {
         UiAction::ToggleContextDisplaySubmenu => 3,
         UiAction::ToggleContextPlaylistSubmenu => 4,
         UiAction::ToggleContextLyricsSubmenu => 5,
+        UiAction::ToggleContextGotoSubmenu => 6,
         _ => return None,
     })
 }
@@ -104,6 +105,7 @@ pub(in crate::app_ui) fn group(action: &UiAction) -> u8 {
         UiAction::ToggleContextSortSubmenu => 3,
         UiAction::GoToArtistExact(_)
         | UiAction::ToggleContextArtistSubmenu
+        | UiAction::ToggleContextGotoSubmenu
         | UiAction::GoToAlbumByName { .. } => 4,
         UiAction::PluginInvokeMenuAction { .. } => 6,
         _ => 5,

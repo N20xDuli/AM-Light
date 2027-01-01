@@ -1760,6 +1760,147 @@ impl D2DRenderer {
         is_scrolling
     }
 
+    /// Zero-`PushLayer` LyricsBlossom TrackInfo marquee with left-edge fade gutter:
+    /// - When `!is_overflowing`, draws a single solid copy at `geom.container_rect.x + geom.rest_local_x`
+    ///   (zero fade mask, flush with the column's visual left edge).
+    /// - When `is_overflowing`, draws two seamless copies (`x1` and `x1 + text_w + 40.0`) clipped to
+    ///   `geom.container_rect` through a 2-slot cached 4-stop horizontal alpha-fade gradient brush.
+    #[cfg(feature = "full-app")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_blossom_marquee_text(
+        &mut self,
+        slot: usize,
+        text: &str,
+        geom: crate::lyrics_blossom::BlossomMarqueeGeometry,
+        size: f32,
+        weight: u16,
+        color: Color,
+        vcenter: bool,
+        offset_dip: f32,
+        is_overflowing: bool,
+    ) {
+        let rect = geom.container_rect;
+        if text.is_empty() || rect.w <= 2.0 || rect.h <= 2.0 || color.a <= 0.001 {
+            return;
+        }
+        let Some((layout, text_w)) =
+            self.get_or_create_marquee_layout(text, size, weight, vcenter, rect.h)
+        else {
+            return;
+        };
+        let opts = D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        let rest_x = rect.x + geom.rest_local_x;
+
+        if !is_overflowing {
+            self.push_clip(rect);
+            unsafe {
+                let brush = self.brush(color);
+                self.dc.DrawTextLayout(pt2(rest_x, rect.y), &layout, brush, opts);
+            }
+            self.pop_clip();
+            return;
+        }
+
+        let color_key: u32 = ((color.r.clamp(0.0, 1.0) * 255.0).round() as u32)
+            | (((color.g.clamp(0.0, 1.0) * 255.0).round() as u32) << 8)
+            | (((color.b.clamp(0.0, 1.0) * 255.0).round() as u32) << 16)
+            | (((color.a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24);
+        let mask_key = (
+            (rect.x * 2.0).round() as i32,
+            (rect.y * 2.0).round() as i32,
+            (rect.w * 2.0).round() as i32,
+            (geom.left_fade * 2.0).round() as i32,
+            (geom.right_fade * 2.0).round() as i32,
+            color_key,
+        );
+        let slot_idx = slot % 2;
+        let loop_span = text_w + crate::lyrics_blossom::BLOSSOM_MARQUEE_GAP_DIP;
+        let x1 = rest_x - offset_dip;
+        let x2 = x1 + loop_span;
+
+        self.push_clip(rect);
+        unsafe {
+            let needs_rebuild = !matches!(
+                self.blossom_marquee_brushes[slot_idx],
+                Some((k, _)) if k == mask_key
+            );
+            if needs_rebuild {
+                let lf = (geom.left_fade / rect.w).clamp(0.0, 0.45);
+                let rf = (geom.right_fade / rect.w).clamp(0.0, 0.45);
+                let p1 = lf.max(0.001);
+                let p2 = (1.0 - rf).clamp(p1 + 0.005, 0.999);
+                let a_left = if lf > 0.002 { 0.0 } else { 1.0 };
+                let a_right = if rf > 0.002 { 0.0 } else { 1.0 };
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F {
+                            r: color.r,
+                            g: color.g,
+                            b: color.b,
+                            a: color.a * a_left,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: p1,
+                        color: D2D1_COLOR_F {
+                            r: color.r,
+                            g: color.g,
+                            b: color.b,
+                            a: color.a,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: p2,
+                        color: D2D1_COLOR_F {
+                            r: color.r,
+                            g: color.g,
+                            b: color.b,
+                            a: color.a,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F {
+                            r: color.r,
+                            g: color.g,
+                            b: color.b,
+                            a: color.a * a_right,
+                        },
+                    },
+                ];
+                let grad = ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.dc,
+                    &stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )
+                .ok()
+                .and_then(|coll| {
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: pt2(rect.x, rect.y),
+                        endPoint: pt2(rect.right(), rect.y),
+                    };
+                    self.dc.CreateLinearGradientBrush(&props, None, &coll).ok()
+                });
+                self.blossom_marquee_brushes[slot_idx] = grad.map(|b| (mask_key, b));
+            }
+            if let Some((_, ref fg_grad)) = self.blossom_marquee_brushes[slot_idx] {
+                self.dc.DrawTextLayout(pt2(x1, rect.y), &layout, fg_grad, opts);
+                if x2 < rect.right() + 2.0 {
+                    self.dc.DrawTextLayout(pt2(x2, rect.y), &layout, fg_grad, opts);
+                }
+            } else {
+                let brush = self.brush(color);
+                self.dc.DrawTextLayout(pt2(x1, rect.y), &layout, brush, opts);
+                if x2 < rect.right() + 2.0 {
+                    self.dc.DrawTextLayout(pt2(x2, rect.y), &layout, brush, opts);
+                }
+            }
+        }
+        self.pop_clip();
+    }
+
     fn apply_lyrics_range_overrides(
         &self,
         layout: &IDWriteTextLayout,
@@ -2154,10 +2295,153 @@ impl D2DRenderer {
         let base = 96.0 * self.dpi_scale.max(1.0);
         if self.lyrics_ssaa_active {
             base * self.lyrics_ssaa_factor.max(1.0)
+        } else if self.lyrics_plus_active {
+            self.lyrics_plus_dpi.max(1.0)
         } else {
             base
         }
     }
+    #[inline]
+    pub fn can_use_direct_plus_lighter(&self) -> bool {
+        !self.lyrics_ssaa_active
+            && !self.in_lyrics_transition_sheet
+            && !self.lyrics_plus_active
+            && self.target_bitmap.is_some()
+    }
+
+    /// Runs `f` with `D2D1_PRIMITIVE_BLEND_ADD` (`plusLighter`) when safe on the main surface,
+    /// unconditionally restoring `D2D1_PRIMITIVE_BLEND_SOURCE_OVER` afterwards.
+    pub fn with_plus_lighter<R>(&mut self, enabled: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let active = enabled && self.can_use_direct_plus_lighter();
+        if active {
+            unsafe {
+                self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+                if self.lyrics_aa_enabled {
+                    self.dc
+                        .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                }
+            }
+        }
+        let out = f(self);
+        if active {
+            unsafe {
+                self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            }
+        }
+        out
+    }
+
+    /// Begins an offscreen `saveLayer`-equivalent transparent surface for the synced lyrics
+    /// column so overlapping glyphs, row blur, and glows settle cleanly with `SOURCE_OVER`
+    /// internally before compositing ONCE onto the backdrop with `D2D1_COMPOSITE_MODE_PLUS`.
+    pub fn begin_lyrics_plus_layer(&mut self, clip_rect: RectF) -> bool {
+        if !self.can_use_direct_plus_lighter()
+            || self.width_px == 0
+            || self.height_px == 0
+            || clip_rect.w <= 1.0
+            || clip_rect.h <= 1.0
+        {
+            return false;
+        }
+        let w = self.width_px;
+        let h = self.height_px;
+        let dpi = 96.0 * self.dpi_scale.max(1.0);
+        if self.lyrics_plus_bmp.is_none()
+            || self.lyrics_plus_size != (w, h)
+            || (self.lyrics_plus_dpi - dpi).abs() > 0.05
+        {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(bmp) = (unsafe {
+                self.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+            }) else {
+                return false;
+            };
+            self.lyrics_plus_bmp = Some(bmp);
+            self.lyrics_plus_size = (w, h);
+            self.lyrics_plus_dpi = dpi;
+            self.gpu_staging_dirty = true;
+        }
+        let Some(ref bmp) = self.lyrics_plus_bmp else {
+            return false;
+        };
+        self.suspend_dirty_clip();
+        self.lyrics_plus_active = true;
+        unsafe {
+            self.dc.SetTarget(bmp);
+            self.dc.SetDpi(dpi, dpi);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            self.dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+        self.apply_lyrics_dc_aa_state();
+        true
+    }
+
+    pub fn end_lyrics_plus_layer(&mut self, clip_rect: RectF) {
+        if !self.lyrics_plus_active {
+            return;
+        }
+        self.lyrics_plus_active = false;
+        let Some(main_tgt) = self.target_bitmap.clone() else {
+            return;
+        };
+        let s = self.dpi_scale.max(1.0);
+        let main_dpi = 96.0 * s;
+        let win_w_dip = self.width_px as f32 / s;
+        let win_h_dip = self.height_px as f32 / s;
+        let left = clip_rect.x.clamp(0.0, win_w_dip);
+        let top = clip_rect.y.clamp(0.0, win_h_dip);
+        let right = clip_rect.right().clamp(left, win_w_dip);
+        let bottom = clip_rect.bottom().clamp(top, win_h_dip);
+        unsafe {
+            self.dc.SetTarget(&main_tgt);
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            self.resume_dirty_clip();
+            if let Some(ref bmp) = self.lyrics_plus_bmp {
+                if right > left + 0.5 && bottom > top + 0.5 {
+                    let src_rc = D2D_RECT_F {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    self.dc.DrawImage(
+                        bmp,
+                        Some(&pt2(left, top)),
+                        Some(&src_rc),
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        D2D1_COMPOSITE_MODE_PLUS,
+                    );
+                }
+            }
+        }
+        self.apply_lyrics_dc_aa_state();
+    }
+
 
     pub fn apply_lyrics_dc_aa_state(&self) {
         unsafe {
@@ -2185,6 +2469,7 @@ impl D2DRenderer {
 
     pub fn restore_default_dc_aa_state(&self) {
         unsafe {
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
             self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.dc
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -3068,6 +3353,10 @@ impl D2DRenderer {
         self.lyrics_mesh_bmp = None;
         self.lyrics_mesh_out_bmp = None;
         self.mesh_cover_fade = Default::default();
+        self.mesh_has_seeded_cover = false;
+        self.mesh_last_fallback_pal = None;
+        self.mesh_last_art_stem.clear();
+        self.mesh_art_missing_since = None;
         self.lyrics_backdrop_trans = Default::default();
         self.last_lyrics_backdrop_src = None;
         self.aurora_opt.reset();
@@ -3091,9 +3380,6 @@ impl D2DRenderer {
             &self.glow_inner_alpha_effect,
             &self.mesh_blur_effect,
             &self.mesh_vibrancy_effect,
-            &self.mesh_upscale_effect,
-            &self.mesh_dither_border_effect,
-            &self.mesh_dither_composite_effect,
         ] {
             if let Some(ref blur) = eff {
                 unsafe {
@@ -3101,12 +3387,6 @@ impl D2DRenderer {
                 }
             }
         }
-        if let Some(ref comp) = self.mesh_dither_composite_effect {
-            unsafe {
-                comp.SetInput(1, None::<&ID2D1Image>, true);
-            }
-        }
-        self.mesh_dither_bound.set(false);
         self.mesh_last_fallback_bake_at = None;
         self.gpu_staging_dirty = true;
     }
@@ -3328,19 +3608,12 @@ impl D2DRenderer {
                 &self.glow_inner_alpha_effect,
                 &self.mesh_blur_effect,
                 &self.mesh_vibrancy_effect,
-                &self.mesh_upscale_effect,
-                &self.mesh_dither_border_effect,
-                &self.mesh_dither_composite_effect,
                 &self.video_ambient_blur_effect,
             ] {
                 if let Some(ref e) = eff {
                     e.SetInput(0, None::<&ID2D1Image>, true);
                 }
             }
-            if let Some(ref e) = self.mesh_dither_composite_effect {
-                e.SetInput(1, None::<&ID2D1Image>, true);
-            }
-            self.mesh_dither_bound.set(false);
             for slot in &self.active_glow_slots {
                 for eff in [
                     &slot.outer_blur_effect,
@@ -4195,7 +4468,11 @@ impl D2DRenderer {
 
     #[inline]
     pub(in crate::d2d_renderer) fn active_draw_target(&self) -> Option<&ID2D1Bitmap1> {
-        if self.lyrics_ssaa_active {
+        if self.lyrics_plus_active {
+            self.lyrics_plus_bmp
+                .as_ref()
+                .or(self.target_bitmap.as_ref())
+        } else if self.lyrics_ssaa_active {
             self.lyrics_ssaa_bmp
                 .as_ref()
                 .or(self.target_bitmap.as_ref())
@@ -4213,6 +4490,10 @@ impl D2DRenderer {
         self.lyrics_ssaa_active = false;
         self.lyrics_ssaa_bmp = None;
         self.lyrics_ssaa_size = (0, 0);
+        self.lyrics_plus_active = false;
+        self.lyrics_plus_bmp = None;
+        self.lyrics_plus_size = (0, 0);
+        self.blossom_marquee_brushes = [None, None];
         unsafe {
             // CRITICAL: unbind effect graph inputs BEFORE dropping transition bitmaps so D2D COM
             // effects do not permanently pin full-screen VRAM surfaces!
@@ -4931,27 +5212,12 @@ impl D2DRenderer {
         }
     }
 
-    pub(in crate::d2d_renderer) const LYRICS_AURORA_MESH_DIM_FP16: u32 = 384;
     pub(in crate::d2d_renderer) const LYRICS_AURORA_MESH_DIM_LEGACY: u32 = 320;
 
-    /// Active aurora offscreen mesh dimension for the active pipeline (always full `384x384` in
-    /// FP16 / `320x320` in Legacy, decoupled from `VisualRenderTier`).
-    #[inline]
-    pub(in crate::d2d_renderer) fn lyrics_aurora_mesh_dim(&self) -> u32 {
-        if self.use_fp16_aurora() {
-            Self::LYRICS_AURORA_MESH_DIM_FP16
-        } else {
-            Self::LYRICS_AURORA_MESH_DIM_LEGACY
-        }
-    }
-
-    /// Ensures the offscreen Lyrics aurora surfaces match the active pipeline:
-    /// - `HighPrecision`: `384x384` `DXGI_FORMAT_R16G16B16A16_FLOAT` (fallback BGRA8)
-    /// - `Legacy`: `320x320` `DXGI_FORMAT_B8G8R8A8_UNORM`
+    /// Ensures the legacy lightweight `320x320` 8-bit `B8G8R8A8_UNORM` offscreen mesh pair exists.
     /// Returns `(ready, newly_allocated)`.
     pub(in crate::d2d_renderer) unsafe fn ensure_lyrics_mesh_surfaces(&mut self) -> (bool, bool) {
-        let use_fp16 = self.use_fp16_aurora();
-        let dim = self.lyrics_aurora_mesh_dim();
+        let dim = Self::LYRICS_AURORA_MESH_DIM_LEGACY;
         let need_alloc = self.lyrics_mesh_bmp.is_none()
             || self.lyrics_mesh_out_bmp.is_none()
             || self
@@ -4959,168 +5225,47 @@ impl D2DRenderer {
                 .as_ref()
                 .is_some_and(|b| b.GetPixelSize().width != dim || b.GetPixelSize().height != dim)
             || self.lyrics_mesh_bmp.as_ref().is_some_and(|b| {
-                let wrong_sz = b.GetPixelSize().width != dim || b.GetPixelSize().height != dim;
-                let wrong_fmt = if !use_fp16 {
-                    b.GetPixelFormat().format != DXGI_FORMAT_B8G8R8A8_UNORM
-                } else {
-                    false
-                };
-                wrong_sz || wrong_fmt
+                b.GetPixelSize().width != dim
+                    || b.GetPixelSize().height != dim
+                    || b.GetPixelFormat().format != DXGI_FORMAT_B8G8R8A8_UNORM
             });
         if need_alloc {
             let sz = D2D_SIZE_U {
                 width: dim,
                 height: dim,
             };
-            let create_pair = |fmt| {
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: fmt,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                match (
-                    self.dc.CreateBitmap(sz, None, 0, &props).ok(),
-                    self.dc.CreateBitmap(sz, None, 0, &props).ok(),
-                ) {
-                    (Some(a), Some(b)) => Some((a, b)),
-                    _ => None,
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            match (
+                self.dc.CreateBitmap(sz, None, 0, &props).ok(),
+                self.dc.CreateBitmap(sz, None, 0, &props).ok(),
+            ) {
+                (Some(src), Some(out)) => {
+                    self.lyrics_mesh_bmp = Some(src);
+                    self.lyrics_mesh_out_bmp = Some(out);
                 }
-            };
-            let pair = if use_fp16 {
-                create_pair(DXGI_FORMAT_R16G16B16A16_FLOAT)
-                    .or_else(|| create_pair(DXGI_FORMAT_B8G8R8A8_UNORM))
-            } else {
-                create_pair(DXGI_FORMAT_B8G8R8A8_UNORM)
-            };
-            if let Some((src, out)) = pair {
-                self.lyrics_mesh_bmp = Some(src);
-                self.lyrics_mesh_out_bmp = Some(out);
-            } else {
-                self.lyrics_mesh_bmp = None;
-                self.lyrics_mesh_out_bmp = None;
+                _ => {
+                    self.lyrics_mesh_bmp = None;
+                    self.lyrics_mesh_out_bmp = None;
+                }
             }
             self.gpu_staging_dirty = true;
             self.mesh_last_bake_at = None;
             self.mesh_last_fallback_bake_at = None;
-            // New mesh surfaces: drop the composited output cache (and SRV pinning the old texture).
             self.aurora_opt.reset();
         }
         (
             self.lyrics_mesh_bmp.is_some() && self.lyrics_mesh_out_bmp.is_some(),
             need_alloc,
         )
-    }
-
-    /// Composites `out_bmp` (cropped by `crop_src`) onto the active backbuffer through a full-FP16
-    /// linear upscale + 1:1 physical-pixel wrapped triangular-PDF spatial dither pass,
-    /// cleanly restoring DPI and transform afterwards. Falls back to `DrawBitmap` if FP16 effects
-    /// are unavailable or Legacy mode is active.
-    pub(in crate::d2d_renderer) unsafe fn composite_lyrics_mesh_dithered(
-        &self,
-        out_bmp: &ID2D1Bitmap1,
-        win_rect: RectF,
-        crop_src: D2D_RECT_F,
-    ) {
-        if win_rect.w <= 0.5 || win_rect.h <= 0.5 {
-            return;
-        }
-        if self.use_fp16_aurora() {
-            if let (
-                Some(ref upscale),
-                Some(ref dither_border),
-                Some(ref dither_comp),
-                Some(ref dither_bmp),
-            ) = (
-                &self.mesh_upscale_effect,
-                &self.mesh_dither_border_effect,
-                &self.mesh_dither_composite_effect,
-                &self.mesh_dither_bmp,
-            ) {
-                let mut orig_dpi_x = 96.0f32;
-                let mut orig_dpi_y = 96.0f32;
-                self.dc.GetDpi(&mut orig_dpi_x, &mut orig_dpi_y);
-                let mut orig_xform = Matrix3x2::identity();
-                self.dc.GetTransform(&mut orig_xform);
-
-                let sx_dpi = (orig_dpi_x / 96.0).max(0.5);
-                let sy_dpi = (orig_dpi_y / 96.0).max(0.5);
-                let dst_x = win_rect.x * sx_dpi;
-                let dst_y = win_rect.y * sy_dpi;
-                let dst_w = (win_rect.w * sx_dpi).max(1.0);
-                let dst_h = (win_rect.h * sy_dpi).max(1.0);
-                let src_w = (crop_src.right - crop_src.left).max(1.0);
-                let src_h = (crop_src.bottom - crop_src.top).max(1.0);
-                let ux = dst_w / src_w;
-                let uy = dst_h / src_h;
-
-                let up_mat = Matrix3x2 {
-                    M11: ux,
-                    M12: 0.0,
-                    M21: 0.0,
-                    M22: uy,
-                    M31: dst_x - crop_src.left * ux,
-                    M32: dst_y - crop_src.top * uy,
-                };
-                let up_bytes = mat3x2_bytes(up_mat);
-                upscale.SetInput(0, out_bmp, true);
-                let _ = upscale.SetValue(
-                    D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0 as u32,
-                    D2D1_PROPERTY_TYPE_MATRIX_3X2,
-                    &up_bytes,
-                );
-                if !self.mesh_dither_bound.get() {
-                    dither_border.SetInput(0, dither_bmp, true);
-                    if let Ok(dither_img) = dither_border.GetOutput() {
-                        dither_comp.SetInput(1, &dither_img, true);
-                        self.mesh_dither_bound.set(true);
-                    }
-                }
-
-                if self.mesh_dither_bound.get() {
-                    if let Ok(up_img) = upscale.GetOutput() {
-                        dither_comp.SetInput(0, &up_img, true);
-                        if let Ok(comp_img) = dither_comp.GetOutput() {
-                            // Switch to 96 DPI physical-pixel space so the 128x128 signed TPDF tile
-                            // aligns strictly 1:1 with physical pixels on 125%/150%/200% HiDPI displays.
-                            self.dc.SetDpi(96.0, 96.0);
-                            self.dc.SetTransform(&Matrix3x2::identity());
-                            let dst_phys_rc = D2D_RECT_F {
-                                left: dst_x,
-                                top: dst_y,
-                                right: dst_x + dst_w,
-                                bottom: dst_y + dst_h,
-                            };
-                            self.dc.DrawImage(
-                                &comp_img,
-                                Some(&pt2(dst_x, dst_y)),
-                                Some(&dst_phys_rc),
-                                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                                D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                            );
-                            self.dc.SetDpi(orig_dpi_x, orig_dpi_y);
-                            self.dc.SetTransform(&orig_xform);
-                            return;
-                        }
-                    }
-                }
-                self.dc.SetDpi(orig_dpi_x, orig_dpi_y);
-                self.dc.SetTransform(&orig_xform);
-            }
-        }
-
-        self.dc.DrawBitmap(
-            out_bmp,
-            Some(&to_d2d_rect(win_rect)),
-            1.0,
-            D2D1_INTERPOLATION_MODE_LINEAR,
-            Some(&crop_src),
-            None,
-        );
     }
 
 }

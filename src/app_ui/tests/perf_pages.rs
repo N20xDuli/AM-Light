@@ -92,8 +92,6 @@ fn perf_pages() {
     ui.settings.window_corner_radius = 12.0;
     ui.settings.perf_policy.mode = PerfPolicyMode::MaxVisuals;
     ui.settings.visual_render_tier = VisualRenderTier::Lossless;
-    ui.settings.lyrics_free_blur = false;
-    ui.lyrics_view.music_free_blur = false;
     ui.current_monitor_hz = 164;
     ui.is_window_focused = true;
     let songs = library();

@@ -734,106 +734,22 @@ impl D2DRenderer {
                     );
                 }
             };
+            let set_8bpc_precision = |eff: &ID2D1Effect| {
+                let prec = (D2D1_BUFFER_PRECISION_8BPC_UNORM.0 as u32).to_le_bytes();
+                let _ = eff.SetValue(
+                    D2D1_PROPERTY_PRECISION.0 as u32,
+                    D2D1_PROPERTY_TYPE_ENUM,
+                    &prec,
+                );
+            };
             let mesh_blur_effect = dc
                 .CreateEffect(&CLSID_D2D1GaussianBlur)
                 .ok()
-                .inspect(set_fp16_precision);
+                .inspect(set_8bpc_precision);
             let mesh_vibrancy_effect = dc
                 .CreateEffect(&CLSID_D2D1ColorMatrix)
                 .ok()
-                .inspect(set_fp16_precision);
-            let mesh_upscale_effect = dc
-                .CreateEffect(&CLSID_D2D12DAffineTransform)
-                .ok()
-                .inspect(|eff| {
-                    set_fp16_precision(eff);
-                    // Linear interpolation cuts per-frame upscale fetches ~16x vs HIGH_QUALITY_CUBIC
-                    // while keeping full FP16 precision into 1:1 physical-pixel TPDF dithering.
-                    let interp =
-                        (D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR.0 as u32).to_le_bytes();
-                    let bmode = (D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes();
-                    let _ = eff.SetValue(
-                        D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE.0 as u32,
-                        D2D1_PROPERTY_TYPE_ENUM,
-                        &interp,
-                    );
-                    let _ = eff.SetValue(
-                        D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE.0 as u32,
-                        D2D1_PROPERTY_TYPE_ENUM,
-                        &bmode,
-                    );
-                });
-            let mesh_dither_border_effect = dc
-                .CreateEffect(&CLSID_D2D1Border)
-                .ok()
-                .inspect(|eff| {
-                    set_fp16_precision(eff);
-                    let wrap = (D2D1_BORDER_EDGE_MODE_WRAP.0 as u32).to_le_bytes();
-                    let _ = eff.SetValue(
-                        D2D1_BORDER_PROP_EDGE_MODE_X.0 as u32,
-                        D2D1_PROPERTY_TYPE_ENUM,
-                        &wrap,
-                    );
-                    let _ = eff.SetValue(
-                        D2D1_BORDER_PROP_EDGE_MODE_Y.0 as u32,
-                        D2D1_PROPERTY_TYPE_ENUM,
-                        &wrap,
-                    );
-                });
-            let mesh_dither_composite_effect = dc
-                .CreateEffect(&CLSID_D2D1ArithmeticComposite)
-                .ok()
-                .inspect(|eff| {
-                    set_fp16_precision(eff);
-                    let cbytes = vec4_bytes([0.0, 1.0, 1.0, 0.0]);
-                    let _ = eff.SetValue(
-                        D2D1_ARITHMETICCOMPOSITE_PROP_COEFFICIENTS.0 as u32,
-                        D2D1_PROPERTY_TYPE_VECTOR4,
-                        &cbytes,
-                    );
-                    let clamp_true = 1i32.to_le_bytes();
-                    let _ = eff.SetValue(
-                        D2D1_ARITHMETICCOMPOSITE_PROP_CLAMP_OUTPUT.0 as u32,
-                        D2D1_PROPERTY_TYPE_BOOL,
-                        &clamp_true,
-                    );
-                });
-            let mesh_dither_bmp = if supports_fp16_effects {
-                const DITHER_DIM: usize = 128;
-                const DITHER_AMP: f32 = 1.25;
-                let tile_f32 = generate_triangular_dither_f32_tile(DITHER_DIM, DITHER_AMP);
-                let mut tile_f16 = Vec::with_capacity(tile_f32.len() * 4);
-                for px in &tile_f32 {
-                    tile_f16.push(f32_to_f16_bits(px[0]));
-                    tile_f16.push(f32_to_f16_bits(px[1]));
-                    tile_f16.push(f32_to_f16_bits(px[2]));
-                    tile_f16.push(f32_to_f16_bits(px[3]));
-                }
-                let props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                };
-                let sz = D2D_SIZE_U {
-                    width: DITHER_DIM as u32,
-                    height: DITHER_DIM as u32,
-                };
-                dc.CreateBitmap(
-                    sz,
-                    Some(tile_f16.as_ptr() as *const c_void),
-                    (DITHER_DIM as u32) * 8,
-                    &props,
-                )
-                .ok()
-            } else {
-                None
-            };
-
+                .inspect(set_8bpc_precision);
             // Pre-cached iPadOS 26 strictly VERTICAL top-to-bottom specular rim brushes (ZERO per-frame COM alloc!)
             let vrim_stops = [
                 D2D1_GRADIENT_STOP {
@@ -1046,22 +962,7 @@ impl D2DRenderer {
             )
             .ok()
             .and_then(|coll| dc.CreateRadialGradientBrush(&feather_props, None, &coll).ok());
-            let mesh_feather_brush = if supports_fp16_effects {
-                ID2D1DeviceContext::CreateGradientStopCollection(
-                    &dc,
-                    &feather_stops,
-                    D2D1_COLOR_SPACE_SRGB,
-                    D2D1_COLOR_SPACE_SRGB,
-                    D2D1_BUFFER_PRECISION_16BPC_FLOAT,
-                    D2D1_EXTEND_MODE_CLAMP,
-                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-                )
-                .ok()
-                .and_then(|coll| dc.CreateRadialGradientBrush(&feather_props, None, &coll).ok())
-            } else {
-                None
-            }
-            .or_else(|| mesh_feather_brush_legacy.clone());
+
 
             let cherenkov_stops = [
                 D2D1_GRADIENT_STOP {
@@ -1270,6 +1171,10 @@ impl D2DRenderer {
                 lyrics_ssaa_size: (0, 0),
                 lyrics_ssaa_active: false,
                 lyrics_ssaa_factor: 1.0,
+                lyrics_plus_bmp: None,
+                lyrics_plus_size: (0, 0),
+                lyrics_plus_dpi: 96.0,
+                lyrics_plus_active: false,
                 #[cfg(feature = "full-app")]
                 platform_icon_kugou_bmp: std::cell::RefCell::new(None),
                 #[cfg(feature = "full-app")]
@@ -1306,16 +1211,9 @@ impl D2DRenderer {
                 glow_inner_alpha_effect,
                 mesh_blur_effect,
                 mesh_vibrancy_effect,
-                mesh_upscale_effect,
-                mesh_dither_border_effect,
-                mesh_dither_composite_effect,
-                mesh_dither_bmp,
-                mesh_dither_bound: Cell::new(false),
                 supports_fp16_effects,
-                lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
                 visual_render_tier: VisualRenderTier::default(),
                 aurora_opt: aurora_and_media::AuroraOptState::with_d3d_lock(d3d_lock),
-                mesh_feather_brush,
                 mesh_feather_brush_legacy,
                 cherenkov_brush,
                 glass_caustic_brush,
@@ -1449,9 +1347,10 @@ impl D2DRenderer {
                 mesh_last_fallback_bake_at: None,
                 hold_lyrics_backdrop: false,
                 mesh_last_art_stem: String::new(),
+                mesh_art_missing_since: None,
+                mesh_has_seeded_cover: false,
+                mesh_last_fallback_pal: None,
                 mesh_cover_fade: Default::default(),
-                mesh_last_free_blur: false,
-                mesh_last_pipeline: LyricsAuroraPipeline::HighPrecision,
                 mesh_aurora_bake_seq: 0,
                 fade_mask_key: None,
                 fade_mask_brush: None,
@@ -1459,6 +1358,7 @@ impl D2DRenderer {
                 marquee_mask_key: None,
                 marquee_mask_brush: None,
                 marquee_shadow_brush: None,
+                blossom_marquee_brushes: [None, None],
                 sidebar_reflect_crop_effect,
                 sidebar_reflect_down_effect,
                 sidebar_reflect_blur_effect,
@@ -1675,73 +1575,6 @@ impl D2DRenderer {
         self.supports_fp16_effects
     }
 
-    #[inline]
-    pub fn lyrics_aurora_pipeline(&self) -> LyricsAuroraPipeline {
-        self.lyrics_aurora_pipeline
-    }
-
-    #[inline]
-    pub(in crate::d2d_renderer) fn use_fp16_aurora(&self) -> bool {
-        self.supports_fp16_effects
-            && self.lyrics_aurora_pipeline == LyricsAuroraPipeline::HighPrecision
-    }
-
-    /// Live zero-restart switch between the high-precision FP16 + TPDF dither aurora pipeline
-    /// and the lightweight legacy 320x320 BGRA8 pipeline (zero per-frame effect chain).
-    pub fn set_lyrics_aurora_pipeline(&mut self, mode: LyricsAuroraPipeline) {
-        if mode == LyricsAuroraPipeline::HighPrecision {
-            crate::lyrics_backdrop_gpu::prewarm_shaders(self.d3d_feature_level);
-        }
-        if self.lyrics_aurora_pipeline == mode {
-            return;
-        }
-        self.lyrics_aurora_pipeline = mode;
-        if let Some(ref mut gpu) = self.lyrics_backdrop_gpu {
-            gpu.release_transient_surfaces();
-        }
-        let use_fp16 = self.use_fp16_aurora();
-        let prec = if use_fp16 {
-            (D2D1_BUFFER_PRECISION_16BPC_FLOAT.0 as u32).to_le_bytes()
-        } else {
-            (D2D1_BUFFER_PRECISION_8BPC_UNORM.0 as u32).to_le_bytes()
-        };
-        unsafe {
-            for eff in [
-                &self.mesh_blur_effect,
-                &self.mesh_vibrancy_effect,
-                &self.mesh_upscale_effect,
-                &self.mesh_dither_border_effect,
-                &self.mesh_dither_composite_effect,
-            ] {
-                if let Some(ref e) = eff {
-                    e.SetInput(0, None::<&ID2D1Image>, true);
-                }
-            }
-            if let Some(ref comp) = self.mesh_dither_composite_effect {
-                comp.SetInput(1, None::<&ID2D1Image>, true);
-            }
-            for eff in [&self.mesh_blur_effect, &self.mesh_vibrancy_effect] {
-                if let Some(ref e) = eff {
-                    let _ = e.SetValue(
-                        D2D1_PROPERTY_PRECISION.0 as u32,
-                        D2D1_PROPERTY_TYPE_ENUM,
-                        &prec,
-                    );
-                }
-            }
-        }
-        self.mesh_dither_bound.set(false);
-        self.lyrics_mesh_bmp = None;
-        self.lyrics_mesh_out_bmp = None;
-        self.aurora_opt.reset();
-        self.mesh_last_bake_at = None;
-        self.mesh_last_fallback_bake_at = None;
-        self.mesh_last_art_stem.clear();
-        self.mesh_cover_fade = Default::default();
-        self.radial_glow_cache.borrow_mut().clear();
-        self.gpu_staging_dirty = true;
-    }
-
     /// Switches the active 3-way UI surface style (`LiquidGlass` / `FrostedGlass` / `Solid`).
     #[inline]
     pub fn set_surface_style(&mut self, style: UiSurfaceStyle) {
@@ -1845,13 +1678,18 @@ impl D2DRenderer {
         }
     }
 
-    /// Pre-frame check matching `draw_lyrics_artwork_mesh_bg` so callers deciding `Present1`
-    /// partial dirty rects BEFORE `begin_draw_dirty` never clip an upcoming 30 Hz aurora rebake.
-    pub fn will_lyrics_aurora_rebake(&self, artwork_key: Option<&str>, free_blur: bool) -> bool {
-        if self.lyrics_style_is_crossfading() {
+    /// Pre-frame check for `Present1` partial dirty rects: returns `true` for the legacy
+    /// 320x320 8-bit mesh when a 30 Hz bake or cover change is due, and always `true` for
+    /// continuous D3D11 backdrops.
+    pub fn will_lyrics_aurora_rebake(&self, artwork_key: Option<&str>, style: LyricsBackdropStyle) -> bool {
+        if style != LyricsBackdropStyle::Lightweight || self.lyrics_style_is_crossfading() {
             return true;
         }
-        if self.target_bitmap.is_none() || self.mesh_blur_effect.is_none() {
+        if self.target_bitmap.is_none()
+            || self.mesh_blur_effect.is_none()
+            || self.lyrics_mesh_bmp.is_none()
+            || self.lyrics_mesh_out_bmp.is_none()
+        {
             return true;
         }
         let Some(k) = artwork_key else {
@@ -1861,25 +1699,7 @@ impl D2DRenderer {
         if !self.hero_cache.contains_key(stem) && !self.thumb_cache.contains_key(stem) {
             return true;
         }
-        if self.is_artwork_near_black(k, false) {
-            return true;
-        }
-        if self.lyrics_aurora_pipeline == LyricsAuroraPipeline::HighPrecision
-            && !self.lyrics_backdrop_gpu_failed
-        {
-            let Some(ref gpu) = self.lyrics_backdrop_gpu else {
-                return true;
-            };
-            if !gpu.has_transient_surfaces() || gpu.is_crossfading() {
-                return true;
-            }
-        } else if self.lyrics_mesh_bmp.is_none() || self.lyrics_mesh_out_bmp.is_none() {
-            return true;
-        }
-        if self.mesh_last_art_stem != stem
-            || self.mesh_last_free_blur != free_blur
-            || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
-        {
+        if self.is_artwork_near_black(k, false) || self.mesh_last_art_stem != stem {
             return true;
         }
         self.mesh_last_bake_at
@@ -2628,6 +2448,7 @@ impl D2DRenderer {
             self.marquee_mask_key = None;
             self.marquee_mask_brush = None;
             self.marquee_shadow_brush = None;
+            self.blossom_marquee_brushes = [None, None];
             self.glass_capture_bmp = None;
             self.glass_cap_w = 0;
             self.glass_cap_h = 0;
@@ -2678,6 +2499,10 @@ impl D2DRenderer {
             self.lyrics_ssaa_bmp = None;
             self.lyrics_ssaa_size = (0, 0);
             self.lyrics_ssaa_active = false;
+            self.lyrics_plus_bmp = None;
+            self.lyrics_plus_size = (0, 0);
+            self.lyrics_plus_active = false;
+            self.blossom_marquee_brushes = [None, None];
             self.release_lyrics_transition_surfaces();
             self.release_row_fx_surfaces();
             #[cfg(feature = "full-app")]
@@ -2775,18 +2600,11 @@ impl D2DRenderer {
                 &self.glow_inner_alpha_effect,
                 &self.mesh_blur_effect,
                 &self.mesh_vibrancy_effect,
-                &self.mesh_upscale_effect,
-                &self.mesh_dither_border_effect,
-                &self.mesh_dither_composite_effect,
             ] {
                 if let Some(ref e) = eff {
                     e.SetInput(0, None::<&ID2D1Image>, true);
                 }
             }
-            if let Some(ref e) = self.mesh_dither_composite_effect {
-                e.SetInput(1, None::<&ID2D1Image>, true);
-            }
-            self.mesh_dither_bound.set(false);
             for slot in &self.active_glow_slots {
                 for eff in [
                     &slot.outer_blur_effect,
@@ -4818,21 +4636,17 @@ impl D2DRenderer {
                     radiusX: rx,
                     radiusY: ry,
                 };
-                let created_opt = if self.use_fp16_aurora() {
-                    ID2D1DeviceContext::CreateGradientStopCollection(
-                        &self.dc,
-                        &stops,
-                        D2D1_COLOR_SPACE_SRGB,
-                        D2D1_COLOR_SPACE_SRGB,
-                        D2D1_BUFFER_PRECISION_16BPC_FLOAT,
-                        D2D1_EXTEND_MODE_CLAMP,
-                        D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-                    )
-                    .ok()
-                    .and_then(|coll| self.dc.CreateRadialGradientBrush(&props, None, &coll).ok())
-                } else {
-                    None
-                }
+                let created_opt = ID2D1DeviceContext::CreateGradientStopCollection(
+                    &self.dc,
+                    &stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_16BPC_FLOAT,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                )
+                .ok()
+                .and_then(|coll| self.dc.CreateRadialGradientBrush(&props, None, &coll).ok())
                 .or_else(|| {
                     ID2D1RenderTarget::CreateGradientStopCollection(
                         &self.dc,

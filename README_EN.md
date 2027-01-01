@@ -84,7 +84,7 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Add click-to-enlarge modal for login QR codes with live status updates and `Esc` dismissal.
 - Automatically embed title, artist, album, cover art, and synced lyrics into downloaded audio (FLAC, MP3, M4A, OGG, Opus, WAV), with optional sidecar `.lrc` export.
 - Add "Write Audio Tags" to the local music context menu to fetch and embed missing cover art and lyrics for existing local files.
-- Replace the high-precision lyrics backdrop with a native Direct3D 11 three-pass renderer featuring double-slot crossfades, procedural mesh breathing warp, and 3-band audio reactivity (keeping Legacy mode as fallback).
+- Update the Artwork Aurora lyrics backdrop to a four-stage dynamic pipeline while keeping Lightweight and Pixel Matrix (AudioLink) backdrops, with live tuning controls and a base text glow option.
 - Add a rounded frosted system tray context menu with cover art, track info, favorite toggle, playback controls, and desktop lyrics/lock/mini-window switches.
 - Expand global hotkeys to 13 actions with per-shortcut enable/disable toggles, an interactive visual keyboard editor, modifier layer switching, and one-click key assignment.
 - Add an Update Channel switcher (Stable / Early Access) under Settings → About synced with General.
@@ -135,6 +135,8 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix QQ Music romanization entering the translation field and remove leftover Chinese homophone transliteration from Desktop Lyrics.
 - Fix overlapping multi-vocal Desktop Lyrics twitching and support 2–3 simultaneously highlighted lines.
 - Fix square artist loading placeholders and speed up artist page navigation and first-page loading.
+- Fix lyrics motion timing, glow flicker, and echo alignment.
+- Fix KuGou Music album and artist fetching and click-through navigation, with popular fallbacks for empty library views.
 - Remove forced device Dolby checks blocking Atmos speaker and passthrough output on capable devices.
 - Fix WASAPI exclusive output compatibility and resampling across non-AM-Native backends.
 
@@ -144,8 +146,9 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Enlarge inline Settings login QR codes and refine dark module rendering.
 - Slightly brighten the standard (high-precision) lyrics backdrop between the previous dark output and Legacy mode while keeping bright-cover anti-flash protection.
 - Reorganize Lyrics `•••` menu: fold "Add to Library" into "Add to…", move "Lyrics Offset" into the "Lyrics" submenu, and expand matched/selectable lyrics sources inline.
-- Change the Lyrics Display backdrop selector to click-to-cycle.
-- Remove Summer Pool lyrics backdrop, sample showcase stage entries, and "Go to Artist" from the Now Playing menu.
+- Update the Lyrics Display menu to cycle backdrop styles and expose a direct "Lightweight" toggle.
+- Replace the top-level album shortcut in the Now Playing menu with a "Go to" cascading submenu (album first, collapsible scrollable artist list when over 10 artists, and "Go to Playlist" at the bottom) while keeping "Add to…".
+- Remove Summer Pool lyrics backdrop and sample showcase stage entries.
 - Rename "Blossom Motion" to "New Lyrics" and restore New Lyrics motion, sweep, and glow rendering to the initial LyricsBlossom merge baseline.
 - Reposition the Apple Music Web Dolby 3D camera behind and above the listener with upgraded head and headphone visuals.
 - Use a fixed width for the Lyrics `•••` popover so long album names do not stretch the menu.

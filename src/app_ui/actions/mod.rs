@@ -539,6 +539,8 @@ impl AppUi {
                     return;
                 };
                 let det_id = detail.id.clone();
+                let det_kind = detail.kind.clone();
+                let det_title = detail.title.clone();
                 let list = self.detail_tracks_sorted();
                 if list.is_empty() {
                     return;
@@ -578,6 +580,16 @@ impl AppUi {
                     crate::native_player::set_bili_video_stage_open(true);
                     crate::native_player::set_bili_video_startup_hold(true);
                 }
+                if Self::is_playlist_nav_source(&det_kind) {
+                    self.playing_source_playlist = Some((
+                        self.settings.playback_backend,
+                        det_id.clone(),
+                        det_title,
+                        det_kind,
+                    ));
+                } else {
+                    self.playing_source_playlist = None;
+                }
                 self.play_tracklist_unified(list, idx, Some(det_id));
                 if open_bili_stage {
                     self.open_bili_video_stage_from(origin, target_track.artwork_url);
@@ -608,6 +620,9 @@ impl AppUi {
                         self.playing_backend = Some(PlaybackBackend::Bilibili);
                         crate::native_player::set_bili_video_stage_open(true);
                         crate::native_player::set_bili_video_startup_hold(true);
+                    }
+                    if !matches!(source, TrackListSource::DetailTracks) {
+                        self.playing_source_playlist = None;
                     }
                     if is_local_music_source {
                         self.play_tracks_async_for_backend(
@@ -644,6 +659,7 @@ impl AppUi {
                     crate::native_player::set_bili_video_stage_open(true);
                     crate::native_player::set_bili_video_startup_hold(true);
                 }
+                self.playing_source_playlist = None;
                 self.play_tracks_async(vec![tr], 0);
                 if open_bili_stage {
                     self.open_bili_video_stage_from(origin, art);
@@ -4047,6 +4063,15 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::ToggleLyricsBlossomBaseGlow => {
+                self.settings.lyrics_blossom_base_glow = !self.settings.lyrics_blossom_base_glow;
+                let cfg = self.settings.blossom_motion_config();
+                self.lyrics_view.blossom_cfg = cfg;
+                self.lyrics_view.animator.blossom_cfg = cfg;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::SetLyricsBlossomEchoMode(mode) => {
                 if self.settings.lyrics_blossom_echo_mode != mode {
                     self.settings.lyrics_blossom_echo_mode = mode;
@@ -4431,19 +4456,31 @@ impl AppUi {
                     Self::post_ui_wake(self.wake_hwnd);
                 }
             }
-            UiAction::ToggleLyricsBlurMode => {
-                self.settings.lyrics_free_blur = !self.settings.lyrics_free_blur;
-                self.lyrics_view.music_free_blur = self.settings.lyrics_free_blur;
-                self.save_settings();
-            }
             UiAction::CycleLyricsBackdropStyle => {
                 let next = self.settings.lyrics_backdrop_style.next();
                 self.execute_action(UiAction::SetLyricsBackdropStyle(next));
             }
+            UiAction::ToggleLyricsLightweightBackdrop => {
+                let next = if self.settings.lyrics_backdrop_style == LyricsBackdropStyle::Lightweight {
+                    match self.settings.lyrics_backdrop_prev_rich_style {
+                        LyricsBackdropStyle::Lightweight => LyricsBackdropStyle::Blossom,
+                        other => other,
+                    }
+                } else {
+                    LyricsBackdropStyle::Lightweight
+                };
+                self.execute_action(UiAction::SetLyricsBackdropStyle(next));
+            }
             UiAction::SetLyricsBackdropStyle(style) => {
+                if style != LyricsBackdropStyle::Lightweight {
+                    self.settings.lyrics_backdrop_prev_rich_style = style;
+                }
                 if self.settings.lyrics_backdrop_style != style {
                     self.settings.lyrics_backdrop_style = style;
                     self.lyrics_view.backdrop_style = style;
+                    if style == LyricsBackdropStyle::Lightweight {
+                        self.lyrics_view.live_beat_pulse = 0.0;
+                    }
                     if let Some(preset) = style.cloudy_preset() {
                         crate::viz_shaders_gpu::VizShadersGpu::enqueue_backdrop_ps_nonblocking(
                             preset,
@@ -4456,9 +4493,11 @@ impl AppUi {
                     }
                 }
             }
-            UiAction::ToggleLyricsAudioLink => {
-                let on = !self.settings.lyrics_audiolink_enabled;
-                self.settings.lyrics_audiolink_enabled = on;
+            UiAction::ToggleLyricsBackdropAudio => {
+                let on = !self.settings.lyrics_backdrop.audio_reactivity;
+                self.settings.lyrics_backdrop.audio_reactivity = on;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
                 self.lyrics_view.audiolink_enabled = on;
                 if !on {
                     self.lyrics_view.live_beat_pulse = 0.0;
@@ -4469,17 +4508,185 @@ impl AppUi {
                     Self::post_ui_wake(self.wake_hwnd);
                 }
             }
-            UiAction::SetLyricsAuroraPipeline(pipeline) => {
-                if self.settings.lyrics_aurora_pipeline != pipeline {
-                    self.settings.lyrics_aurora_pipeline = pipeline;
+            UiAction::ToggleLyricsBackdropVolumeNorm => {
+                self.settings.lyrics_backdrop.volume_norm =
+                    !self.settings.lyrics_backdrop.volume_norm;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ScrubLyricsBackdropSensitivity(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::SENSITIVITY_MIN;
+                let hi = crate::lyrics_backdrop_gpu::SENSITIVITY_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.sensitivity = (raw / 0.05).round() * 0.05;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::SetLyricsBackdropPreset(preset) => {
+                let next = preset.min(crate::lyrics_backdrop_gpu::MESH_PRESET_COUNT as u8);
+                if self.settings.lyrics_backdrop.mesh_preset != next {
+                    self.settings.lyrics_backdrop.mesh_preset = next;
+                    self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                    self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
                     if self.wake_hwnd != 0 {
                         self.save_settings();
+                        Self::post_ui_wake(self.wake_hwnd);
                     }
                 }
             }
-            UiAction::ToggleLyricsAuroraPipeline => {
-                self.settings.lyrics_aurora_pipeline =
-                    self.settings.lyrics_aurora_pipeline.toggle();
+            UiAction::CycleLyricsBackdropPreset => {
+                let count = (crate::lyrics_backdrop_gpu::MESH_PRESET_COUNT as u8) + 1;
+                let next = (self.settings.lyrics_backdrop.mesh_preset + 1) % count;
+                self.settings.lyrics_backdrop.mesh_preset = next;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ScrubLyricsBackdropSpeed(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::SPEED_MUL_MIN;
+                let hi = crate::lyrics_backdrop_gpu::SPEED_MUL_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.speed_mul = (raw / 0.05).round() * 0.05;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ScrubLyricsBackdropSaturation(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::BASE_SAT_MIN;
+                let hi = crate::lyrics_backdrop_gpu::BASE_SAT_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.base_saturation = (raw / 0.05).round() * 0.05;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ToggleLyricsBackdropAutoScrim => {
+                self.settings.lyrics_backdrop.auto_scrim =
+                    !self.settings.lyrics_backdrop.auto_scrim;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ScrubLyricsBackdropManualScrim(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::MANUAL_SCRIM_MIN;
+                let hi = crate::lyrics_backdrop_gpu::MANUAL_SCRIM_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.manual_scrim = (raw / 0.01).round() * 0.01;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ToggleLyricsBackdropAutoBlur => {
+                self.settings.lyrics_backdrop.auto_blur =
+                    !self.settings.lyrics_backdrop.auto_blur;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ScrubLyricsBackdropManualBlur(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::MANUAL_BLUR_MIN;
+                let hi = crate::lyrics_backdrop_gpu::MANUAL_BLUR_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.manual_blur = (raw / 0.5).round() * 0.5;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ToggleLyricsBackdropRetro => {
+                self.settings.lyrics_backdrop.retro_style =
+                    !self.settings.lyrics_backdrop.retro_style;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ToggleLyricsBackdropReduceMotion => {
+                self.settings.lyrics_backdrop.reduce_motion =
+                    !self.settings.lyrics_backdrop.reduce_motion;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                self.update_viz_subscription();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ToggleLyricsBackdropPortraitScrim => {
+                self.settings.lyrics_backdrop.portrait_scrim =
+                    !self.settings.lyrics_backdrop.portrait_scrim;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::ToggleLyricsBackdropWireframe => {
+                self.settings.lyrics_backdrop.wireframe =
+                    !self.settings.lyrics_backdrop.wireframe;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
+            UiAction::SetLyricsBackdropStage(stage) => {
+                if self.settings.lyrics_backdrop.stage != stage {
+                    self.settings.lyrics_backdrop.stage = stage;
+                    self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                    self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                        Self::post_ui_wake(self.wake_hwnd);
+                    }
+                }
+            }
+            UiAction::ResetLyricsBackdropDefaults => {
+                let def = LyricsBackdropConfig::default();
+                self.settings.lyrics_backdrop = def;
+                self.lyrics_view.backdrop_config = def;
+                self.lyrics_view.audiolink_enabled = def.audio_reactivity;
+                if !def.audio_reactivity {
+                    self.lyrics_view.live_beat_pulse = 0.0;
+                }
+                self.update_viz_subscription();
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                     Self::post_ui_wake(self.wake_hwnd);
@@ -4958,6 +5165,30 @@ impl AppUi {
             UiAction::ToggleContextLyricsSourceExpanded => {
                 if let Some(ref mut cm) = self.context_menu {
                     cm.lyrics_source_expanded = !cm.lyrics_source_expanded;
+                }
+            }
+            UiAction::ToggleContextGotoSubmenu => self.toggle_context_submenu(6),
+            UiAction::ToggleContextGotoArtistsExpanded => {
+                if let Some(ref mut cm) = self.context_menu {
+                    cm.goto_artists_expanded = !cm.goto_artists_expanded;
+                }
+            }
+            UiAction::GoToPlayingSourcePlaylist => {
+                self.context_menu = None;
+                self.show_lyrics_overlay = false;
+                if let Some((be, id, title, kind)) = self.playing_source_playlist.clone() {
+                    if self.settings.playback_backend != be {
+                        self.execute_action(UiAction::SetPlaybackBackend(be));
+                    }
+                    self.navigate_to(PageRoute::ContainerDetail {
+                        kind,
+                        id,
+                        title_hint: title,
+                    });
+                } else if self.settings.playback_backend == PlaybackBackend::Local {
+                    self.navigate_to(PageRoute::LocalMusic);
+                } else {
+                    self.navigate_to(PageRoute::LibPlaylists);
                 }
             }
             UiAction::ToggleMorePopoverArtistSubmenu | UiAction::ToggleMorePopoverDevicesSubmenu => {
@@ -7600,7 +7831,6 @@ impl AppUi {
     ) {
         match self.settings.apply_lyrics_preset(preset, preset_dir) {
             Ok(outcome) => {
-                self.lyrics_view.music_free_blur = self.settings.lyrics_free_blur;
                 self.lyrics_view.immersive_mode = self.settings.lyrics_immersive_mode;
                 self.lyrics_view.left_enlarged = self.settings.lyrics_left_enlarged;
                 self.lyrics_view.center_axis = self.settings.lyrics_center_axis;

@@ -14,6 +14,7 @@ use std::f64::consts::TAU;
 #[cfg(target_os = "windows")]
 use windows_numerics::Matrix3x2;
 use crate::lyrics::LyricCharUnit;
+use crate::theme::RectF;
 
 /// Native LyricsBlossom circular motion-echo buffer length.
 pub const RING_SIZE: usize = 80;
@@ -29,6 +30,19 @@ pub const BLOSSOM_LIFT_LEVEL_DEFAULT: u8 = 2;
 pub const BLOSSOM_GLOW_BOOST_MIN: f32 = 0.0;
 pub const BLOSSOM_GLOW_BOOST_MAX: f32 = 2.5;
 pub const BLOSSOM_GLOW_BOOST_DEFAULT: f32 = 1.6;
+
+/// Native LyricsBlossom TrackInfo marquee speed (DIP/s, linear).
+pub const BLOSSOM_MARQUEE_SPEED_DIP_S: f32 = 60.0;
+/// Native LyricsBlossom gap between duplicated scrolling copies (DIP).
+pub const BLOSSOM_MARQUEE_GAP_DIP: f32 = 40.0;
+/// Native LyricsBlossom pause duration at rest before each scroll cycle (seconds).
+pub const BLOSSOM_MARQUEE_PAUSE_SEC: f64 = 2.0;
+/// Native LyricsBlossom left/right edge fade gutter width (DIP, scaled by `ctrl_scale`).
+pub const BLOSSOM_MARQUEE_FADE_BASE_DIP: f32 = 15.0;
+/// Native LyricsBlossom progress bar hover/drag spring damping ratio (critically damped).
+pub const BLOSSOM_PROGRESS_SPRING_DAMPING: f64 = 1.0;
+/// Native LyricsBlossom progress bar hover/drag spring response (seconds).
+pub const BLOSSOM_PROGRESS_SPRING_RESPONSE_SEC: f64 = 0.4;
 
 #[inline]
 pub fn clamp_glow_boost(v: f32) -> f32 {
@@ -98,6 +112,7 @@ pub struct BlossomMotionConfig {
     pub lift_level: u8,
     pub emphasis_version: BlossomEmphasisVersion,
     pub glow_boost: f32,
+    pub base_glow: bool,
     pub echo_mode: BlossomEchoMode,
 }
 
@@ -108,6 +123,7 @@ impl Default for BlossomMotionConfig {
             lift_level: BLOSSOM_LIFT_LEVEL_DEFAULT,
             emphasis_version: BlossomEmphasisVersion::V1,
             glow_boost: BLOSSOM_GLOW_BOOST_DEFAULT,
+            base_glow: false,
             echo_mode: BlossomEchoMode::Auto,
         }
     }
@@ -129,6 +145,7 @@ impl BlossomMotionConfig {
             | ((self.emphasis_version.as_u8() as u32) << 4)
             | ((self.echo_mode.as_u8() as u32) << 5)
             | ((gq & 0x3F) << 7)
+            | ((self.base_glow as u32) << 13)
     }
 }
 
@@ -224,6 +241,13 @@ impl AnalyticSpring {
     #[inline]
     pub fn is_settled(&self) -> bool {
         self.mode == SpringMode::Idle
+    }
+
+    #[inline]
+    pub fn set_settle_eps(&mut self, eps: f64) {
+        if eps.is_finite() && eps > 0.0 {
+            self.settle_eps = eps;
+        }
     }
 
     fn eval_position(&self, t: f64) -> f64 {
@@ -589,8 +613,10 @@ pub struct BlossomWordState {
     pub meta: BlossomWordMeta,
     pub start_sec: f64,
     pub end_sec: f64,
+    pub unit_dur: f64,
     pub dur: f64,
     pub clamped_dur: f64,
+    pub char_spring_resp: f64,
     pub char_step: f64,
     pub hold_duration: f64,
     pub total_wave_time: f64,
@@ -622,9 +648,9 @@ pub struct BlossomWordState {
 
 impl BlossomWordState {
     pub fn from_unit(unit: &LyricCharUnit, is_bg: bool) -> Self {
-        let dur = (unit.end_sec - unit.start_sec).max(0.05);
-        let mut meta = classify_word(&unit.ch_str, dur, is_bg, unit.is_explicit_emphasis);
-        let mut eff_dur = dur;
+        let unit_dur = (unit.end_sec - unit.start_sec).max(0.05);
+        let mut meta = classify_word(&unit.ch_str, unit_dur, is_bg, unit.is_explicit_emphasis);
+        let mut eff_dur = unit_dur;
         // AM-Light's hybrid unit builder splits multi-syllable Hangul words into single chars while
         // storing the enclosing word span duration in `unit.word_dur_sec`.
         let split_hangul = !is_bg
@@ -633,8 +659,8 @@ impl BlossomWordState {
             && meta.char_count == 1
             && unit.word_dur_sec >= 1.0;
         if split_hangul {
-            eff_dur = unit.word_dur_sec.max(dur);
-            let est_chars = (eff_dur / dur).round().clamp(1.0, 7.0) as usize;
+            eff_dur = unit.word_dur_sec.max(unit_dur);
+            let est_chars = (eff_dur / unit_dur).round().clamp(1.0, 7.0) as usize;
             let est_bytes = est_chars * 3;
             meta.is_emphasis = true;
             meta.is_animated = true;
@@ -647,14 +673,41 @@ impl BlossomWordState {
                 && est_chars < 5;
         }
         let c_dur = eff_dur.min(3.0);
-        let (char_step, hold_duration) = if split_hangul {
-            ((0.12 * dur).min(0.08), (dur * 1.15).max(0.45))
-        } else {
-            let cap: f64 = if meta.has_cj { 0.8 } else { 0.4 };
+        let (char_step, hold_duration, char_spring_resp, glow_resp) = if split_hangul {
+            (
+                0.0,
+                (unit_dur * 1.15).max(0.45),
+                (unit_dur * 1.45).clamp(0.55, 1.15),
+                (unit_dur * 0.85).clamp(0.28, 0.65),
+            )
+        } else if meta.is_cj_wave {
             let n = meta.char_count.max(1) as f64;
-            (cap.min((cap * dur) / n), (2.0 * dur) / n)
+            let per_char = (eff_dur / n).max(0.15);
+            (
+                ((0.8 * eff_dur) / n).min(0.45),
+                ((2.0 * eff_dur) / n).max(0.40),
+                (per_char * 2.1).clamp(0.75, 1.50),
+                c_dur.clamp(0.40, 1.10),
+            )
+        } else {
+            let n = meta.char_count.max(1) as f64;
+            (
+                ((0.4 * eff_dur) / n).min(0.40),
+                ((2.0 * eff_dur) / n).max(0.45),
+                c_dur,
+                (c_dur * 0.65).clamp(0.40, 1.15),
+            )
         };
-        let total_wave_time = char_step * (meta.char_count as f64) + hold_duration;
+        let total_wave_time =
+            char_step * (meta.char_count.saturating_sub(1) as f64) + hold_duration;
+        let char_delay_sec = if char_step > 0.001 {
+            char_step * 1.5
+        } else {
+            (unit_dur * 0.14).clamp(0.05, 0.11)
+        };
+
+        let normal_lift_spring = AnalyticSpring::from_physics(14.0, 7.0, 0.0);
+        let word_lift_resp = c_dur * 1.25;
 
         let mut char_u16_starts = Vec::new();
         let mut chars = Vec::new();
@@ -671,7 +724,7 @@ impl BlossomWordState {
             let mut off = lead_u16;
             for ch in trimmed.chars() {
                 char_u16_starts.push(off);
-                chars.push(BlossomCharState::new(c_dur));
+                chars.push(BlossomCharState::new(char_spring_resp));
                 off = off.saturating_add(ch.len_utf16() as u32);
             }
         }
@@ -680,17 +733,19 @@ impl BlossomWordState {
             meta,
             start_sec: unit.start_sec,
             end_sec: unit.end_sec,
+            unit_dur,
             dur: eff_dur,
             clamped_dur: c_dur,
+            char_spring_resp,
             char_step,
             hold_duration,
             total_wave_time,
-            char_delay_sec: char_step * 1.5,
+            char_delay_sec,
             char_u16_starts,
-            normal_lift_spring: AnalyticSpring::from_physics(14.0, 7.0, 0.0),
-            word_lift1_spring: AnalyticSpring::new(1.0, c_dur * 1.25, 0.0),
-            word_lift2_spring: AnalyticSpring::new(1.0, c_dur * 1.25, 0.0),
-            glow_spring: AnalyticSpring::new(1.0, c_dur, 0.0),
+            normal_lift_spring,
+            word_lift1_spring: AnalyticSpring::new(1.0, word_lift_resp, 0.0),
+            word_lift2_spring: AnalyticSpring::new(1.0, word_lift_resp, 0.0),
+            glow_spring: AnalyticSpring::new(1.0, glow_resp, 0.0),
             chars,
             activated: false,
             normal_lift_triggered: false,
@@ -735,12 +790,17 @@ impl BlossomWordState {
     }
 
     #[inline]
+    pub fn long_ascii_lift_dp(&self) -> f32 {
+        self.word_lift1_dp * 0.55 + self.word_lift2_dp * 0.45
+    }
+
+    #[inline]
     pub fn display_lift_dp(&self) -> f32 {
         if self.meta.is_animated && !self.chars.is_empty() {
             let sum: f32 = self.chars.iter().map(|c| c.lift_dp).sum();
             sum / (self.chars.len() as f32)
         } else if self.meta.is_long_ascii {
-            self.word_lift1_dp.max(self.word_lift2_dp)
+            self.long_ascii_lift_dp()
         } else {
             self.normal_lift_dp
         }
@@ -786,7 +846,7 @@ impl BlossomWordState {
         self.word_lift2_dp = 0.0;
         self.glow_intensity = 0.0;
         for ch in &mut self.chars {
-            ch.reset(self.clamped_dur, 0.0);
+            ch.reset(self.char_spring_resp, 0.0);
         }
     }
 
@@ -904,7 +964,7 @@ impl BlossomWordState {
         self.normal_lift_spring.step(safe_dt);
         self.normal_lift_dp = self.normal_lift_spring.value() * lift_dp;
 
-        if elapsed > 0.0 && !self.word_lift1_triggered {
+        if elapsed >= 0.0 && !self.word_lift1_triggered {
             self.word_lift1_triggered = true;
             self.word_lift1_spring.set_target(1.0, 0.0);
         }
@@ -919,11 +979,12 @@ impl BlossomWordState {
         self.word_lift2_dp = self.word_lift2_spring.value() * lift_dp;
 
         if self.meta.is_emphasis {
-            if elapsed > 0.0 && !self.glow_rise_triggered {
+            if elapsed >= 0.0 && !self.glow_rise_triggered {
                 self.glow_rise_triggered = true;
                 self.glow_spring.set_target(1.0, 0.0);
             }
-            if elapsed >= self.total_wave_time && self.glow_spring.target_f64() != 0.0 {
+            let glow_hold_end = self.total_wave_time.max(self.unit_dur);
+            if elapsed >= glow_hold_end && self.glow_spring.target_f64() != 0.0 {
                 self.glow_spring.set_target(0.0, 0.0);
             }
             self.glow_spring.step(safe_dt);
@@ -944,7 +1005,7 @@ impl BlossomWordState {
             };
 
             for (i, ch) in self.chars.iter_mut().enumerate() {
-                let t_rise = ((i + 1) as f64) * self.char_step;
+                let t_rise = (i as f64) * self.char_step;
                 let t_fall = t_rise + self.hold_duration;
 
                 if elapsed >= t_rise && !ch.rise_triggered {
@@ -1128,6 +1189,323 @@ pub fn inverse_map_sweep_x(line_x: f32, cx: f32, draw_dx: f32, glyph_scale: f32)
     cx + (line_x - (cx + draw_dx)) * inv
 }
 
+// ============================================================================
+// LyricsBlossom TrackInfo Marquee + Left-Edge Fade Gutter + ProgressBar Visual
+// ============================================================================
+
+/// Exact LyricsBlossom `TrackInfo` marquee box with a left-edge fade gutter (`+left_fade`).
+/// Stationary text sits at local X = `+left_fade`, keeping screen X flush with `col_rect.x`
+/// while providing an invisible left fade-out runway once scrolling begins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlossomMarqueeGeometry {
+    pub container_rect: RectF,
+    pub left_fade: f32,
+    pub right_fade: f32,
+    pub rest_local_x: f32,
+    pub avail_width: f32,
+}
+
+impl BlossomMarqueeGeometry {
+    pub fn from_column(col_rect: RectF, ctrl_scale: f32) -> Self {
+        let s = if ctrl_scale.is_finite() {
+            ctrl_scale.max(0.5)
+        } else {
+            1.0
+        };
+        let raw_fade = (BLOSSOM_MARQUEE_FADE_BASE_DIP * s).clamp(10.0, 24.0);
+        let max_side = (col_rect.w.max(0.0) * 0.25).max(0.0);
+        let left_fade = raw_fade.min(col_rect.x.max(0.0)).min(max_side);
+        let right_fade = raw_fade.min(max_side);
+        let container_rect = RectF::new(
+            col_rect.x - left_fade,
+            col_rect.y,
+            (col_rect.w + left_fade).max(0.0),
+            col_rect.h.max(0.0),
+        );
+        let avail_width = (container_rect.w - left_fade - right_fade).max(0.0);
+        Self {
+            container_rect,
+            left_fade,
+            right_fade,
+            rest_local_x: left_fade,
+            avail_width,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BlossomMarqueePhase {
+    Idle,
+    Waiting {
+        wait_until: f64,
+    },
+    SyncBarrier,
+    Scrolling {
+        start_sec: f64,
+        duration_sec: f64,
+        dist_dip: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct BlossomMarqueeSlot {
+    text_key: String,
+    text_w: f32,
+    avail_w: f32,
+    phase: BlossomMarqueePhase,
+    offset_dip: f32,
+}
+
+impl Default for BlossomMarqueeSlot {
+    fn default() -> Self {
+        Self {
+            text_key: String::new(),
+            text_w: 0.0,
+            avail_w: 0.0,
+            phase: BlossomMarqueePhase::Idle,
+            offset_dip: 0.0,
+        }
+    }
+}
+
+impl BlossomMarqueeSlot {
+    #[inline]
+    fn is_overflowing(&self) -> bool {
+        self.text_w.is_finite()
+            && self.avail_w.is_finite()
+            && self.avail_w > 0.0
+            && self.text_w > self.avail_w + 0.5
+    }
+}
+
+/// 2-slot synchronized marquee group mirroring LyricsBlossom's `MarqueeSyncGroup` (`0x140164430`).
+/// When both Title and Artist overflow, whichever finishes its cycle and 2.0s pause first holds
+/// at `SyncBarrier` until the sibling also finishes resting, launching both on the same frame.
+#[derive(Clone, Debug)]
+pub struct BlossomMarqueeSyncGroup {
+    slots: [BlossomMarqueeSlot; 2],
+}
+
+impl Default for BlossomMarqueeSyncGroup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BlossomMarqueeSyncGroup {
+    pub const TITLE: usize = 0;
+    pub const ARTIST: usize = 1;
+
+    pub fn new() -> Self {
+        Self {
+            slots: [BlossomMarqueeSlot::default(), BlossomMarqueeSlot::default()],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.slots[0] = BlossomMarqueeSlot::default();
+        self.slots[1] = BlossomMarqueeSlot::default();
+    }
+
+    pub fn sync_slot(
+        &mut self,
+        slot_idx: usize,
+        text: &str,
+        text_w: f32,
+        avail_w: f32,
+        now_sec: f64,
+        reduce_motion: bool,
+    ) {
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return;
+        };
+        let tw = if text_w.is_finite() {
+            text_w.max(0.0)
+        } else {
+            0.0
+        };
+        let aw = if avail_w.is_finite() {
+            avail_w.max(0.0)
+        } else {
+            0.0
+        };
+        let changed = slot.text_key != text
+            || (slot.avail_w - aw).abs() > 1.5
+            || (slot.text_w - tw).abs() > 1.5;
+        if changed {
+            slot.text_key.clear();
+            slot.text_key.push_str(text);
+            slot.text_w = tw;
+            slot.avail_w = aw;
+            slot.offset_dip = 0.0;
+            slot.phase = if !reduce_motion && slot.is_overflowing() {
+                BlossomMarqueePhase::Waiting {
+                    wait_until: now_sec + BLOSSOM_MARQUEE_PAUSE_SEC,
+                }
+            } else {
+                BlossomMarqueePhase::Idle
+            };
+        } else if reduce_motion || !slot.is_overflowing() {
+            slot.offset_dip = 0.0;
+            slot.phase = BlossomMarqueePhase::Idle;
+        } else if slot.phase == BlossomMarqueePhase::Idle {
+            slot.offset_dip = 0.0;
+            slot.phase = BlossomMarqueePhase::Waiting {
+                wait_until: now_sec + BLOSSOM_MARQUEE_PAUSE_SEC,
+            };
+        }
+    }
+
+    pub fn step(&mut self, now_sec: f64, reduce_motion: bool) {
+        if reduce_motion {
+            for slot in &mut self.slots {
+                slot.offset_dip = 0.0;
+                slot.phase = BlossomMarqueePhase::Idle;
+            }
+            return;
+        }
+        for slot in &mut self.slots {
+            if !slot.is_overflowing() {
+                slot.offset_dip = 0.0;
+                slot.phase = BlossomMarqueePhase::Idle;
+                continue;
+            }
+            match slot.phase {
+                BlossomMarqueePhase::Idle => {
+                    slot.offset_dip = 0.0;
+                    slot.phase = BlossomMarqueePhase::Waiting {
+                        wait_until: now_sec + BLOSSOM_MARQUEE_PAUSE_SEC,
+                    };
+                }
+                BlossomMarqueePhase::Waiting { wait_until } => {
+                    slot.offset_dip = 0.0;
+                    if now_sec >= wait_until {
+                        slot.phase = BlossomMarqueePhase::SyncBarrier;
+                    }
+                }
+                BlossomMarqueePhase::SyncBarrier => {
+                    slot.offset_dip = 0.0;
+                }
+                BlossomMarqueePhase::Scrolling {
+                    start_sec,
+                    duration_sec,
+                    dist_dip,
+                } => {
+                    let t = ((now_sec - start_sec) / duration_sec.max(1e-6)).clamp(0.0, 1.0);
+                    if t >= 1.0 {
+                        // Instant seamless snap back to rest (`cb_continuous` @ 0x140165280)
+                        slot.offset_dip = 0.0;
+                        slot.phase = BlossomMarqueePhase::Waiting {
+                            wait_until: now_sec + BLOSSOM_MARQUEE_PAUSE_SEC,
+                        };
+                    } else {
+                        slot.offset_dip = (t as f32) * dist_dip;
+                    }
+                }
+            }
+        }
+
+        let mut any_overflow = false;
+        let mut all_ready = true;
+        for slot in &self.slots {
+            if slot.is_overflowing() {
+                any_overflow = true;
+                if slot.phase != BlossomMarqueePhase::SyncBarrier {
+                    all_ready = false;
+                    break;
+                }
+            }
+        }
+        if any_overflow && all_ready {
+            for slot in &mut self.slots {
+                if slot.is_overflowing() {
+                    let dist_dip = slot.text_w + BLOSSOM_MARQUEE_GAP_DIP;
+                    let duration_sec =
+                        ((dist_dip as f64) / (BLOSSOM_MARQUEE_SPEED_DIP_S as f64)).max(1e-6);
+                    slot.offset_dip = 0.0;
+                    slot.phase = BlossomMarqueePhase::Scrolling {
+                        start_sec: now_sec,
+                        duration_sec,
+                        dist_dip,
+                    };
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn slot_state(&self, slot_idx: usize) -> (f32, bool) {
+        self.slots
+            .get(slot_idx)
+            .map(|s| (s.offset_dip, s.is_overflowing()))
+            .unwrap_or((0.0, false))
+    }
+
+    #[inline]
+    pub fn is_scrolling(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| matches!(s.phase, BlossomMarqueePhase::Scrolling { .. }))
+    }
+
+    pub fn next_wake_sec(&self, now_sec: f64) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for slot in &self.slots {
+            if !slot.is_overflowing() {
+                continue;
+            }
+            let cand = match slot.phase {
+                BlossomMarqueePhase::Scrolling { .. } | BlossomMarqueePhase::SyncBarrier => {
+                    Some(0.0)
+                }
+                BlossomMarqueePhase::Waiting { wait_until } => {
+                    Some((wait_until - now_sec).max(0.0) as f32)
+                }
+                BlossomMarqueePhase::Idle => Some(BLOSSOM_MARQUEE_PAUSE_SEC as f32),
+            };
+            if let Some(c) = cand {
+                best = Some(match best {
+                    Some(prev) => prev.min(c),
+                    None => c,
+                });
+            }
+        }
+        best
+    }
+}
+
+/// Exact LyricsBlossom dual-pass capsule `ProgressBar` visual parameters (`0x140167ea0..0x140168134`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlossomProgressVisual {
+    pub height: f32,
+    pub track_alpha: f32,
+    pub fill_alpha: f32,
+}
+
+#[inline]
+pub fn eval_blossom_progress_visual(
+    base_h: f32,
+    spring_scale: f32,
+    opacity: f32,
+) -> BlossomProgressVisual {
+    let s = if spring_scale.is_finite() {
+        spring_scale.clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    let hover_t = (s - 1.0).clamp(0.0, 1.0);
+    let op = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    BlossomProgressVisual {
+        height: base_h.max(1.0) * s,
+        track_alpha: ((50.0 + 50.0 * hover_t) / 255.0) * op,
+        fill_alpha: ((100.0 + 155.0 * hover_t) / 255.0) * op,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1267,5 +1645,165 @@ mod tests {
         let m_unit = eval_blossom_glyph_matrix(100.0, 200.0, 1.0, 50.0, 80.0, 0.0, -5.0, 1.0);
         let py_unit = 80.0 * m_unit.M22 + m_unit.M32;
         assert!((py_unit - 75.0).abs() < 1e-4, "py_unit={py_unit}");
+    }
+
+    #[test]
+    fn base_glow_default_off_and_cache_bits_change() {
+        let def = BlossomMotionConfig::default();
+        assert!(!def.base_glow);
+        let on = BlossomMotionConfig {
+            base_glow: true,
+            ..def
+        };
+        assert_ne!(def.cache_bits(), on.cache_bits());
+    }
+
+    #[test]
+    fn silky_blossom_wave_immediate_char0_and_emphasis_glow_hold() {
+        let cfg = BlossomMotionConfig::default();
+        let lift_dp = cfg.lift_dp();
+
+        // Exact LyricsBlossom normal_lift_spring (m=1, k=14, c=7) yields a silky graduated wave:
+        // gentle takeoff at 0.15s, mid-flight rise at 0.45s, smooth cushion settle at 1.10s.
+        let cj_u = unit("微", 10.0, 10.35, false);
+        let mut cj_early = BlossomWordState::from_unit(&cj_u, false);
+        cj_early.fast_forward_to(10.15, cfg);
+        assert!(
+            cj_early.display_lift_dp() > 0.25 && cj_early.display_lift_dp() < lift_dp * 0.35,
+            "cjk early lift={}",
+            cj_early.display_lift_dp()
+        );
+        let mut cj_mid = BlossomWordState::from_unit(&cj_u, false);
+        cj_mid.fast_forward_to(10.45, cfg);
+        assert!(
+            cj_mid.display_lift_dp() > lift_dp * 0.50
+                && cj_mid.display_lift_dp() < lift_dp * 0.85,
+            "cjk mid lift={}",
+            cj_mid.display_lift_dp()
+        );
+        let mut cj_settle = BlossomWordState::from_unit(&cj_u, false);
+        cj_settle.fast_forward_to(11.10, cfg);
+        assert!(
+            cj_settle.display_lift_dp() > lift_dp * 0.92,
+            "cjk settle lift={}",
+            cj_settle.display_lift_dp()
+        );
+
+        // Multi-char EMPH starts lifting char 0 immediately with zero dead delay.
+        let glow_u = unit("Glow", 10.0, 12.2, false);
+        let mut glow_w = BlossomWordState::from_unit(&glow_u, false);
+        glow_w.fast_forward_to(10.10, cfg);
+        assert!(
+            glow_w.chars[0].lift_dp > 0.2,
+            "char0 lift={}",
+            glow_w.chars[0].lift_dp
+        );
+
+        // 7-letter emphasis word holds strong glow all the way to end_sec.
+        let seven_u = unit("Forever", 20.0, 21.6, false);
+        let mut seven_w = BlossomWordState::from_unit(&seven_u, false);
+        seven_w.fast_forward_to(21.6, cfg);
+        assert!(
+            seven_w.glow_intensity > 0.30,
+            "seven glow={}",
+            seven_w.glow_intensity
+        );
+
+        // Split Hangul final syllable reaches >85% of max_glow by end_sec and produces echo.
+        let mut ko_u = unit("히", 35.54, 36.22, false);
+        ko_u.word_dur_sec = 2.05;
+        let mut ko_w = BlossomWordState::from_unit(&ko_u, false);
+        ko_w.fast_forward_to(36.22, cfg);
+        assert!(
+            ko_w.glow_intensity > ko_w.meta.max_glow * 0.85,
+            "ko glow={} max={}",
+            ko_w.glow_intensity,
+            ko_w.meta.max_glow
+        );
+        assert!(ko_w.sample_char_echo(0).is_some());
+    }
+
+    #[test]
+    fn blossom_marquee_geometry_aligns_rest_char_to_column_left() {
+        let col = RectF::new(76.0, 380.0, 280.0, 34.0);
+        let geom = BlossomMarqueeGeometry::from_column(col, 1.0);
+        assert!((geom.left_fade - 15.0).abs() < 1e-4);
+        assert!((geom.right_fade - 15.0).abs() < 1e-4);
+        assert!((geom.container_rect.x - 61.0).abs() < 1e-4);
+        assert!((geom.container_rect.w - 295.0).abs() < 1e-4);
+        assert!((geom.container_rect.x + geom.rest_local_x - col.x).abs() < 1e-4);
+        assert!((geom.avail_width - (col.w - geom.right_fade)).abs() < 1e-4);
+
+        // Near left screen edge, `left_fade` clamps safely without going negative.
+        let edge_col = RectF::new(6.0, 100.0, 200.0, 30.0);
+        let edge = BlossomMarqueeGeometry::from_column(edge_col, 1.0);
+        assert!((edge.left_fade - 6.0).abs() < 1e-4);
+        assert!(edge.container_rect.x >= 0.0);
+        assert!((edge.container_rect.x + edge.rest_local_x - edge_col.x).abs() < 1e-4);
+    }
+
+    #[test]
+    fn blossom_marquee_sync_group_waits_for_both_overflowing_lines() {
+        let mut group = BlossomMarqueeSyncGroup::new();
+        // Title overflows by 60 DIP (loop span = 300 -> 5.0s scroll)
+        // Artist overflows by 180 DIP (loop span = 420 -> 7.0s scroll)
+        group.sync_slot(BlossomMarqueeSyncGroup::TITLE, "Long Title", 260.0, 200.0, 0.0, false);
+        group.sync_slot(BlossomMarqueeSyncGroup::ARTIST, "Longer Artist", 380.0, 200.0, 0.0, false);
+        group.step(0.0, false);
+        assert_eq!(group.slot_state(0), (0.0, true));
+        assert_eq!(group.slot_state(1), (0.0, true));
+        assert!(!group.is_scrolling());
+        assert!((group.next_wake_sec(0.5).unwrap() - 1.5).abs() < 1e-4);
+
+        // Both launch simultaneously once the 2.0s initial pause expires.
+        group.step(2.0, false);
+        assert!(group.is_scrolling());
+        group.step(3.0, false);
+        assert!((group.slot_state(0).0 - 60.0).abs() < 1e-3);
+        assert!((group.slot_state(1).0 - 60.0).abs() < 1e-3);
+
+        // Title completes at 2.0 + 5.0 = 7.0s, enters 2.0s pause -> ready at 9.0s.
+        group.step(7.05, false);
+        assert_eq!(group.slot_state(0).0, 0.0);
+        assert!(group.slot_state(1).0 > 300.0);
+
+        // Artist finishes at 2.0 + 7.0 = 9.0s and starts its 2.0s pause -> ready at 11.0s.
+        // At 9.5s Title MUST wait in SyncBarrier instead of restarting ahead of Artist!
+        group.step(9.5, false);
+        assert_eq!(group.slot_state(0).0, 0.0, "title must hold at SyncBarrier");
+        assert_eq!(group.slot_state(1).0, 0.0, "artist must still be resting");
+
+        // At 11.05s both finish pausing and launch in lockstep on the exact same frame!
+        group.step(11.05, false);
+        assert!(group.is_scrolling());
+        assert_eq!(group.slot_state(0).0, 0.0);
+        assert_eq!(group.slot_state(1).0, 0.0);
+        group.step(11.55, false);
+        assert!((group.slot_state(0).0 - 30.0).abs() < 1e-2);
+        assert!((group.slot_state(1).0 - 30.0).abs() < 1e-2);
+
+        // `reduce_motion` snaps both cleanly to rest.
+        group.step(12.0, true);
+        assert!(!group.is_scrolling());
+        assert_eq!(group.slot_state(0).0, 0.0);
+        assert_eq!(group.slot_state(1).0, 0.0);
+    }
+
+    #[test]
+    fn blossom_progress_visual_matches_idle_and_hover_alphas() {
+        let idle = eval_blossom_progress_visual(7.5, 1.0, 1.0);
+        assert!((idle.height - 7.5).abs() < 1e-4);
+        assert!((idle.track_alpha - (50.0 / 255.0)).abs() < 1e-4);
+        assert!((idle.fill_alpha - (100.0 / 255.0)).abs() < 1e-4);
+
+        let hov = eval_blossom_progress_visual(7.5, 2.0, 1.0);
+        assert!((hov.height - 15.0).abs() < 1e-4);
+        assert!((hov.track_alpha - (100.0 / 255.0)).abs() < 1e-4);
+        assert!((hov.fill_alpha - 1.0).abs() < 1e-4);
+
+        let half = eval_blossom_progress_visual(6.0, 1.5, 0.5);
+        assert!((half.height - 9.0).abs() < 1e-4);
+        assert!((half.track_alpha - (75.0 / 255.0) * 0.5).abs() < 1e-4);
+        assert!((half.fill_alpha - (177.5 / 255.0) * 0.5).abs() < 1e-4);
     }
 }

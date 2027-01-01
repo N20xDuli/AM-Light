@@ -2949,6 +2949,18 @@ impl AppUi {
                         }
                     }
                 }
+                AsyncMsg::ResolvedArtistNavFailed { backend, name } => {
+                    if backend == self.settings.playback_backend {
+                        let target = format!("resolving:{name}");
+                        if matches!(
+                            &self.route,
+                            PageRoute::ContainerDetail { id: cur_id, .. } if cur_id == &target
+                        ) {
+                            self.detail_loading = false;
+                            self.detail_error = Some(format!("未找到艺人“{name}”"));
+                        }
+                    }
+                }
                 AsyncMsg::ResolvedAlbumNav {
                     backend,
                     kind,

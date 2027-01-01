@@ -18,7 +18,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR, D2D1_ALPHA_MODE_IGNORE,
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_BORDER_MODE_HARD,
-    D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_PLUS,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
     D2D_POINT_2U, D2D_RECT_F,
@@ -35,7 +36,7 @@ use windows::Win32::Graphics::DirectComposition::{
 #[cfg(feature = "full-app")]
 use windows::Win32::Graphics::Direct2D::ID2D1Brush;
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D12DAffineTransform, CLSID_D2D1ArithmeticComposite, CLSID_D2D1Border,
+    CLSID_D2D12DAffineTransform, CLSID_D2D1Border,
     CLSID_D2D1ColorMatrix, CLSID_D2D1Crop, CLSID_D2D1DisplacementMap, CLSID_D2D1GaussianBlur,
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device, ID2D1DeviceContext,
     ID2D1Effect, ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1ImageBrush,
@@ -43,10 +44,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush, D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE,
     D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_ARITHMETICCOMPOSITE_PROP_CLAMP_OUTPUT, D2D1_ARITHMETICCOMPOSITE_PROP_COEFFICIENTS,
     D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BORDER_EDGE_MODE_CLAMP,
-    D2D1_BORDER_EDGE_MODE_WRAP, D2D1_BORDER_PROP_EDGE_MODE_X, D2D1_BORDER_PROP_EDGE_MODE_Y,
+    D2D1_BORDER_PROP_EDGE_MODE_X, D2D1_BORDER_PROP_EDGE_MODE_Y,
     D2D1_BUFFER_PRECISION_16BPC_FLOAT, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND,
     D2D1_CHANNEL_SELECTOR_G,
     D2D1_CHANNEL_SELECTOR_R, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
@@ -63,10 +63,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
-    D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE_BLOB, D2D1_PROPERTY_TYPE_BOOL,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_ADD, D2D1_PRIMITIVE_BLEND_COPY,
+    D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE_BLOB,
     D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_3X2,
-    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_ALIASED,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -446,6 +447,10 @@ pub struct D2DRenderer {
     lyrics_ssaa_size: (u32, u32),
     lyrics_ssaa_active: bool,
     lyrics_ssaa_factor: f32,
+    lyrics_plus_bmp: Option<ID2D1Bitmap1>,
+    lyrics_plus_size: (u32, u32),
+    lyrics_plus_dpi: f32,
+    lyrics_plus_active: bool,
     #[cfg(feature = "full-app")]
     platform_icon_kugou_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
     #[cfg(feature = "full-app")]
@@ -482,16 +487,9 @@ pub struct D2DRenderer {
     pub glow_inner_alpha_effect: Option<ID2D1Effect>,
     pub mesh_blur_effect: Option<ID2D1Effect>,
     mesh_vibrancy_effect: Option<ID2D1Effect>,
-    mesh_upscale_effect: Option<ID2D1Effect>,
-    mesh_dither_border_effect: Option<ID2D1Effect>,
-    mesh_dither_composite_effect: Option<ID2D1Effect>,
-    mesh_dither_bmp: Option<ID2D1Bitmap1>,
-    mesh_dither_bound: Cell<bool>,
     supports_fp16_effects: bool,
-    lyrics_aurora_pipeline: LyricsAuroraPipeline,
     visual_render_tier: VisualRenderTier,
     aurora_opt: aurora_and_media::AuroraOptState,
-    mesh_feather_brush: Option<ID2D1RadialGradientBrush>,
     mesh_feather_brush_legacy: Option<ID2D1RadialGradientBrush>,
     cherenkov_brush: Option<ID2D1RadialGradientBrush>,
     glass_caustic_brush: Option<ID2D1RadialGradientBrush>,
@@ -630,9 +628,10 @@ pub struct D2DRenderer {
     /// Keeps the lyrics background as it was painted last: inside a layer the target must not change.
     pub hold_lyrics_backdrop: bool,
     mesh_last_art_stem: String,
+    mesh_art_missing_since: Option<std::time::Instant>,
+    mesh_has_seeded_cover: bool,
+    mesh_last_fallback_pal: Option<[Color; 4]>,
     mesh_cover_fade: aurora_and_media::MeshCoverFade,
-    mesh_last_free_blur: bool,
-    mesh_last_pipeline: LyricsAuroraPipeline,
     mesh_aurora_bake_seq: u64,
     fade_mask_key: Option<(i32, i32, i32, i32, i32, i32)>,
     fade_mask_brush: Option<ID2D1LinearGradientBrush>,
@@ -641,6 +640,7 @@ pub struct D2DRenderer {
     marquee_mask_key: Option<(i32, i32, i32, i32, i32, u32, bool)>,
     marquee_mask_brush: Option<ID2D1LinearGradientBrush>,
     marquee_shadow_brush: Option<ID2D1LinearGradientBrush>,
+    blossom_marquee_brushes: [Option<((i32, i32, i32, i32, i32, u32), ID2D1LinearGradientBrush)>; 2],
     // Cached GPU resources for frosted sidebar ambient right-content reflection (zero per-frame allocs!)
     sidebar_reflect_crop_effect: Option<ID2D1Effect>,
     sidebar_reflect_down_effect: Option<ID2D1Effect>,
@@ -1058,6 +1058,10 @@ impl Drop for D2DRenderer {
         self.text_width_cache.clear();
         self.marquee_mask_brush = None;
         self.marquee_shadow_brush = None;
+        self.blossom_marquee_brushes = [None, None];
+        self.lyrics_plus_bmp = None;
+        self.lyrics_plus_size = (0, 0);
+        self.lyrics_plus_active = false;
         self.sidebar_reflect_mask_brush = None;
         self.sidebar_reflect_cap_bmp = None;
         self.sidebar_reflect_down_bmp = None;

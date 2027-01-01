@@ -95,7 +95,7 @@ fn public_reexport_surface_contract_compiles() {
     use am_light_lib::backends::{PlaybackBackend, RepeatMode};
     use am_light_lib::d2d_renderer::{
         ArtworkSizeTier, D2DRenderer, DirtyFramePlan, DirtyRectPx, GlassBtnVariant,
-        LyricsAuroraPipeline, LyricsFontStyle, LyricsFontWeightPreset, LyricsLatinLetterSpacing,
+        LyricsBackdropConfig, LyricsFontStyle, LyricsFontWeightPreset, LyricsLatinLetterSpacing,
         RenderFrameStats, SfIcon, TextAlign,
     };
 
@@ -137,7 +137,7 @@ fn public_reexport_surface_contract_compiles() {
         std::mem::size_of::<DirtyFramePlan>(),
         std::mem::size_of::<DirtyRectPx>(),
         std::mem::size_of::<GlassBtnVariant>(),
-        std::mem::size_of::<LyricsAuroraPipeline>(),
+        std::mem::size_of::<LyricsBackdropConfig>(),
         std::mem::size_of::<LyricsFontStyle>(),
         std::mem::size_of::<LyricsFontWeightPreset>(),
         std::mem::size_of::<LyricsLatinLetterSpacing>(),

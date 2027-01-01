@@ -21,7 +21,7 @@ use crate::bilibili_api;
 use crate::custom_bg::{self, CustomBgConfig, CustomBgMediaKind, CustomBgMode};
 use crate::d2d_renderer::{
     self, D2DRenderer, DerivedAlbumBackdrop, DirtyFramePlan, GlassBtnVariant,
-    LyricsAuroraPipeline, LyricsBackdropStyle, LyricsLatinLetterSpacing, SfIcon, TextAlign, UiSurfaceStyle,
+    BackdropStageView, LyricsBackdropConfig, LyricsBackdropStyle, LyricsLatinLetterSpacing, SfIcon, TextAlign, UiSurfaceStyle,
     BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM, BACKDROP_DIRTY_TOP,
 };
 use crate::liquid_glass_gpu::{GlassUserTint, LiquidGlassStyle, LiquidGlassTuning};
@@ -981,6 +981,8 @@ pub struct AppUi {
     pub queue_scroll_vel_y: f32,
     pub queue_max_scroll_y: f32,
     pub play_next_queue: std::collections::VecDeque<AgentTrackInput>,
+    /// Source playlist of the current queue `(backend, id, title, kind)` for「前往播放列表」.
+    pub playing_source_playlist: Option<(PlaybackBackend, String, String, String)>,
     #[cfg(test)]
     test_base_queue: Option<Vec<AgentTrackInput>>,
     #[cfg(test)]

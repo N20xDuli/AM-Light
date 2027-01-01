@@ -788,13 +788,16 @@ fn lyrics_white_and_dark_border_covers_stay_comfortable_without_flash() {
         // Once for the start of the blend from the cover before, once for its end.
         for wait_ms in [500, 0] {
             r.begin_draw(Color::rgb(8, 8, 12));
-            let drew = r.draw_lyrics_artwork_mesh_bg(
+            let drew = r.draw_lyrics_blossom_backdrop(
                 RectF::new(0.0, 0.0, 640.0, 360.0),
                 Some(key),
-                0.25,
-                0.85,
-                &pal,
                 true,
+                true,
+                1.0 / 60.0,
+                [0.85, 0.45, 0.25],
+                &pal,
+                &LyricsBackdropConfig::default(),
+                false,
             );
             assert!(drew, "mesh bg should render for {key}");
             r.end_window_draw_and_present(0.0, false, 0);

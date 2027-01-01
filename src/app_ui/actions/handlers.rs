@@ -300,6 +300,29 @@ impl AppUi {
         }
     }
 
+    pub(in crate::app_ui) fn is_playlist_nav_source(kind: &str) -> bool {
+        kind.contains("playlist")
+            || matches!(
+                kind,
+                "ne-daily"
+                    | "qq-liked"
+                    | "qq-toplist"
+                    | "kg-rank"
+                    | "kg-daily"
+                    | "sp-liked"
+                    | "bili-fav"
+                    | "bili-season"
+                    | "bili-series"
+                    | "bili-channel"
+                    | "bili-toview"
+                    | "bili-hires"
+                    | "local-folder"
+                    | "webdav-folder"
+                    | "subsonic-playlist"
+                    | "am-virtual-playlist"
+            )
+    }
+
     pub(in crate::app_ui) fn handle_action_play_container(&mut self, kind: String, id: String, shuffle: bool) {
         if kind == "artists"
             || kind == "library-artists"
@@ -315,6 +338,47 @@ impl AppUi {
                 title_hint: String::new(),
             });
             return;
+        }
+        if Self::is_playlist_nav_source(&kind) {
+            let title = self
+                .detail_data
+                .as_ref()
+                .filter(|d| d.id == id && d.kind == kind)
+                .map(|d| d.title.clone())
+                .or_else(|| {
+                    self.sidebar_playlists
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.title.clone())
+                })
+                .or_else(|| {
+                    self.am_virtual_playlists
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.name.clone())
+                })
+                .unwrap_or_default();
+            let be = if kind.starts_with("ne-") {
+                PlaybackBackend::NetEase
+            } else if kind.starts_with("qq-") {
+                PlaybackBackend::QQMusic
+            } else if kind.starts_with("kg-") {
+                PlaybackBackend::KuGou
+            } else if kind.starts_with("bili-") {
+                PlaybackBackend::Bilibili
+            } else if kind.starts_with("sp-") {
+                PlaybackBackend::Spotify
+            } else if kind.starts_with("local-")
+                || kind.starts_with("webdav-")
+                || kind.starts_with("subsonic-")
+            {
+                PlaybackBackend::Local
+            } else {
+                self.settings.playback_backend
+            };
+            self.playing_source_playlist = Some((be, id.clone(), title, kind.clone()));
+        } else {
+            self.playing_source_playlist = None;
         }
         // Pure local virtual playlist or hybrid Apple Music playlist with pending entries:
         // play via the unified mixed-source hybrid queue so zero tracks are dropped!
@@ -1866,6 +1930,14 @@ impl AppUi {
             .map(|rest| rest.split(':').next().unwrap_or("").to_string())
             .filter(|bv| bv.starts_with("BV") || bv.starts_with("bv"));
         let smtc_album_matches = self.smtc.album.trim().eq_ignore_ascii_case(&clean_alb);
+        let current_kg_track_id = if smtc_album_matches {
+            self.smtc
+                .adam_id
+                .clone()
+                .filter(|id| id.starts_with("kg:"))
+        } else {
+            None
+        };
         let sp_tok = self.settings.spotify_token.trim().to_string();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
@@ -1881,11 +1953,14 @@ impl AppUi {
                         .await
                         .map(|(id, nm)| ("qq-album".to_string(), id, nm))
                 }
-                PlaybackBackend::KuGou => kugou_api::search_catalog(&clean_alb, kg_ck.as_deref())
-                    .await
-                    .ok()
-                    .and_then(|sr| sr.albums.into_iter().next())
-                    .map(|a| (a.kind, a.id, a.title)),
+                PlaybackBackend::KuGou => kugou_api::resolve_album_by_name(
+                    &clean_alb,
+                    &artist_name,
+                    current_kg_track_id.as_deref(),
+                    kg_ck.as_deref(),
+                )
+                .await
+                .map(|(id, nm)| ("kg-album".to_string(), id, nm)),
                 PlaybackBackend::Local => local_media::search_library(&local_sources, &clean_alb)
                     .await
                     .ok()

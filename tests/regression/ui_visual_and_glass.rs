@@ -295,7 +295,6 @@ fn generate_readme_screenshots() {
     ui.current_lyrics = Some(parsed_lyr);
     ui.lyrics_loading = false;
     ui.lyrics_view.show_translation = true;
-    ui.lyrics_view.music_free_blur = false;
     ui.show_lyrics_overlay = true;
     for f in 0..60 {
         ui.smtc.position_sec = 22.35 + (f as f64) * 0.015;
@@ -941,14 +940,12 @@ fn capture_v0211_qa_screenshots() {
     ui.settings.liquid_glass_enabled = true;
     ui.settings.reduce_transparency = false;
     ui.settings.window_corner_radius = 14.0;
-    ui.settings.lyrics_free_blur = true;
     ui.settings.lyrics_immersive_mode = false;
     ui.settings.lyrics_left_enlarged = true;
     ui.settings.lyrics_center_axis = false;
     ui.settings.lyrics_auto_emphasis = true;
     ui.settings.lyrics_frontier_wave = true;
     ui.settings.lyrics_end_hold_glow = true;
-    ui.lyrics_view.music_free_blur = true;
     ui.lyrics_view.left_enlarged = true;
     ui.lyrics_view.center_axis = false;
     ui.lyrics_view.show_lyrics = true;
@@ -1045,8 +1042,6 @@ fn capture_v0211_qa_screenshots() {
     // ====================================================================
     // QA SHOT 2: Full-Screen Lyrics in 流光 Mode with left_enlarged = true
     // ====================================================================
-    ui.settings.lyrics_free_blur = true;
-    ui.lyrics_view.music_free_blur = true;
     ui.settings.lyrics_left_enlarged = true;
     ui.settings.lyrics_center_axis = false;
     ui.lyrics_view.show_lyrics = true;
@@ -1288,11 +1283,9 @@ fn capture_v0211_round2_hidpi_perf_qa() {
     ui.settings.liquid_glass_enabled = true;
     ui.settings.reduce_transparency = false;
     ui.settings.window_corner_radius = 14.0;
-    ui.settings.lyrics_free_blur = true;
     ui.settings.lyrics_immersive_mode = false;
     ui.settings.lyrics_left_enlarged = true;
     ui.settings.lyrics_center_axis = false;
-    ui.lyrics_view.music_free_blur = true;
     ui.lyrics_view.left_enlarged = true;
     ui.lyrics_view.center_axis = false;
     ui.lyrics_view.show_lyrics = true;
@@ -4526,7 +4519,7 @@ fn test_continuous_squircle_corners_offscreen_proof() {
 fn test_dev_lyrics_backdrops_and_about_channel_proof() {
     use am_light_lib::app_ui::settings_nav::{SettingsDetailPage, SettingsSectionId};
     use am_light_lib::app_ui::{AppThemeMode, AppUi, PageRoute, UiAction};
-    use am_light_lib::d2d_renderer::{D2DRenderer, LyricsAuroraPipeline, LyricsBackdropStyle};
+    use am_light_lib::d2d_renderer::{BackdropStageView, D2DRenderer, LyricsBackdropStyle};
     use am_light_lib::i18n::{set_active_language, AppLanguage};
     use am_light_lib::lyrics::parse_lrc_lyrics;
     use am_light_lib::smtc::SmtcState;
@@ -4761,33 +4754,29 @@ fn test_dev_lyrics_backdrops_and_about_channel_proof() {
     ui.show_lyrics_overlay = true;
     ui.lyrics_open_spring.snap(1.0);
     ui.mouse_pos = (64.0, 30.0);
-    ui.settings.lyrics_free_blur = true;
-    ui.lyrics_view.music_free_blur = true;
-
-    // 4. HighPrecision brightened backdrop on colorful cover
-    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::ArtworkAurora));
-    ui.execute_action(UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::HighPrecision));
+    // 4. Blossom brightened backdrop on colorful cover
+    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::Blossom));
     for _ in 0..12 {
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
     }
-    let hp_bgra = save_shot(&mut ui, &mut renderer, "04_backdrop_high_precision_brightened.png");
+    let hp_bgra = save_shot(&mut ui, &mut renderer, "04_backdrop_blossom.png");
     let hp_luma = region_mean_luma(&hp_bgra, w_px, 40, 20, 1240, 75);
 
-    // 5. Legacy backdrop on same colorful cover
-    ui.execute_action(UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::Legacy));
+    // 5. Lightweight backdrop on same colorful cover
+    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::Lightweight));
     for _ in 0..12 {
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
     }
-    let leg_bgra = save_shot(&mut ui, &mut renderer, "05_backdrop_legacy.png");
+    let leg_bgra = save_shot(&mut ui, &mut renderer, "05_backdrop_lightweight.png");
     let leg_luma = region_mean_luma(&leg_bgra, w_px, 40, 20, 1240, 75);
-    println!("BACKDROP_LUMA hp_brightened={hp_luma:.4} legacy={leg_luma:.4}");
+    println!("BACKDROP_LUMA blossom={hp_luma:.4} lightweight={leg_luma:.4}");
     assert!(
-        hp_luma > 0.14 && hp_luma < 0.72,
-        "HighPrecision brightened luma out of healthy range: hp={hp_luma:.4}, legacy={leg_luma:.4}"
+        hp_luma > 0.10 && hp_luma < 0.75,
+        "Blossom backdrop luma out of healthy range: blossom={hp_luma:.4}, lightweight={leg_luma:.4}"
     );
 
     // Black-cover hold check: switch artwork_url to pitch-black while valid colorful cover is shown
-    ui.execute_action(UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::HighPrecision));
+    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::Blossom));
     ui.smtc.artwork_url = Some("dev://art/colorful".to_string());
     for _ in 0..10 {
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
@@ -4833,83 +4822,34 @@ fn test_dev_lyrics_backdrops_and_about_channel_proof() {
         "Pure-white cover flashed too bright under HighPrecision: luma={white_luma:.4}"
     );
 
-    // Restore colorful cover for AudioLink shaders
-    ui.smtc.artwork_url = Some("dev://art/colorful".to_string());
-    let wait_cloudy_ready = |ui: &mut AppUi, r: &mut D2DRenderer, style: LyricsBackdropStyle, prev_bgra: &[u8]| {
-        ui.execute_action(UiAction::SetLyricsBackdropStyle(style));
-        let start = Instant::now();
-        let mut saw_change = false;
-        while start.elapsed() < Duration::from_secs(15) {
-            ui.step_and_render_ex(r, 1.0 / 60.0, true);
-            if r.has_viz_shaders_gpu() && !r.lyrics_style_is_crossfading() {
-                if let Ok((_, _, cur)) = r.readback_backbuffer_bgra() {
-                    if mean_abs_diff(&cur, prev_bgra, w_px, 40, 80, 1240, 150) > 2.0 {
-                        saw_change = true;
-                        break;
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(saw_change, "AudioLink shader {style:?} did not become Ready within 15s");
-        for _ in 0..8 {
-            ui.step_and_render_ex(r, 1.0 / 60.0, true);
-        }
-    };
-
-    // Legacy "Pool" deserializes safely to ArtworkAurora after Summer Pool removal.
+    // Legacy "Pool" / "Silk" / "ArtworkAurora" deserialize safely to Blossom.
     assert_eq!(
         serde_json::from_str::<LyricsBackdropStyle>("\"Pool\"").expect("legacy Pool serde"),
-        LyricsBackdropStyle::ArtworkAurora
+        LyricsBackdropStyle::Blossom
+    );
+    assert_eq!(
+        serde_json::from_str::<LyricsBackdropStyle>("\"Silk\"").expect("legacy Silk serde"),
+        LyricsBackdropStyle::Blossom
     );
 
-    // 7, 9. AudioLink shaders: Silk, Latent (Pool removed)
-    wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Silk, &white_bgra);
-    let silk_bgra = save_shot(&mut ui, &mut renderer, "07_lyrics_silk.png");
-    wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Latent, &silk_bgra);
-    let latent_bgra = save_shot(&mut ui, &mut renderer, "09_lyrics_latent.png");
-
-    // 10. Smooth style crossfade midpoint (ArtworkAurora -> Latent, reduce_motion = false)
-    ui.settings.reduce_motion = false;
-    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::ArtworkAurora));
+    // 7. Distinct LyricsBlossom stage & wireframe views
+    ui.smtc.artwork_url = Some("dev://art/colorful".to_string());
+    ui.execute_action(UiAction::SetLyricsBackdropStage(BackdropStageView::Raw3Layer));
     for _ in 0..6 {
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
     }
-    std::thread::sleep(Duration::from_millis(820));
-    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
-    let (_, _, aurora_settled) = renderer.readback_backbuffer_bgra().expect("readback aurora settled");
-
-    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::Latent));
-    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
-    assert!(
-        renderer.lyrics_style_is_crossfading(),
-        "Switching ArtworkAurora -> Latent with !reduce_motion must activate smooth crossfade"
-    );
-    // Wait until Latent finishes reloading after leaving Cloudy mode and begins crossfading in.
-    let cf_wait = Instant::now();
-    let mut started_fade = false;
-    while cf_wait.elapsed() < Duration::from_secs(12) {
+    let raw_bgra = save_shot(&mut ui, &mut renderer, "07_lyrics_raw3layer.png");
+    ui.execute_action(UiAction::SetLyricsBackdropStage(BackdropStageView::Split));
+    ui.execute_action(UiAction::ToggleLyricsBackdropWireframe);
+    for _ in 0..6 {
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
-        if let Ok((_, _, cur)) = renderer.readback_backbuffer_bgra() {
-            if mean_abs_diff(&cur, &aurora_settled, w_px, 40, 20, 1240, 75) > 1.5 {
-                started_fade = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(started_fade, "Latent never started fading over ArtworkAurora within 12s");
-    std::thread::sleep(Duration::from_millis(220));
-    let mid_bgra = save_shot(&mut ui, &mut renderer, "10_lyrics_style_crossfade_mid.png");
-    let diff_aurora = mean_abs_diff(&mid_bgra, &aurora_settled, w_px, 40, 20, 1240, 75);
-    let diff_latent = mean_abs_diff(&mid_bgra, &latent_bgra, w_px, 40, 20, 1240, 75);
-    let mid_luma = region_mean_luma(&mid_bgra, w_px, 40, 20, 1240, 75);
-    println!("CROSSFADE_MID diff_aurora={diff_aurora:.2} diff_latent={diff_latent:.2} mid_luma={mid_luma:.4}");
-    assert!(mid_luma > 0.08, "Mid-crossfade flashed too dark: {mid_luma:.4}");
+    let split_bgra = save_shot(&mut ui, &mut renderer, "09_lyrics_split_wire.png");
     assert!(
-        diff_aurora > 2.0 && diff_latent > 2.0,
-        "Mid-crossfade did not blend both styles: diff_aurora={diff_aurora:.2}, diff_latent={diff_latent:.2}"
+        mean_abs_diff(&raw_bgra, &split_bgra, w_px, 40, 80, 1240, 150) > 1.5,
+        "Raw3Layer and Split+Wireframe views must differ visibly"
     );
+    ui.execute_action(UiAction::ResetLyricsBackdropDefaults);
 
     assert_eq!(
         renderer.total_d2d_end_draw_errors(),

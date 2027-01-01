@@ -1121,43 +1121,19 @@ impl LyricsAntialiasingMode {
     }
 }
 
-/// Selectable Lyrics aurora background rendering pipeline.
-/// - `HighPrecision`: Optimized `384x384` FP16 offscreen + `BALANCED` blur + `LINEAR` FP16 upscale + 1:1 TPDF dithering (eliminates dark gradient banding).
-/// - `Legacy`: Low-overhead `320x320` 8-bit BGRA8 + 8BPC `BALANCED` blur + single `DrawBitmap(LINEAR)` (zero per-frame effect chain, recommended for older/integrated GPUs).
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
-pub enum LyricsAuroraPipeline {
-    #[default]
-    HighPrecision,
-    Legacy,
-}
-
-impl LyricsAuroraPipeline {
-    #[inline]
-    pub const fn all() -> [Self; 2] {
-        [Self::HighPrecision, Self::Legacy]
-    }
-
-    #[inline]
-    pub const fn toggle(self) -> Self {
-        match self {
-            Self::HighPrecision => Self::Legacy,
-            Self::Legacy => Self::HighPrecision,
-        }
-    }
-}
+pub use crate::lyrics_backdrop_gpu::{
+    BackdropStageView, CoverScrimStats, LyricsBackdropConfig,
+};
 
 /// Selectable Lyrics page backdrop style.
-/// - `ArtworkAurora`: Rotating album-artwork flowing aurora ("封面流光", default).
-/// - `Silk`: AudioLink Cloudy Silk domain-warped folds ("丝绸流光").
-/// - `Pool`: AudioLink Cloudy Summer Pool Voronoi caustics + ripples ("夏日波纹").
-/// - `Latent`: AudioLink Folia x Cloudy 6-color swirled mesh + ordered dither ("隐现像素").
+/// - `Blossom`: LyricsBlossom 4-stage native D3D11 + HLSL dynamic backdrop ("封面流光", default).
+/// - `Lightweight`: Legacy low-overhead `320x320` 8-bit BGRA8 D2D mesh ("轻量背景").
+/// - `Latent`: AudioLink Folia x Cloudy 6-color swirled mesh + ordered dither ("像素矩阵").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum LyricsBackdropStyle {
     #[default]
-    ArtworkAurora,
-    Silk,
+    Blossom,
+    Lightweight,
     Latent,
 }
 
@@ -1168,41 +1144,39 @@ impl<'de> serde::Deserialize<'de> for LyricsBackdropStyle {
     {
         let raw = String::deserialize(deserializer)?;
         Ok(match raw.as_str() {
-            "ArtworkAurora" => Self::ArtworkAurora,
-            "Silk" => Self::Silk,
+            "Blossom" | "ArtworkAurora" => Self::Blossom,
+            "Lightweight" | "Legacy" => Self::Lightweight,
             "Latent" => Self::Latent,
-            // Legacy removed values such as `"Pool"` fall back cleanly to ArtworkAurora.
-            _ => Self::ArtworkAurora,
+            _ => Self::Blossom,
         })
     }
 }
 
 impl LyricsBackdropStyle {
-    pub const ALL: [Self; 3] = [Self::ArtworkAurora, Self::Silk, Self::Latent];
+    pub const ALL: [Self; 3] = [Self::Blossom, Self::Lightweight, Self::Latent];
 
     #[inline]
     pub const fn next(self) -> Self {
         match self {
-            Self::ArtworkAurora => Self::Silk,
-            Self::Silk => Self::Latent,
-            Self::Latent => Self::ArtworkAurora,
+            Self::Blossom => Self::Latent,
+            Self::Latent => Self::Lightweight,
+            Self::Lightweight => Self::Blossom,
         }
     }
 
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::ArtworkAurora => "封面流光",
-            Self::Silk => "丝绸流光",
-            Self::Latent => "隐现像素",
+            Self::Blossom => "封面流光",
+            Self::Lightweight => "轻量背景",
+            Self::Latent => "像素矩阵",
         }
     }
 
     #[inline]
     pub const fn cloudy_preset(self) -> Option<crate::viz_shaders_gpu::CloudyBackdropPreset> {
         match self {
-            Self::ArtworkAurora => None,
-            Self::Silk => Some(crate::viz_shaders_gpu::CloudyBackdropPreset::Silk),
+            Self::Blossom | Self::Lightweight => None,
             Self::Latent => Some(crate::viz_shaders_gpu::CloudyBackdropPreset::Latent),
         }
     }
@@ -1817,9 +1791,10 @@ pub struct CachedArtwork {
     /// Cached `width.max(height)` decoded dimension used for resolution-upgrade checks and no-downgrade guards.
     pub decoded_max_dim: u32,
     pub palette: [Color; 4],
-    /// `(mean_luma, p90_luma)` sampled from the raw cover pixels (`0.0..=1.0`) so white or
-    /// bright-centered covers can pull down lyrics background exposure without dimming dark art.
+    /// `(mean_luma, p90_luma)` sampled from the raw cover pixels (`0.0..=1.0`).
     pub luma_stats: (f32, f32),
+    /// Exact 6-metric Rec.709 adaptive black-scrim stats for the LyricsBlossom backdrop.
+    pub scrim_stats: CoverScrimStats,
     /// `Some(Instant)` ONLY when this artwork stem was seen for the very first time (smooth 180ms fade-in);
     /// `None` when upgraded or already cached so re-renders NEVER flash black!
     pub fade_in_start: Option<std::time::Instant>,

@@ -1174,6 +1174,8 @@ pub struct AppSettings {
     #[serde(default = "default_lyrics_blossom_glow_boost")]
     pub lyrics_blossom_glow_boost: f32,
     #[serde(default)]
+    pub lyrics_blossom_base_glow: bool,
+    #[serde(default)]
     pub lyrics_blossom_echo_mode: crate::lyrics_blossom::BlossomEchoMode,
     /// Marks migration to New Lyrics default-on + echo off (false when loading pre-v2 JSON).
     #[serde(default)]
@@ -1208,13 +1210,13 @@ pub struct AppSettings {
     #[serde(default)]
     pub animate_despite_windows: bool,
     pub reduce_transparency: bool,
-    pub lyrics_free_blur: bool,
     #[serde(default)]
     pub lyrics_backdrop_style: d2d_renderer::LyricsBackdropStyle,
-    #[serde(default = "default_true")]
-    pub lyrics_audiolink_enabled: bool,
     #[serde(default)]
-    pub lyrics_aurora_pipeline: LyricsAuroraPipeline,
+    pub lyrics_backdrop: crate::lyrics_backdrop_gpu::LyricsBackdropConfig,
+    /// Last non-lightweight backdrop style so toggling「轻量背景」off restores Blossom or Latent.
+    #[serde(skip)]
+    pub lyrics_backdrop_prev_rich_style: d2d_renderer::LyricsBackdropStyle,
     /// Master switch for antialiasing on the expanded Lyrics page (default `true`).
     #[serde(default = "default_true")]
     pub lyrics_antialiasing_enabled: bool,
@@ -1719,6 +1721,7 @@ impl Default for AppSettings {
             lyrics_blossom_lift_level: default_lyrics_blossom_lift_level(),
             lyrics_blossom_emphasis_version: crate::lyrics_blossom::BlossomEmphasisVersion::V1,
             lyrics_blossom_glow_boost: default_lyrics_blossom_glow_boost(),
+            lyrics_blossom_base_glow: false,
             lyrics_blossom_echo_mode: crate::lyrics_blossom::BlossomEchoMode::Off,
             lyrics_motion_v2_migrated: true,
             lyrics_frontier_wave: true,
@@ -1736,10 +1739,9 @@ impl Default for AppSettings {
             reduce_motion_from_windows: false,
             animate_despite_windows: false,
             reduce_transparency: false,
-            lyrics_free_blur: false,
-            lyrics_backdrop_style: d2d_renderer::LyricsBackdropStyle::ArtworkAurora,
-            lyrics_audiolink_enabled: true,
-            lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
+            lyrics_backdrop_style: d2d_renderer::LyricsBackdropStyle::Blossom,
+            lyrics_backdrop: crate::lyrics_backdrop_gpu::LyricsBackdropConfig::default(),
+            lyrics_backdrop_prev_rich_style: d2d_renderer::LyricsBackdropStyle::Blossom,
             lyrics_antialiasing_enabled: true,
             lyrics_antialiasing_mode: d2d_renderer::LyricsAntialiasingMode::Balanced,
             visual_render_tier: d2d_renderer::VisualRenderTier::Eco,
@@ -2092,6 +2094,7 @@ impl AppSettings {
                 .min(crate::lyrics_blossom::BLOSSOM_LIFT_LEVEL_MAX),
             emphasis_version: self.lyrics_blossom_emphasis_version,
             glow_boost: crate::lyrics_blossom::clamp_glow_boost(self.lyrics_blossom_glow_boost),
+            base_glow: self.lyrics_blossom_base_glow,
             echo_mode: self.lyrics_blossom_echo_mode,
         }
     }
@@ -2375,8 +2378,9 @@ impl AppSettings {
         let mut had_legacy_user_token = false;
         for p in paths {
             if let Ok(raw) = fs::read(p) {
-                if serde_json::from_slice::<serde_json::Value>(&raw)
-                    .ok()
+                let raw_val = serde_json::from_slice::<serde_json::Value>(&raw).ok();
+                if raw_val
+                    .as_ref()
                     .and_then(|v| v.as_object().map(|o| o.contains_key("user_token")))
                     .unwrap_or(false)
                 {
@@ -2387,6 +2391,35 @@ impl AppSettings {
                     Self::keep_corrupt_copy(p, &raw);
                 }
                 if let Some(mut s) = parsed {
+                    if let Some(obj) = raw_val.as_ref().and_then(|v| v.as_object()) {
+                        let legacy_pipe = obj
+                            .get("lyrics_aurora_pipeline")
+                            .and_then(|v| v.as_str());
+                        let raw_style = obj
+                            .get("lyrics_backdrop_style")
+                            .and_then(|v| v.as_str());
+                        if legacy_pipe == Some("Legacy")
+                            && matches!(raw_style, None | Some("ArtworkAurora"))
+                        {
+                            s.lyrics_backdrop_style =
+                                d2d_renderer::LyricsBackdropStyle::Lightweight;
+                        }
+                        if obj
+                            .get("lyrics_audiolink_enabled")
+                            .and_then(|v| v.as_bool())
+                            == Some(false)
+                            && !obj.contains_key("lyrics_backdrop")
+                        {
+                            s.lyrics_backdrop.audio_reactivity = false;
+                        }
+                    }
+                    s.lyrics_backdrop = s.lyrics_backdrop.clamped();
+                    s.lyrics_backdrop_prev_rich_style = match s.lyrics_backdrop_style {
+                        d2d_renderer::LyricsBackdropStyle::Lightweight => {
+                            d2d_renderer::LyricsBackdropStyle::Blossom
+                        }
+                        other => other,
+                    };
                     s.user_token = am_api::normalize_user_token(&s.user_token);
                     s.perf_policy.sanitize();
                     if !s.netease_cookie.trim().is_empty() {
@@ -2627,6 +2660,13 @@ impl AppSettings {
         s.frosted_glass_resolution = clamp_frosted_glass_resolution(s.frosted_glass_resolution);
         s.viz_custom_fps = s.viz_custom_fps.clamp(30, 360);
         s.lyrics_custom_fps = s.lyrics_custom_fps.clamp(30, 360);
+        s.lyrics_backdrop = s.lyrics_backdrop.clamped();
+        s.lyrics_backdrop_prev_rich_style = match s.lyrics_backdrop_style {
+            d2d_renderer::LyricsBackdropStyle::Lightweight => {
+                d2d_renderer::LyricsBackdropStyle::Blossom
+            }
+            other => other,
+        };
         s.playback_volume = if s.playback_volume.is_finite() {
             s.playback_volume.clamp(0.0, 1.0)
         } else {
@@ -2719,6 +2759,13 @@ impl AppSettings {
         s.frosted_glass_resolution = clamp_frosted_glass_resolution(s.frosted_glass_resolution);
         s.viz_custom_fps = s.viz_custom_fps.clamp(30, 360);
         s.lyrics_custom_fps = s.lyrics_custom_fps.clamp(30, 360);
+        s.lyrics_backdrop = s.lyrics_backdrop.clamped();
+        s.lyrics_backdrop_prev_rich_style = match s.lyrics_backdrop_style {
+            d2d_renderer::LyricsBackdropStyle::Lightweight => {
+                d2d_renderer::LyricsBackdropStyle::Blossom
+            }
+            other => other,
+        };
         s.playback_volume = if s.playback_volume.is_finite() {
             s.playback_volume.clamp(0.0, 1.0)
         } else {
@@ -2813,6 +2860,14 @@ mod visual_render_tier_settings_tests {
         }"#;
         let parsed: AppSettings =
             serde_json::from_str(legacy_json).expect("legacy settings_v2.json must deserialize");
+        assert_eq!(
+            parsed.lyrics_backdrop,
+            crate::lyrics_backdrop_gpu::LyricsBackdropConfig::default()
+        );
+        assert_eq!(
+            parsed.lyrics_backdrop_style,
+            d2d_renderer::LyricsBackdropStyle::Blossom
+        );
         assert_eq!(parsed.visual_render_tier, crate::VisualRenderTier::Eco);
         assert_eq!(
             AppSettings::default().visual_render_tier,

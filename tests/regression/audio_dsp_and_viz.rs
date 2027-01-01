@@ -1309,14 +1309,14 @@ fn test_backend_clock_immediate_unlock_visualizer_sub_and_non_emph_lyrics() {
     assert!(is_viz_subscribed(), "Visualizer page must subscribe WASAPI");
 
     ui.show_lyrics_overlay = true;
-    ui.settings.lyrics_audiolink_enabled = true;
+    ui.settings.lyrics_backdrop.audio_reactivity = true;
     ui.settings.reduce_motion = false;
     ui.update_viz_subscription();
     assert!(
         is_viz_subscribed(),
         "Lyrics overlay with AudioLink enabled must keep lightweight WASAPI capture"
     );
-    ui.settings.lyrics_audiolink_enabled = false;
+    ui.settings.lyrics_backdrop.audio_reactivity = false;
     ui.update_viz_subscription();
     assert!(
         !is_viz_subscribed(),

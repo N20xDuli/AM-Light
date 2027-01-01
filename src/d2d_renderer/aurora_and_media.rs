@@ -5,18 +5,6 @@ const KUGOU_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/kugou_logo.png"
 #[cfg(feature = "full-app")]
 const NETEASE_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/netease_logo.png");
 
-/// Cache key for the 30 Hz composited (upscaled + dithered) aurora output bitmap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::d2d_renderer) struct AuroraCacheKey {
-    /// Bumped on every write into `lyrics_mesh_out_bmp` (artwork mesh bake or fallback bake).
-    content_gen: u64,
-    dst_w_px: u32,
-    dst_h_px: u32,
-    pipeline: LyricsAuroraPipeline,
-    /// `crop_src` quantized to 1/16 px.
-    crop_q: [i32; 4],
-}
-
 /// Cover that colours the lyrics background.
 #[derive(Clone)]
 struct MeshCover {
@@ -36,7 +24,7 @@ pub(in crate::d2d_renderer) struct MeshCoverFade {
 }
 
 impl MeshCoverFade {
-    const FADE_SEC: f32 = crate::lyrics_backdrop_gpu::CROSSFADE_SEC;
+    const FADE_SEC: f32 = 0.30;
     /// How long the old cover keeps colouring the background while the new one loads.
     const HOLD_SEC: f32 = 12.0;
 
@@ -54,7 +42,7 @@ pub(crate) fn is_cover_luma_near_black(luma_stats: (f32, f32)) -> bool {
 }
 
 /// Reusable snapshot of the previously rendered lyrics backdrop for smooth crossfades across
-/// `LyricsBackdropStyle`, `LyricsAuroraPipeline`, `free_blur`, and `fallback -> cover` changes.
+/// `LyricsBackdropStyle` and `fallback -> cover` changes.
 #[derive(Default)]
 pub(in crate::d2d_renderer) struct LyricsBackdropTransition {
     pub(in crate::d2d_renderer) prev_bmp: Option<ID2D1Bitmap1>,
@@ -62,7 +50,7 @@ pub(in crate::d2d_renderer) struct LyricsBackdropTransition {
     pub(in crate::d2d_renderer) prev_h: u32,
     pub(in crate::d2d_renderer) started: Option<std::time::Instant>,
     pub(in crate::d2d_renderer) waiting_ready: bool,
-    pub(in crate::d2d_renderer) last_sig: Option<(LyricsBackdropStyle, LyricsAuroraPipeline, bool, bool)>,
+    pub(in crate::d2d_renderer) last_sig: Option<(LyricsBackdropStyle, bool)>,
 }
 
 impl LyricsBackdropTransition {
@@ -157,43 +145,16 @@ fn compute_artwork_luma_stats(bgra: &[u8], w: u32, h: u32) -> (f32, f32) {
     (mean, samples[p90_idx].clamp(0.0, 1.0))
 }
 
-/// Physical-pixel `B8G8R8A8_UNORM` cache surface holding the exact D2D FP16 upscaled + TPDF
-/// dithered aurora frame between 30 Hz bakes.
-struct AuroraOutputCache {
-    bmp: ID2D1Bitmap1,
-    w: u32,
-    h: u32,
-}
-
-/// Encapsulated lossless 30 Hz output cache owned by the aurora/lyrics rendering subsystem.
-/// Decoupled from `VisualRenderTier` so lyrics aurora and active glow always render at full v0.3.0
-/// fidelity regardless of the Liquid Glass visual render tier.
+/// Shared D3D11/DXGI lock + active lyrics glow scale host.
 pub(in crate::d2d_renderer) struct AuroraOptState {
-    pub(in crate::d2d_renderer) cache_valid: bool,
-    cache: Option<AuroraOutputCache>,
-    cache_key: Option<AuroraCacheKey>,
-    /// Bumped whenever `lyrics_mesh_out_bmp` content changes (never reset, so stale keys never match).
-    content_gen: u64,
-    /// Per active-glow-slot emission scale (always `1.0`).
     glow_slot_scale: [f32; 2],
-    /// Diagnostics (cumulative): cache blits and D2D-graph cache renders.
-    pub(in crate::d2d_renderer) stat_cache_blits: u64,
-    pub(in crate::d2d_renderer) stat_cache_renders_d2d: u64,
-    /// Shared D3D11/DXGI cross-thread lock host (`LockDevice` -> `ID3D11Multithread::Enter`)
-    /// owned by `D2DRenderer` and released automatically on `Drop`.
     pub(in crate::d2d_renderer) d3d_lock: D3dRenderLockHost,
 }
 
 impl Default for AuroraOptState {
     fn default() -> Self {
         Self {
-            cache_valid: false,
-            cache: None,
-            cache_key: None,
-            content_gen: 0,
             glow_slot_scale: [1.0; 2],
-            stat_cache_blits: 0,
-            stat_cache_renders_d2d: 0,
             d3d_lock: D3dRenderLockHost::default(),
         }
     }
@@ -206,20 +167,8 @@ impl AuroraOptState {
             ..Self::default()
         }
     }
-    /// Drops the cached composited aurora bitmap.
-    pub(in crate::d2d_renderer) fn reset(&mut self) {
-        self.cache_valid = false;
-        self.cache = None;
-        self.cache_key = None;
-        self.content_gen = self.content_gen.wrapping_add(1);
-    }
 
-    /// Marks `lyrics_mesh_out_bmp` content as changed (new 30 Hz bake).
-    #[inline]
-    pub(in crate::d2d_renderer) fn note_mesh_written(&mut self) {
-        self.content_gen = self.content_gen.wrapping_add(1);
-        self.cache_valid = false;
-    }
+    pub(in crate::d2d_renderer) fn reset(&mut self) {}
 
     #[inline]
     pub(in crate::d2d_renderer) fn glow_slot_scale(&self, slot: usize) -> f32 {
@@ -231,200 +180,6 @@ impl AuroraOptState {
         if let Some(s) = self.glow_slot_scale.get_mut(slot) {
             *s = scale;
         }
-    }
-
-    #[cfg(test)]
-    pub(in crate::d2d_renderer) fn cached_output_dims(&self) -> Option<(u32, u32)> {
-        self.cache.as_ref().map(|c| (c.w, c.h))
-    }
-
-    pub(in crate::d2d_renderer) fn set_external_cache(
-        &mut self,
-        bmp: ID2D1Bitmap1,
-        w: u32,
-        h: u32,
-        key: AuroraCacheKey,
-    ) {
-        self.cache = Some(AuroraOutputCache { bmp, w, h });
-        self.cache_key = Some(key);
-        self.cache_valid = true;
-    }
-
-    pub(in crate::d2d_renderer) fn external_cache_bitmap(&self) -> Option<ID2D1Bitmap1> {
-        self.cache.as_ref().map(|c| c.bmp.clone())
-    }
-}
-
-impl D2DRenderer {
-    /// Composites the aurora mesh (`out_bmp` cropped by `crop_src`) through the lossless 30 Hz
-    /// output cache: on frames between 30 Hz bakes the already D2D FP16-upscaled + TPDF-dithered
-    /// physical-pixel bitmap is blitted 1:1 with `D2D1_PRIMITIVE_BLEND_COPY` (zero effect graph,
-    /// pixel-identical to v0.3.0 across all `VisualRenderTier` values).
-    pub(in crate::d2d_renderer) unsafe fn composite_lyrics_mesh_cached(
-        &mut self,
-        out_bmp: &ID2D1Bitmap1,
-        win_rect: RectF,
-        crop_src: D2D_RECT_F,
-    ) {
-        if win_rect.w <= 0.5 || win_rect.h <= 0.5 {
-            return;
-        }
-        let mut dpi_x = 96.0f32;
-        let mut dpi_y = 96.0f32;
-        self.dc.GetDpi(&mut dpi_x, &mut dpi_y);
-        let sx = (dpi_x / 96.0).max(0.5);
-        let sy = (dpi_y / 96.0).max(0.5);
-        let dst_x = (win_rect.x * sx).round();
-        let dst_y = (win_rect.y * sy).round();
-        let w_f = (win_rect.w * sx).round().max(1.0);
-        let h_f = (win_rect.h * sy).round().max(1.0);
-        if w_f > 8192.0 || h_f > 8192.0 {
-            self.composite_lyrics_mesh_dithered(out_bmp, win_rect, crop_src);
-            return;
-        }
-        let (w, h) = (w_f as u32, h_f as u32);
-        let q = |v: f32| (v * 16.0).round() as i32;
-        let key = AuroraCacheKey {
-            content_gen: self.aurora_opt.content_gen,
-            dst_w_px: w,
-            dst_h_px: h,
-            pipeline: self.lyrics_aurora_pipeline,
-            crop_q: [
-                q(crop_src.left),
-                q(crop_src.top),
-                q(crop_src.right),
-                q(crop_src.bottom),
-            ],
-        };
-        let hit = self.aurora_opt.cache_valid
-            && self.aurora_opt.cache_key == Some(key)
-            && self.aurora_opt.cache.is_some();
-        if !hit
-            && (self.hold_lyrics_backdrop
-                || !self.render_aurora_output_cache(out_bmp, key, crop_src))
-        {
-            if !self.hold_lyrics_backdrop {
-                self.aurora_opt.cache_valid = false;
-            }
-            self.composite_lyrics_mesh_dithered(out_bmp, win_rect, crop_src);
-            return;
-        }
-        let Some(cache_bmp) = self.aurora_opt.cache.as_ref().map(|c| c.bmp.clone()) else {
-            self.composite_lyrics_mesh_dithered(out_bmp, win_rect, crop_src);
-            return;
-        };
-
-        let mut orig_xform = Matrix3x2::identity();
-        self.dc.GetTransform(&mut orig_xform);
-        let orig_blend = self.dc.GetPrimitiveBlend();
-        self.dc.SetDpi(96.0, 96.0);
-        self.dc.SetTransform(&Matrix3x2::identity());
-        if !self.hold_lyrics_backdrop {
-            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-        }
-        let dst_rc = D2D_RECT_F {
-            left: dst_x,
-            top: dst_y,
-            right: dst_x + w_f,
-            bottom: dst_y + h_f,
-        };
-        self.dc.DrawBitmap(
-            &cache_bmp,
-            Some(&dst_rc),
-            1.0,
-            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            None,
-            None,
-        );
-        if !self.hold_lyrics_backdrop {
-            self.dc.SetPrimitiveBlend(orig_blend);
-        }
-        self.dc.SetDpi(dpi_x, dpi_y);
-        self.dc.SetTransform(&orig_xform);
-        self.aurora_opt.stat_cache_blits = self.aurora_opt.stat_cache_blits.wrapping_add(1);
-    }
-
-    /// (Re)allocates the physical-pixel `BGRA8` cache surface for the 30 Hz D2D aurora output.
-    unsafe fn ensure_aurora_output_cache(&mut self, w: u32, h: u32) -> bool {
-        if self
-            .aurora_opt
-            .cache
-            .as_ref()
-            .is_some_and(|c| c.w == w && c.h == h)
-        {
-            return true;
-        }
-        self.aurora_opt.cache = None;
-        self.aurora_opt.cache_key = None;
-        self.aurora_opt.cache_valid = false;
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-            colorContext: std::mem::ManuallyDrop::new(None),
-        };
-        self.aurora_opt.cache = self
-            .dc
-            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)
-            .ok()
-            .map(|bmp| AuroraOutputCache { bmp, w, h });
-        self.gpu_staging_dirty = true;
-        self.aurora_opt.cache.is_some()
-    }
-
-    /// Re-renders the composited aurora cache for `key` via the original v0.3.0 FP16 D2D
-    /// upscale + 1:1 physical-pixel TPDF dither graph.
-    unsafe fn render_aurora_output_cache(
-        &mut self,
-        out_bmp: &ID2D1Bitmap1,
-        key: AuroraCacheKey,
-        crop_src: D2D_RECT_F,
-    ) -> bool {
-        let (w, h) = (key.dst_w_px, key.dst_h_px);
-        if !self.ensure_aurora_output_cache(w, h) {
-            return false;
-        }
-        let Some(cache_bmp) = self.aurora_opt.cache.as_ref().map(|c| c.bmp.clone()) else {
-            return false;
-        };
-
-        let mut dpi_x = 96.0f32;
-        let mut dpi_y = 96.0f32;
-        self.dc.GetDpi(&mut dpi_x, &mut dpi_y);
-        let mut orig_xform = Matrix3x2::identity();
-        self.dc.GetTransform(&mut orig_xform);
-        self.suspend_dirty_clip();
-        self.dc.SetTarget(&cache_bmp);
-        self.dc.SetDpi(96.0, 96.0);
-        self.dc.SetTransform(&Matrix3x2::identity());
-        self.dc.Clear(Some(&D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 1.0,
-        }));
-        self.composite_lyrics_mesh_dithered(
-            out_bmp,
-            RectF::new(0.0, 0.0, w as f32, h as f32),
-            crop_src,
-        );
-        if let Some(main_tgt) = self.active_draw_target() {
-            self.dc.SetTarget(main_tgt);
-        }
-        self.dc.SetDpi(dpi_x, dpi_y);
-        self.dc.SetTransform(&Matrix3x2::identity());
-        self.resume_dirty_clip();
-        self.dc.SetDpi(dpi_x, dpi_y);
-        self.dc.SetTransform(&orig_xform);
-        self.aurora_opt.cache_key = Some(key);
-        self.aurora_opt.cache_valid = true;
-        self.aurora_opt.stat_cache_renders_d2d =
-            self.aurora_opt.stat_cache_renders_d2d.wrapping_add(1);
-        true
     }
 }
 
@@ -505,7 +260,7 @@ impl D2DRenderer {
         )
     }
 
-    /// Resolves whether `ArtworkAurora` currently has a drawable non-black cover (or is holding
+    /// Resolves whether `Blossom`/`Lightweight` currently has a drawable non-black cover (or is holding
     /// a previous valid cover during a load/black-frame transition).
     fn will_artwork_aurora_use_cover(&self, artwork_key: Option<&str>, has_active_track: bool) -> bool {
         if self.target_bitmap.is_none() || self.mesh_blur_effect.is_none() {
@@ -548,9 +303,243 @@ impl D2DRenderer {
                 .is_some_and(|s| s.0.cloudy_preset().is_some())
     }
 
-    /// Unified Lyrics backdrop renderer supporting `ArtworkAurora` (`HighPrecision` / `Legacy`),
-    /// AudioLink Cloudy/Folia presets (`Silk` / `Pool` / `Latent`), smooth crossfades across any
-    /// style/pipeline/blur/cover-ready transition, and compile-time old-frame hold.
+    /// Paints a smooth palette-tinted gradient into the `128x128` cover bridge target when no
+    /// artwork is loaded so the exact same 4-stage LyricsBlossom D3D11 pipeline still drives
+    /// the idle / loading lyrics backdrop.
+    unsafe fn paint_fallback_palette_cover(&self, target: &ID2D1Bitmap1, palette: &[Color; 4]) {
+        self.suspend_dirty_clip();
+        self.dc.SetTarget(target);
+        self.dc.SetDpi(96.0, 96.0);
+        self.dc.SetTransform(&Matrix3x2::identity());
+        let dim = crate::lyrics_backdrop_gpu::COVER_SRC_DIM as f32;
+        let base = palette[0]
+            .lerp(palette[2], 0.4)
+            .lerp(Color::rgb(12, 16, 36), 0.55);
+        self.dc.Clear(Some(&to_d2d_color(base)));
+        let orbs = [
+            (dim * 0.28, dim * 0.30, dim * 0.58, dim * 0.58, palette[0], 0.85),
+            (dim * 0.74, dim * 0.26, dim * 0.54, dim * 0.54, palette[1], 0.78),
+            (dim * 0.32, dim * 0.76, dim * 0.60, dim * 0.56, palette[2], 0.72),
+            (dim * 0.74, dim * 0.74, dim * 0.56, dim * 0.56, palette[3], 0.76),
+        ];
+        for (ox, oy, rx, ry, col, alpha) in orbs {
+            self.fill_aurora_radial_orb(ox, oy, rx, ry, col, alpha);
+        }
+        self.flush_dc();
+        if let Some(main_tgt) = self.active_draw_target() {
+            self.dc.SetTarget(main_tgt);
+            let dpi = 96.0 * self.dpi_scale;
+            self.dc.SetDpi(dpi, dpi);
+        }
+        self.dc.SetTransform(&Matrix3x2::identity());
+        self.resume_dirty_clip();
+    }
+
+    /// LyricsBlossom 4-stage native D3D11 + HLSL dynamic backdrop renderer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_lyrics_blossom_backdrop(
+        &mut self,
+        win_rect: RectF,
+        artwork_key: Option<&str>,
+        has_active_track: bool,
+        has_lyrics: bool,
+        dt_sec: f32,
+        audio_bands: [f32; 3],
+        palette: &[Color; 4],
+        cfg: &LyricsBackdropConfig,
+        global_reduce_motion: bool,
+    ) -> bool {
+        if win_rect.w <= 0.5 || win_rect.h <= 0.5 || self.target_bitmap.is_none() {
+            return false;
+        }
+        const HOLD_SEC: f32 = 12.0;
+        if self.lyrics_backdrop_gpu_failed {
+            self.fill_rect(win_rect, Color::rgb(10, 12, 18));
+            return false;
+        }
+        if self.lyrics_backdrop_gpu.is_none() {
+            match crate::lyrics_backdrop_gpu::LyricsBackdropGpu::new(
+                &self.d3d_device,
+                &self.dc,
+                self.d3d_feature_level,
+            ) {
+                Ok(gpu) => self.lyrics_backdrop_gpu = Some(gpu),
+                Err(err) => {
+                    crate::logger::warn(
+                        "lyrics_backdrop_gpu",
+                        &format!("D3D11 LyricsBlossom init failed: {err}"),
+                    );
+                    self.lyrics_backdrop_gpu_failed = true;
+                    self.fill_rect(win_rect, Color::rgb(10, 12, 18));
+                    return false;
+                }
+            }
+        }
+        unsafe {
+            let (mut dpi_x, mut dpi_y) = (96.0f32, 96.0f32);
+            self.dc.GetDpi(&mut dpi_x, &mut dpi_y);
+            let sx = (dpi_x / 96.0).max(0.5);
+            let sy = (dpi_y / 96.0).max(0.5);
+            let dst_x = (win_rect.x * sx).round();
+            let dst_y = (win_rect.y * sy).round();
+            let w_f = (win_rect.w * sx).round().max(1.0);
+            let h_f = (win_rect.h * sy).round().max(1.0);
+            let dst_w = (w_f as u32).clamp(1, 8192);
+            let dst_h = (h_f as u32).clamp(1, 8192);
+
+            if self.hold_lyrics_backdrop {
+                if let Some(bmp) = self
+                    .lyrics_backdrop_gpu
+                    .as_ref()
+                    .and_then(|g| g.output_d2d_bitmap().cloned())
+                {
+                    self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
+                        bmp: bmp.clone(),
+                        src_rect: None,
+                        veil_alpha: 0.0,
+                    });
+                    self.blit_lyrics_backdrop_1to1(&bmp, dst_x, dst_y, w_f, h_f, dpi_x, dpi_y);
+                    return true;
+                }
+                self.fill_rect(win_rect, Color::rgb(10, 12, 18));
+                return false;
+            }
+
+            let found = artwork_key.and_then(|k| {
+                let stem = crate::viz_support::artwork_canonical_stem_ref(k);
+                let art = self
+                    .hero_cache
+                    .get(stem)
+                    .or_else(|| self.thumb_cache.get(stem))?;
+                self.touch_art_entry(art);
+                if art.scrim_stats.is_near_black {
+                    return None;
+                }
+                Some((
+                    stem.to_string(),
+                    art.bitmap.clone(),
+                    art.scrim_stats.recommended_scrim,
+                ))
+            });
+
+            if let Some((stem, cover_bmp, rec_scrim)) = found {
+                self.mesh_art_missing_since = None;
+                let stem_changed = self.mesh_last_art_stem != stem;
+                let is_first = !self.mesh_has_seeded_cover;
+                if stem_changed || is_first {
+                    let target_bmp = match self.lyrics_backdrop_gpu.as_mut() {
+                        Some(gpu) => gpu.prepare_cover_upload_slot(is_first, rec_scrim),
+                        None => return false,
+                    };
+                    self.suspend_dirty_clip();
+                    self.dc.SetTarget(&target_bmp);
+                    self.dc.SetDpi(96.0, 96.0);
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    self.dc.Clear(Some(&to_d2d_color(Color::rgb(10, 12, 18))));
+                    let dim = crate::lyrics_backdrop_gpu::COVER_SRC_DIM as f32;
+                    let dst_rc = D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: dim,
+                        bottom: dim,
+                    };
+                    self.dc.DrawBitmap(
+                        &cover_bmp,
+                        Some(&dst_rc),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    self.flush_dc();
+                    if let Some(main_tgt) = self.active_draw_target() {
+                        self.dc.SetTarget(main_tgt);
+                        let dpi = 96.0 * self.dpi_scale;
+                        self.dc.SetDpi(dpi, dpi);
+                    }
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    self.resume_dirty_clip();
+                    self.mesh_last_art_stem = stem;
+                    self.mesh_last_fallback_pal = None;
+                    self.mesh_has_seeded_cover = true;
+                } else if let Some(gpu) = self.lyrics_backdrop_gpu.as_mut() {
+                    gpu.set_target_scrim(rec_scrim);
+                }
+            } else {
+                let holding_prev = has_active_track
+                    && self.mesh_has_seeded_cover
+                    && !self.mesh_last_art_stem.is_empty()
+                    && self
+                        .mesh_art_missing_since
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed()
+                        .as_secs_f32()
+                        < HOLD_SEC;
+                if !holding_prev {
+                    let pal_changed = self.mesh_last_fallback_pal.as_ref() != Some(palette);
+                    let need_seed = !self.mesh_has_seeded_cover
+                        || !self.mesh_last_art_stem.is_empty()
+                        || pal_changed;
+                    if need_seed {
+                        let is_first = !self.mesh_has_seeded_cover;
+                        let target_bmp = match self.lyrics_backdrop_gpu.as_mut() {
+                            Some(gpu) => gpu.prepare_cover_upload_slot(is_first, 0.35),
+                            None => return false,
+                        };
+                        self.paint_fallback_palette_cover(&target_bmp, palette);
+                        self.mesh_last_art_stem.clear();
+                        self.mesh_last_fallback_pal = Some(*palette);
+                        self.mesh_has_seeded_cover = true;
+                    }
+                }
+            }
+
+            let params = crate::lyrics_backdrop_gpu::BlossomFrameParams {
+                view_w_dip: win_rect.w,
+                view_h_dip: win_rect.h,
+                dst_w_px: dst_w,
+                dst_h_px: dst_h,
+                dt_sec,
+                has_lyrics,
+                audio_bands,
+                global_reduce_motion,
+                cfg: cfg.clamped(),
+            };
+            self.flush_dc();
+            let render_res = match self.lyrics_backdrop_gpu.as_mut() {
+                Some(gpu) => gpu.render_frame(&self.dc, &params),
+                None => return false,
+            };
+            let out_bmp = match render_res {
+                Ok(b) => b,
+                Err(err) => {
+                    crate::logger::warn(
+                        "lyrics_backdrop_gpu",
+                        &format!("D3D11 LyricsBlossom render_frame failed: {err}"),
+                    );
+                    self.lyrics_backdrop_gpu_failed = true;
+                    self.lyrics_backdrop_gpu = None;
+                    self.fill_rect(win_rect, Color::rgb(10, 12, 18));
+                    return false;
+                }
+            };
+            self.mesh_last_bake_at = Some(std::time::Instant::now());
+            self.mesh_aurora_bake_seq = self.mesh_aurora_bake_seq.wrapping_add(1);
+            self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
+                bmp: out_bmp.clone(),
+                src_rect: None,
+                veil_alpha: 0.0,
+            });
+            self.blit_lyrics_backdrop_1to1(&out_bmp, dst_x, dst_y, w_f, h_f, dpi_x, dpi_y);
+            true
+        }
+    }
+
+    /// Unified Lyrics backdrop renderer supporting:
+    /// - `Blossom`: LyricsBlossom 4-stage native D3D11 dynamic backdrop (default)
+    /// - `Lightweight`: legacy `320x320` 8-bit BGRA8 D2D mesh
+    /// - `Latent`: AudioLink Folia x Cloudy 6-color pixel matrix shader
+    /// Smoothly crossfades across style and cover-ready transitions.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_lyrics_backdrop_unified(
         &mut self,
@@ -558,45 +547,62 @@ impl D2DRenderer {
         style: LyricsBackdropStyle,
         artwork_key: Option<&str>,
         has_active_track: bool,
+        has_lyrics: bool,
+        dt_sec: f32,
         phase: f32,
         audio_bands: [f32; 3],
         palette: &[Color; 4],
-        free_blur: bool,
+        blossom_cfg: &LyricsBackdropConfig,
         reduce_motion: bool,
         cloudy_params: Option<&crate::viz_shaders_gpu::VizBackdropParams>,
     ) -> bool {
         let bass_energy = audio_bands[0];
-        let cloudy_veil = |st: LyricsBackdropStyle| -> f32 {
-            match st {
-                LyricsBackdropStyle::Latent => 0.12,
-                _ => 0.16,
-            }
-        };
+        let latent_veil = 0.12f32;
 
         if self.hold_lyrics_backdrop {
-            let drew_mesh = if style.cloudy_preset().is_some() {
-                if self.draw_cached_cloudy_backdrop(win_rect, 1.0) {
-                    self.fill_rect(win_rect, Color::rgba(8, 10, 16, cloudy_veil(style)));
-                    true
-                } else {
-                    self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, free_blur);
-                    false
+            let drew_mesh = match style {
+                LyricsBackdropStyle::Blossom => {
+                    let drew = self.draw_lyrics_blossom_backdrop(
+                        win_rect,
+                        artwork_key,
+                        has_active_track,
+                        has_lyrics,
+                        dt_sec,
+                        audio_bands,
+                        palette,
+                        blossom_cfg,
+                        reduce_motion,
+                    );
+                    if !drew {
+                        self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, false);
+                    }
+                    drew
                 }
-            } else {
-                let drew = self.draw_lyrics_artwork_mesh_bg_inner(
-                    win_rect,
-                    artwork_key,
-                    has_active_track,
-                    phase,
-                    audio_bands,
-                    palette,
-                    free_blur,
-                    reduce_motion,
-                );
-                if !drew {
-                    self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, free_blur);
+                LyricsBackdropStyle::Lightweight => {
+                    let drew = self.draw_lyrics_artwork_mesh_bg_inner(
+                        win_rect,
+                        artwork_key,
+                        has_active_track,
+                        phase,
+                        audio_bands,
+                        palette,
+                        false,
+                        reduce_motion,
+                    );
+                    if !drew {
+                        self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, false);
+                    }
+                    drew
                 }
-                drew
+                LyricsBackdropStyle::Latent => {
+                    if self.draw_cached_cloudy_backdrop(win_rect, 1.0) {
+                        self.fill_rect(win_rect, Color::rgba(8, 10, 16, latent_veil));
+                        true
+                    } else {
+                        self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, false);
+                        false
+                    }
+                }
             };
             let old_alpha = self.lyrics_backdrop_trans.old_alpha();
             if old_alpha > 0.004 {
@@ -607,17 +613,24 @@ impl D2DRenderer {
             return drew_mesh;
         }
 
-        let will_have_cover = if style == LyricsBackdropStyle::ArtworkAurora {
-            self.will_artwork_aurora_use_cover(artwork_key, has_active_track)
-        } else {
-            false
+        let will_have_cover = match style {
+            LyricsBackdropStyle::Lightweight => {
+                self.will_artwork_aurora_use_cover(artwork_key, has_active_track)
+            }
+            LyricsBackdropStyle::Blossom => artwork_key.is_some(),
+            LyricsBackdropStyle::Latent => false,
         };
-        let sig = (style, self.lyrics_aurora_pipeline, free_blur, will_have_cover);
+        let sig = (style, will_have_cover);
         if let Some(old_sig) = self.lyrics_backdrop_trans.last_sig {
             if old_sig != sig {
-                if style == LyricsBackdropStyle::ArtworkAurora {
+                if style == LyricsBackdropStyle::Lightweight {
                     self.mesh_last_bake_at = None;
                     self.mesh_last_fallback_bake_at = None;
+                }
+                if style == LyricsBackdropStyle::Blossom && old_sig.0 != LyricsBackdropStyle::Blossom {
+                    // Force fresh cover upload into D3D11 Blossom pipeline after leaving Lightweight/Latent
+                    // where `mesh_last_art_stem` may have been updated by the legacy mesh path.
+                    self.mesh_has_seeded_cover = false;
                 }
                 if reduce_motion {
                     self.lyrics_backdrop_trans.waiting_ready = false;
@@ -625,7 +638,6 @@ impl D2DRenderer {
                 } else if self.lyrics_backdrop_trans.waiting_ready
                     && self.lyrics_backdrop_trans.prev_bmp.is_some()
                 {
-                    // Keep the already-captured outgoing frame while switching again during compile.
                     self.lyrics_backdrop_trans.started = None;
                 } else if self.capture_lyrics_backdrop_snapshot(win_rect) {
                     self.lyrics_backdrop_trans.waiting_ready = true;
@@ -638,93 +650,102 @@ impl D2DRenderer {
         }
         self.lyrics_backdrop_trans.last_sig = Some(sig);
 
-        let drew_mesh = if style.cloudy_preset().is_some() {
-            if let Some(params) = cloudy_params {
-                let veil = cloudy_veil(style);
-                match self.draw_cloudy_backdrop_nonblocking(win_rect, 0.0, params, 1.0) {
-                    GpuShaderDrawOutcome::Ready => {
-                        self.fill_rect(win_rect, Color::rgba(8, 10, 16, veil));
-                        if let Some(bmp) = self
-                            .viz_shaders_gpu
-                            .as_ref()
-                            .and_then(|g| g.last_output_bitmap().cloned())
-                        {
-                            self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
-                                bmp,
-                                src_rect: None,
-                                veil_alpha: veil,
-                            });
-                        }
-                        true
+        let drew_mesh = match style {
+            LyricsBackdropStyle::Blossom => {
+                let drew = self.draw_lyrics_blossom_backdrop(
+                    win_rect,
+                    artwork_key,
+                    has_active_track,
+                    has_lyrics,
+                    dt_sec,
+                    audio_bands,
+                    palette,
+                    blossom_cfg,
+                    reduce_motion,
+                );
+                if !drew {
+                    let drew_legacy = self.draw_lyrics_artwork_mesh_bg_inner(
+                        win_rect,
+                        artwork_key,
+                        has_active_track,
+                        phase,
+                        audio_bands,
+                        palette,
+                        false,
+                        reduce_motion,
+                    );
+                    if !drew_legacy {
+                        self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, false);
                     }
-                    GpuShaderDrawOutcome::Compiling => {
-                        if let Some(prev) = self.lyrics_backdrop_trans.prev_bmp.clone() {
-                            self.draw_d2d_bitmap_interp(&prev, win_rect, 0.0, true, 1.0);
-                            return true;
-                        }
-                        self.draw_lyrics_fallback_aurora_bg(
-                            win_rect,
-                            phase,
-                            bass_energy,
-                            palette,
-                            free_blur,
-                        );
-                        return false;
-                    }
-                    GpuShaderDrawOutcome::Failed => {
-                        let drew = self.draw_lyrics_artwork_mesh_bg_inner(
-                            win_rect,
-                            artwork_key,
-                            has_active_track,
-                            phase,
-                            audio_bands,
-                            palette,
-                            free_blur,
-                            reduce_motion,
-                        );
-                        if !drew {
-                            self.draw_lyrics_fallback_aurora_bg(
-                                win_rect,
-                                phase,
-                                bass_energy,
-                                palette,
-                                free_blur,
-                            );
-                        }
-                        drew
-                    }
+                    drew_legacy
+                } else {
+                    true
                 }
-            } else {
-                self.draw_lyrics_fallback_aurora_bg(
-                    win_rect,
-                    phase,
-                    bass_energy,
-                    palette,
-                    free_blur,
-                );
-                false
             }
-        } else {
-            let drew = self.draw_lyrics_artwork_mesh_bg_inner(
-                win_rect,
-                artwork_key,
-                has_active_track,
-                phase,
-                audio_bands,
-                palette,
-                free_blur,
-                reduce_motion,
-            );
-            if !drew {
-                self.draw_lyrics_fallback_aurora_bg(
+            LyricsBackdropStyle::Lightweight => {
+                let drew = self.draw_lyrics_artwork_mesh_bg_inner(
                     win_rect,
+                    artwork_key,
+                    has_active_track,
                     phase,
-                    bass_energy,
+                    audio_bands,
                     palette,
-                    free_blur,
+                    false,
+                    reduce_motion,
                 );
+                if !drew {
+                    self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, false);
+                }
+                drew
             }
-            drew
+            LyricsBackdropStyle::Latent => {
+                if let Some(params) = cloudy_params {
+                    match self.draw_cloudy_backdrop_nonblocking(win_rect, 0.0, params, 1.0) {
+                        GpuShaderDrawOutcome::Ready => {
+                            self.fill_rect(win_rect, Color::rgba(8, 10, 16, latent_veil));
+                            if let Some(bmp) = self
+                                .viz_shaders_gpu
+                                .as_ref()
+                                .and_then(|g| g.last_output_bitmap().cloned())
+                            {
+                                self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
+                                    bmp,
+                                    src_rect: None,
+                                    veil_alpha: latent_veil,
+                                });
+                            }
+                            true
+                        }
+                        GpuShaderDrawOutcome::Compiling => {
+                            if let Some(prev) = self.lyrics_backdrop_trans.prev_bmp.clone() {
+                                self.draw_d2d_bitmap_interp(&prev, win_rect, 0.0, true, 1.0);
+                                return true;
+                            }
+                            self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, false);
+                            return false;
+                        }
+                        GpuShaderDrawOutcome::Failed => {
+                            let drew = self.draw_lyrics_artwork_mesh_bg_inner(
+                                win_rect,
+                                artwork_key,
+                                has_active_track,
+                                phase,
+                                audio_bands,
+                                palette,
+                                false,
+                                reduce_motion,
+                            );
+                            if !drew {
+                                self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, false);
+                            }
+                            drew
+                        }
+                    }
+                } else {
+                    self.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, false);
+                    false
+                }
+            }
         };
 
         if self.lyrics_backdrop_trans.waiting_ready {
@@ -906,12 +927,11 @@ impl D2DRenderer {
             (std::borrow::Cow::Owned(self.mesh_last_art_stem.clone()), cover)
         };
 
-        let use_fp16 = self.use_fp16_aurora();
-        // Always render full 384x384 FP16 (or 320x320 Legacy) mesh regardless of `VisualRenderTier`.
-        let mesh_f: f32 = self.lyrics_aurora_mesh_dim() as f32;
+        let use_fp16 = false;
+        let mesh_f: f32 = Self::LYRICS_AURORA_MESH_DIM_LEGACY as f32;
         let half_f: f32 = mesh_f * 0.5;
         let scale_f: f32 = mesh_f / 320.0;
-        let crop_inset: f32 = if use_fp16 { 20.0 } else { 16.0 };
+        let crop_inset: f32 = 16.0;
         let palette_luma = palette
             .iter()
             .map(|c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b)
@@ -937,42 +957,9 @@ impl D2DRenderer {
         let base_veil = if free_blur { 0.24f32 } else { 0.34f32 };
         let veil_alpha = (base_veil + BRIGHT_VEIL * bright_s).clamp(0.0, 0.86);
 
-        // New D3D11 3-pass HighPrecision pipeline (Rotation FP16 -> Blur FP16 -> 33x33 Pinch Mesh + Colour grade + TPDF).
-        if self.lyrics_aurora_pipeline == LyricsAuroraPipeline::HighPrecision
-            && !self.lyrics_backdrop_gpu_failed
-        {
-            if self.lyrics_backdrop_gpu.is_none() {
-                match crate::lyrics_backdrop_gpu::LyricsBackdropGpu::new(
-                    &self.d3d_device,
-                    &self.dc,
-                    self.d3d_feature_level,
-                ) {
-                    Ok(gpu) => self.lyrics_backdrop_gpu = Some(gpu),
-                    Err(err) => {
-                        crate::logger::warn(
-                            "lyrics_backdrop_gpu",
-                            &format!("D3D11 backdrop init failed ({err}); falling back to D2D aurora"),
-                        );
-                        self.lyrics_backdrop_gpu_failed = true;
-                    }
-                }
-            }
-            if let Some(gpu_drawn) = self.draw_lyrics_backdrop_d3d11(
-                win_rect,
-                &stem,
-                &cover,
-                phase,
-                audio_bands,
-                free_blur,
-                reduce_motion,
-            ) {
-                return gpu_drawn;
-            }
-        }
-
         unsafe {
             let (ready, need_alloc) = if self.hold_lyrics_backdrop {
-                let dim = self.lyrics_aurora_mesh_dim();
+                let dim = Self::LYRICS_AURORA_MESH_DIM_LEGACY;
                 let ready = self.mesh_last_bake_at.is_some()
                     && self.lyrics_mesh_bmp.is_some()
                     && self.lyrics_mesh_out_bmp.as_ref().is_some_and(|b| {
@@ -997,8 +984,7 @@ impl D2DRenderer {
             let need_rebake = !self.hold_lyrics_backdrop
                 && (need_alloc
                     || self.mesh_last_art_stem != stem
-                    || self.mesh_last_free_blur != free_blur
-                    || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
+                    || false
                     || timer_due);
 
             let (Some(src_bmp), Some(out_bmp), Some(blur)) = (
@@ -1160,7 +1146,7 @@ impl D2DRenderer {
                     };
                     let set_res = vib.SetValue(
                         D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
-                        D2D1_PROPERTY_TYPE_MATRIX_5X4,
+                        windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_MATRIX_5X4,
                         &mb,
                     );
                     if let Ok(out) = vib.GetOutput() {
@@ -1240,10 +1226,7 @@ impl D2DRenderer {
                     self.mesh_last_art_stem.clear();
                     self.mesh_last_art_stem.push_str(&stem);
                 }
-                self.mesh_last_free_blur = free_blur;
-                self.mesh_last_pipeline = self.lyrics_aurora_pipeline;
                 self.mesh_aurora_bake_seq = self.mesh_aurora_bake_seq.wrapping_add(1);
-                self.aurora_opt.note_mesh_written();
             }
 
             // Step C: HighPrecision = FP16 linear upscale + 1:1 TPDF dither;
@@ -1254,22 +1237,7 @@ impl D2DRenderer {
                 right: mesh_f - crop_inset,
                 bottom: mesh_f - crop_inset,
             };
-            if use_fp16 {
-                self.composite_lyrics_mesh_cached(out_bmp, win_rect, crop_src);
-                if let Some(bmp) = self.aurora_opt.external_cache_bitmap() {
-                    self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
-                        bmp,
-                        src_rect: None,
-                        veil_alpha: 0.0,
-                    });
-                } else {
-                    self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
-                        bmp: out_bmp.clone(),
-                        src_rect: Some(crop_src),
-                        veil_alpha: 0.0,
-                    });
-                }
-            } else {
+            {
                 self.dc.DrawBitmap(
                     out_bmp,
                     Some(&to_d2d_rect(win_rect)),
@@ -1287,209 +1255,6 @@ impl D2DRenderer {
             }
         }
         true
-    }
-
-    /// Executes the native D3D11 3-pass `HighPrecision` lyrics backdrop and blits its
-    /// `BGRA8` output surface 1:1 into `win_rect`. Returns `None` if the GPU engine failed
-    /// so the caller falls back cleanly to the D2D path.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_lyrics_backdrop_d3d11(
-        &mut self,
-        win_rect: RectF,
-        stem: &str,
-        cover: &MeshCover,
-        phase: f32,
-        audio_bands: [f32; 3],
-        free_blur: bool,
-        reduce_motion: bool,
-    ) -> Option<bool> {
-        if win_rect.w <= 0.5 || win_rect.h <= 0.5 {
-            return Some(true);
-        }
-        unsafe {
-            let (mut dpi_x, mut dpi_y) = (96.0f32, 96.0f32);
-            self.dc.GetDpi(&mut dpi_x, &mut dpi_y);
-            let sx = (dpi_x / 96.0).max(0.5);
-            let sy = (dpi_y / 96.0).max(0.5);
-            let dst_x = (win_rect.x * sx).round();
-            let dst_y = (win_rect.y * sy).round();
-            let w_f = (win_rect.w * sx).round().max(1.0);
-            let h_f = (win_rect.h * sy).round().max(1.0);
-            let dst_w = (w_f as u32).clamp(1, 8192);
-            let dst_h = (h_f as u32).clamp(1, 8192);
-
-            let (cover_changed, needs_rebake, need_cover_upload, blit_bmp_opt) = {
-                let Some(ref gpu) = self.lyrics_backdrop_gpu else {
-                    return None;
-                };
-                let cover_changed = !self.mesh_last_art_stem.is_empty() && self.mesh_last_art_stem != stem;
-                let size_changed = gpu.output_dims() != (dst_w, dst_h);
-                let timer_due = self
-                    .mesh_last_bake_at
-                    .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
-                    .unwrap_or(true);
-                let needs_rebake = !self.hold_lyrics_backdrop
-                    && (!gpu.has_transient_surfaces()
-                        || size_changed
-                        || self.mesh_last_art_stem != stem
-                        || self.mesh_last_free_blur != free_blur
-                        || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
-                        || gpu.is_crossfading()
-                        || timer_due);
-                let need_cover_upload = self.mesh_last_art_stem != stem
-                    || !gpu.has_transient_surfaces()
-                    || self.mesh_last_pipeline != self.lyrics_aurora_pipeline;
-                let blit_bmp = if !needs_rebake {
-                    self.aurora_opt
-                        .external_cache_bitmap()
-                        .or_else(|| gpu.output_d2d_bitmap().cloned())
-                } else {
-                    None
-                };
-                (cover_changed, needs_rebake, need_cover_upload, blit_bmp)
-            };
-
-            if needs_rebake {
-                self.mesh_last_fallback_bake_at = None;
-                let fade = &mut self.mesh_cover_fade;
-                if self.mesh_last_art_stem != stem {
-                    let on_screen = !self.mesh_last_art_stem.is_empty();
-                    if reduce_motion {
-                        fade.from = None;
-                        fade.started = None;
-                    } else {
-                        fade.from = fade.cur.take().filter(|_| on_screen);
-                        fade.started = fade.from.is_some().then(std::time::Instant::now);
-                    }
-                } else if reduce_motion {
-                    fade.from = None;
-                    fade.started = None;
-                }
-                fade.cur = Some(cover.clone());
-
-                // Hardware D2D bilinear downsample into the 128x128 D3D11 cover SRV on artwork change.
-                if need_cover_upload {
-                    let cover_tgt = self
-                        .lyrics_backdrop_gpu
-                        .as_ref()
-                        .map(|g| g.cover_d2d_target().clone())?;
-                    self.suspend_dirty_clip();
-                    self.dc.SetTarget(&cover_tgt);
-                    self.dc.SetDpi(96.0, 96.0);
-                    self.dc.SetTransform(&Matrix3x2::identity());
-                    self.dc.Clear(Some(&to_d2d_color(Color::rgb(10, 10, 16))));
-                    let dst_rc = D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: crate::lyrics_backdrop_gpu::COVER_SRC_DIM as f32,
-                        bottom: crate::lyrics_backdrop_gpu::COVER_SRC_DIM as f32,
-                    };
-                    self.dc.DrawBitmap(
-                        &cover.bmp,
-                        Some(&dst_rc),
-                        1.0,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                    self.flush_dc();
-                    if let Some(main_tgt) = self.active_draw_target() {
-                        self.dc.SetTarget(main_tgt);
-                        let dpi = 96.0 * self.dpi_scale;
-                        self.dc.SetDpi(dpi, dpi);
-                    }
-                    self.dc.SetTransform(&Matrix3x2::identity());
-                    self.resume_dirty_clip();
-                } else {
-                    self.flush_dc();
-                }
-
-                let params = crate::lyrics_backdrop_gpu::LyricsBackdropParams {
-                    dst_w_px: dst_w,
-                    dst_h_px: dst_h,
-                    phase_sec: phase,
-                    audio_bands,
-                    free_blur,
-                    reduce_motion,
-                    cover_changed,
-                };
-                let render_res = {
-                    let gpu = self.lyrics_backdrop_gpu.as_mut()?;
-                    gpu.render_frame(&self.dc, &params)
-                };
-                let out_bmp = match render_res {
-                    Ok(b) => b,
-                    Err(err) => {
-                        crate::logger::warn(
-                            "lyrics_backdrop_gpu",
-                            &format!("render_frame failed ({err}); falling back to D2D aurora"),
-                        );
-                        self.lyrics_backdrop_gpu_failed = true;
-                        self.lyrics_backdrop_gpu = None;
-                        return None;
-                    }
-                };
-
-                self.mesh_last_bake_at = Some(std::time::Instant::now());
-                let still_fading = !reduce_motion
-                    && self
-                        .lyrics_backdrop_gpu
-                        .as_ref()
-                        .is_some_and(|g| g.is_crossfading());
-                if !still_fading {
-                    self.mesh_cover_fade.from = None;
-                    self.mesh_cover_fade.started = None;
-                }
-                if self.mesh_last_art_stem != stem {
-                    self.mesh_last_art_stem.clear();
-                    self.mesh_last_art_stem.push_str(stem);
-                }
-                self.mesh_last_free_blur = free_blur;
-                self.mesh_last_pipeline = self.lyrics_aurora_pipeline;
-                self.mesh_aurora_bake_seq = self.mesh_aurora_bake_seq.wrapping_add(1);
-                self.aurora_opt.note_mesh_written();
-                let key = AuroraCacheKey {
-                    content_gen: self.aurora_opt.content_gen,
-                    dst_w_px: dst_w,
-                    dst_h_px: dst_h,
-                    pipeline: self.lyrics_aurora_pipeline,
-                    crop_q: [0, 0, 0, 0],
-                };
-                self.aurora_opt
-                    .set_external_cache(out_bmp.clone(), dst_w, dst_h, key);
-                self.aurora_opt.stat_cache_renders_d2d =
-                    self.aurora_opt.stat_cache_renders_d2d.wrapping_add(1);
-                self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
-                    bmp: out_bmp.clone(),
-                    src_rect: None,
-                    veil_alpha: 0.0,
-                });
-                self.blit_lyrics_backdrop_1to1(&out_bmp, dst_x, dst_y, w_f, h_f, dpi_x, dpi_y);
-                return Some(true);
-            }
-
-            if let Some(bmp) = blit_bmp_opt {
-                let still_fading = !reduce_motion
-                    && self
-                        .lyrics_backdrop_gpu
-                        .as_ref()
-                        .is_some_and(|g| g.is_crossfading());
-                if !still_fading {
-                    self.mesh_cover_fade.from = None;
-                    self.mesh_cover_fade.started = None;
-                }
-                self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
-                    bmp: bmp.clone(),
-                    src_rect: None,
-                    veil_alpha: 0.0,
-                });
-                self.blit_lyrics_backdrop_1to1(&bmp, dst_x, dst_y, w_f, h_f, dpi_x, dpi_y);
-                self.aurora_opt.stat_cache_blits =
-                    self.aurora_opt.stat_cache_blits.wrapping_add(1);
-                return Some(true);
-            }
-        }
-        None
     }
 
     unsafe fn blit_lyrics_backdrop_1to1(
@@ -1539,7 +1304,7 @@ impl D2DRenderer {
         phase: f32,
         breath: f32,
         mesh_f: f32,
-        use_fp16: bool,
+        _use_fp16: bool,
         free_blur: bool,
     ) {
         unsafe {
@@ -1592,13 +1357,7 @@ impl D2DRenderer {
             }
 
             // Layer 2: 3 counter-orbiting cover currents masked by radial opacity gradient
-            let feather_opt = if use_fp16 {
-                self.mesh_feather_brush.as_ref()
-            } else {
-                self.mesh_feather_brush_legacy
-                    .as_ref()
-                    .or(self.mesh_feather_brush.as_ref())
-            };
+            let feather_opt = self.mesh_feather_brush_legacy.as_ref();
             if let Some(feather) = feather_opt {
                 let currents = [
                     (
@@ -1699,7 +1458,10 @@ impl D2DRenderer {
 
     /// `true` while the lyrics background still blends over to a new cover.
     pub fn lyrics_aurora_is_fading(&self) -> bool {
-        self.mesh_cover_fade.started.is_some()
+        self.lyrics_backdrop_gpu
+            .as_ref()
+            .is_some_and(|g| g.is_crossfading())
+            || self.mesh_cover_fade.started.is_some()
     }
 
     /// Renders the fallback Lyrics aurora background (used while artwork is missing/loading).
@@ -1753,100 +1515,6 @@ impl D2DRenderer {
                 0.62f32,
             ),
         ];
-
-        if self.use_fp16_aurora() && self.target_bitmap.is_some() {
-            // Matches `ensure_lyrics_mesh_surfaces` (always 384x384 in FP16).
-            let dim = self.lyrics_aurora_mesh_dim();
-            let mesh_f: f32 = dim as f32;
-            unsafe {
-                let (ready, need_alloc) = if self.hold_lyrics_backdrop {
-                    let ready = self.mesh_last_fallback_bake_at.is_some()
-                        && self.lyrics_mesh_bmp.is_some()
-                        && self.lyrics_mesh_out_bmp.as_ref().is_some_and(|b| {
-                            let sz = b.GetPixelSize();
-                            sz.width == dim && sz.height == dim
-                        });
-                    (ready, false)
-                } else {
-                    self.ensure_lyrics_mesh_surfaces()
-                };
-                if ready {
-                    let need_fb_bake = !self.hold_lyrics_backdrop
-                        && (need_alloc
-                            || !self.mesh_last_art_stem.is_empty()
-                            || self.mesh_last_free_blur != free_blur
-                            || self.mesh_last_pipeline != self.lyrics_aurora_pipeline
-                            || self.mesh_last_fallback_bake_at.is_none_or(|t| {
-                                t.elapsed() >= std::time::Duration::from_millis(33)
-                            }));
-                    if let Some(out_bmp) = self.lyrics_mesh_out_bmp.clone() {
-                        let out_bmp = &out_bmp;
-                        if need_fb_bake {
-                            // Invalidate artwork mesh cache tags since `out_bmp` now holds fallback orbs;
-                            // preserve `mesh_aurora_bake_seq` semantics strictly for artwork mesh bakes.
-                            self.mesh_last_art_stem.clear();
-                            self.mesh_last_bake_at = None;
-                            self.mesh_last_free_blur = free_blur;
-                            self.mesh_last_pipeline = self.lyrics_aurora_pipeline;
-
-                            self.suspend_dirty_clip();
-                            self.dc.SetTarget(out_bmp);
-                            self.dc.SetDpi(96.0, 96.0);
-                            self.dc.SetTransform(&Matrix3x2::identity());
-                            self.dc.Clear(Some(&to_d2d_color(base_bg)));
-
-                            let sx_m = mesh_f / w;
-                            let sy_m = mesh_f / h;
-                            for (nx, ny, r_mul, col, alpha) in orbs {
-                                let ox = nx * mesh_f;
-                                let oy = ny * mesh_f;
-                                let rx = max_wh * r_mul * sx_m;
-                                let ry = max_wh * r_mul * 0.92 * sy_m;
-                                self.fill_aurora_radial_orb(ox, oy, rx, ry, col, alpha);
-                            }
-                            // Apply contrast veil in FP16 before dithering to 8-bit backbuffer
-                            self.fill_rect(
-                                RectF::new(0.0, 0.0, mesh_f, mesh_f),
-                                Color::rgba(7, 7, 12, veil_alpha),
-                            );
-                            self.flush_dc();
-
-                            if let Some(main_tgt) = self.active_draw_target() {
-                                self.dc.SetTarget(main_tgt);
-                                let dpi = 96.0 * self.dpi_scale;
-                                self.dc.SetDpi(dpi, dpi);
-                            }
-                            self.dc.SetTransform(&Matrix3x2::identity());
-                            self.resume_dirty_clip();
-                            self.mesh_last_fallback_bake_at = Some(std::time::Instant::now());
-                            self.aurora_opt.note_mesh_written();
-                        }
-
-                        let full_rc = D2D_RECT_F {
-                            left: 0.0,
-                            top: 0.0,
-                            right: mesh_f,
-                            bottom: mesh_f,
-                        };
-                        self.composite_lyrics_mesh_cached(out_bmp, win_rect, full_rc);
-                        if let Some(bmp) = self.aurora_opt.external_cache_bitmap() {
-                            self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
-                                bmp,
-                                src_rect: None,
-                                veil_alpha: 0.0,
-                            });
-                        } else {
-                            self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
-                                bmp: out_bmp.clone(),
-                                src_rect: Some(full_rc),
-                                veil_alpha: 0.0,
-                            });
-                        }
-                        return;
-                    }
-                }
-            }
-        }
 
         // Legacy / non-FP16 direct backbuffer path (zero offscreen effect overhead)
         // The old cover is no longer on the page, so the next one must not blend from it.
@@ -2201,6 +1869,11 @@ impl D2DRenderer {
             decoded_cpu.width,
             decoded_cpu.height,
         );
+        let scrim_stats = crate::lyrics_backdrop_gpu::analyze_cover_bgra(
+            &decoded_cpu.pixels,
+            decoded_cpu.width,
+            decoded_cpu.height,
+        );
         let cached = CachedArtwork {
             bitmap,
             brush,
@@ -2209,6 +1882,7 @@ impl D2DRenderer {
             decoded_max_dim: incoming_dim,
             palette: decoded_cpu.palette,
             luma_stats,
+            scrim_stats,
             fade_in_start: is_brand_new.then_some(now),
             last_used: Cell::new(stamp),
         };
@@ -6571,165 +6245,6 @@ mod aurora_opt_tests {
         ));
     }
 
-    /// Draws one artwork aurora frame and returns the mean BGR of the backbuffer's aurora region.
-    fn draw_art_frame(renderer: &mut D2DRenderer, phase: f32) -> [f64; 3] {
-        let pal = palette();
-        renderer.begin_draw(Color::rgb(10, 10, 14));
-        assert!(renderer.draw_lyrics_artwork_mesh_bg(
-            RectF::new(0.0, 0.0, 320.0, 240.0),
-            Some(ART_URL),
-            phase,
-            0.2,
-            &pal,
-            true,
-        ));
-        unsafe {
-            let (mut dx, mut dy) = (0.0f32, 0.0f32);
-            renderer.dc.GetDpi(&mut dx, &mut dy);
-            assert!((dx - 144.0).abs() < 0.1 && (dy - 144.0).abs() < 0.1);
-            assert_eq!(renderer.dc.GetPrimitiveBlend(), D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-            assert!(renderer.dc.EndDraw(None, None).is_ok());
-        }
-        let (bw, bh, px) = renderer
-            .readback_backbuffer_bgra()
-            .expect("readback aurora backbuffer");
-        let mut sum = [0f64; 3];
-        let mut n = 0f64;
-        // Aurora covers physical (0,0)-(480,360) at 150% DPI; sample its interior.
-        for y in (16..bh.min(344)).step_by(4) {
-            for x in (16..bw.min(464)).step_by(4) {
-                let i = ((y * bw + x) * 4) as usize;
-                sum[0] += px[i] as f64;
-                sum[1] += px[i + 1] as f64;
-                sum[2] += px[i + 2] as f64;
-                n += 1.0;
-            }
-        }
-        [sum[0] / n, sum[1] / n, sum[2] / n]
-    }
-
-    #[test]
-    fn lyrics_aurora_is_decoupled_from_visual_render_tier_and_keeps_v030_fidelity() {
-        let hwnd = make_host_window();
-        let mut renderer = D2DRenderer::new(hwnd, 480, 360, 1.5).expect("D2DRenderer::new");
-        upload_art(&mut renderer);
-        let fp16 = renderer.use_fp16_aurora();
-        let expect_dim = if fp16 { 384 } else { 320 };
-        let mut lossless_mean: Option<[f64; 3]> = None;
-
-        for tier in VisualRenderTier::all() {
-            renderer.set_visual_render_tier(tier);
-            // Force a fresh 30 Hz timer window so each tier renders the exact same phase cleanly.
-            renderer.mesh_last_bake_at = None;
-            assert!(renderer.will_lyrics_aurora_rebake(Some(ART_URL), true));
-
-            let seq0 = renderer.lyrics_aurora_bake_seq();
-            let renders0 = renderer.aurora_opt.stat_cache_renders_d2d;
-            let mean = draw_art_frame(&mut renderer, 0.8);
-            assert_eq!(renderer.lyrics_aurora_bake_seq(), seq0 + 1, "{tier:?}");
-            if let Some(ref gpu) = renderer.lyrics_backdrop_gpu {
-                assert_eq!(gpu.blur_format(), DXGI_FORMAT_R16G16B16A16_FLOAT, "{tier:?}");
-                assert!(gpu.has_transient_surfaces(), "{tier:?}");
-            } else {
-                unsafe {
-                    let mesh = renderer.lyrics_mesh_bmp.as_ref().expect("mesh allocated");
-                    let out = renderer.lyrics_mesh_out_bmp.as_ref().expect("out allocated");
-                    assert_eq!(mesh.GetPixelSize().width, expect_dim, "{tier:?}");
-                    assert_eq!(out.GetPixelSize().height, expect_dim, "{tier:?}");
-                }
-            }
-            if fp16 {
-                assert_eq!(
-                    renderer.aurora_opt.cached_output_dims(),
-                    Some((480, 360)),
-                    "{tier:?} cache must be physical-pixel sized"
-                );
-                assert_eq!(renderer.aurora_opt.stat_cache_renders_d2d, renders0 + 1, "{tier:?}");
-            }
-            assert!(mean[0] + mean[1] + mean[2] > 30.0, "{tier:?} aurora must not be black");
-            match tier {
-                VisualRenderTier::Lossless => lossless_mean = Some(mean),
-                _ => {
-                    let reference = lossless_mean.expect("lossless reference");
-                    for c in 0..3 {
-                        assert!(
-                            (mean[c] - reference[c]).abs() < 0.01,
-                            "{tier:?} mean {mean:?} diverged from Lossless {reference:?}"
-                        );
-                    }
-                }
-            }
-
-            // Switching visual render tier live must NOT drop or force-rebake lyrics aurora surfaces.
-            let next_tier = match tier {
-                VisualRenderTier::Lossless => VisualRenderTier::Eco,
-                VisualRenderTier::Balanced => VisualRenderTier::Lossless,
-                VisualRenderTier::Eco => VisualRenderTier::Balanced,
-            };
-            let seq_before_switch = renderer.lyrics_aurora_bake_seq();
-            let blits_before = renderer.aurora_opt.stat_cache_blits;
-            let renders_before = renderer.aurora_opt.stat_cache_renders_d2d;
-            // Ahead of now, so a slow computer does not reach the next bake in between.
-            renderer.mesh_last_bake_at =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-            renderer.set_visual_render_tier(next_tier);
-            assert!(!renderer.will_lyrics_aurora_rebake(Some(ART_URL), true));
-            let cached_mean = draw_art_frame(&mut renderer, 0.8);
-            assert_eq!(renderer.lyrics_aurora_bake_seq(), seq_before_switch);
-            if fp16 {
-                assert_eq!(renderer.aurora_opt.stat_cache_blits, blits_before + 1);
-                assert_eq!(renderer.aurora_opt.stat_cache_renders_d2d, renders_before);
-                for c in 0..3 {
-                    assert!((cached_mean[c] - mean[c]).abs() < 0.01);
-                }
-            }
-            renderer.set_visual_render_tier(tier);
-
-            // After >= 33 ms elapses, aurora always rebakes smoothly (no pause freeze).
-            renderer.mesh_last_bake_at = Some(std::time::Instant::now());
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            assert!(renderer.will_lyrics_aurora_rebake(Some(ART_URL), true));
-            let _ = draw_art_frame(&mut renderer, 1.6);
-            assert_eq!(renderer.lyrics_aurora_bake_seq(), seq_before_switch + 1, "{tier:?}");
-        }
-
-        // Full frame + partial dirty-rect frame through real present path, then release cache.
-        renderer.set_visual_render_tier(VisualRenderTier::Eco);
-        let pal = palette();
-        renderer.begin_draw(Color::rgb(10, 10, 14));
-        assert!(renderer.draw_lyrics_artwork_mesh_bg(
-            RectF::new(0.0, 0.0, 320.0, 240.0),
-            Some(ART_URL),
-            4.0,
-            0.1,
-            &pal,
-            false,
-        ));
-        renderer.end_draw_and_present(false);
-        let dirty_plan = DirtyFramePlan {
-            dirty_rects_dip: vec![RectF::new(40.0, 40.0, 160.0, 120.0)],
-            force_full: false,
-        };
-        let _ = renderer.begin_draw_dirty(Color::rgb(10, 10, 14), &dirty_plan);
-        assert!(renderer.draw_lyrics_artwork_mesh_bg(
-            RectF::new(0.0, 0.0, 320.0, 240.0),
-            Some(ART_URL),
-            4.2,
-            0.1,
-            &pal,
-            false,
-        ));
-        renderer.end_draw_and_present(false);
-        renderer.release_lyrics_gpu_surfaces();
-        assert_eq!(renderer.aurora_opt.cached_output_dims(), None);
-        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-
-        drop(renderer);
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
-    }
-
     fn upload_solid(renderer: &mut D2DRenderer, url: &str, bgr: [u8; 3]) {
         let pixels = [bgr[0], bgr[1], bgr[2], 255].repeat(64 * 64);
         assert!(renderer.upload_decoded_artwork(
@@ -6778,7 +6293,7 @@ mod aurora_opt_tests {
         if renderer.lyrics_backdrop_gpu.is_some() {
             let start = draw_page(&mut renderer, Some(GREEN));
             assert!(far(red, start) < 8.0, "red={red:?} start={start:?}");
-            renderer.lyrics_backdrop_gpu.as_mut().unwrap().age_crossfade(0.4);
+            renderer.lyrics_backdrop_gpu.as_mut().unwrap().age_crossfade(0.15);
             let half = draw_page(&mut renderer, Some(GREEN));
             assert!(far(red, half) > 20.0, "red={red:?} half={half:?}");
             // The third cover starts from what was on screen, not from a full-strength second one.
@@ -6855,7 +6370,7 @@ mod aurora_opt_tests {
     }
 
     #[test]
-    fn lyrics_backdrop_bright_cover_ceiling_preset_rotation_and_png_proofs() {
+    fn lyrics_blossom_backdrop_modes_antiflash_and_png_proofs() {
         let hwnd = make_host_window();
         let mut renderer = D2DRenderer::new(hwnd, 960, 600, 1.5).expect("D2DRenderer::new");
         let proof_dir = std::env::var("AM_LIGHT_PROOF_DIR")
@@ -6865,128 +6380,121 @@ mod aurora_opt_tests {
             let _ = std::fs::create_dir_all(d);
         }
 
-        // 1. Colorful cover in Dark mode
         upload_art(&mut renderer);
-        renderer.set_light_mode(false);
-        renderer.set_lyrics_aurora_pipeline(LyricsAuroraPipeline::HighPrecision);
-        renderer.begin_draw(Color::rgb(10, 10, 14));
-        assert!(renderer.draw_lyrics_artwork_mesh_bg_with_bands(
-            RectF::new(0.0, 0.0, 640.0, 400.0),
-            Some(ART_URL),
-            6.2,
-            [0.65, 0.55, 0.50],
-            &palette(),
-            true,
-            false,
-        ));
-        unsafe {
-            assert!(renderer.dc.EndDraw(None, None).is_ok());
-        }
+        let pal = palette();
+        let win_rect = RectF::new(0.0, 0.0, 640.0, 400.0);
+
+        let draw_cfg = |r: &mut D2DRenderer,
+                        wr: RectF,
+                        key: Option<&str>,
+                        has_lyr: bool,
+                        bands: [f32; 3],
+                        cfg: &LyricsBackdropConfig,
+                        png: Option<&str>| {
+            r.begin_draw(Color::rgb(10, 10, 14));
+            assert!(r.draw_lyrics_blossom_backdrop(
+                wr,
+                key,
+                key.is_some(),
+                has_lyr,
+                1.0 / 60.0,
+                bands,
+                &pal,
+                cfg,
+                false,
+            ));
+            unsafe {
+                assert!(r.dc.EndDraw(None, None).is_ok());
+            }
+            if let (Some(d), Some(name)) = (&proof_dir, png) {
+                r.save_backbuffer_to_png(&d.join(name)).expect("save proof png");
+            }
+        };
+
+        let mut cfg = LyricsBackdropConfig {
+            mesh_preset: 1,
+            ..Default::default()
+        };
+        draw_cfg(&mut renderer, win_rect, Some(ART_URL), true, [0.55, 0.35, 0.40], &cfg, Some("01_blossom_land_9x9_p1.png"));
+        assert_eq!(renderer.lyrics_aurora_bake_seq(), 1);
+
         if let Some(ref gpu) = renderer.lyrics_backdrop_gpu {
-            let _ = gpu.shader_profile();
             let p0 = gpu.active_preset();
             renderer.notify_lyrics_page_entered(42);
             let p1 = renderer.lyrics_backdrop_gpu.as_ref().unwrap().active_preset();
             assert_ne!(p0, p1, "preset must rotate on lyrics page entry");
         }
-        if let Some(ref d) = proof_dir {
-            renderer
-                .save_backbuffer_to_png(&d.join("01_lyrics_backdrop_colorful_dark.png"))
-                .expect("save colorful dark proof");
-        }
 
-        // 2. Pure-white cover in Dark mode must stay well below overexposure (no flash!)
+        cfg.stage = BackdropStageView::Raw3Layer;
+        draw_cfg(&mut renderer, win_rect, Some(ART_URL), true, [0.2, 0.2, 0.2], &cfg, Some("02_blossom_raw3layer.png"));
+        cfg.stage = BackdropStageView::Blur;
+        draw_cfg(&mut renderer, win_rect, Some(ART_URL), true, [0.2, 0.2, 0.2], &cfg, Some("03_blossom_blurred.png"));
+        cfg.stage = BackdropStageView::Split;
+        cfg.wireframe = true;
+        draw_cfg(&mut renderer, win_rect, Some(ART_URL), true, [0.2, 0.2, 0.2], &cfg, Some("04_blossom_split_wire.png"));
+
+        cfg.stage = BackdropStageView::Final;
+        cfg.wireframe = false;
+        cfg.retro_style = true;
+        draw_cfg(&mut renderer, win_rect, Some(ART_URL), true, [0.6, 0.5, 0.4], &cfg, Some("05_blossom_retro.png"));
+
+        cfg.retro_style = false;
+        cfg.portrait_scrim = true;
+        cfg.mesh_preset = 1;
+        renderer.resize(405, 810, 1.5);
+        draw_cfg(&mut renderer, RectF::new(0.0, 0.0, 270.0, 540.0), Some(ART_URL), true, [0.2, 0.2, 0.2], &cfg, Some("06_blossom_portrait_6x6_p1.png"));
+
+        renderer.resize(960, 600, 1.5);
+        cfg.portrait_scrim = false;
         const WHITE_URL: &str = "https://example.com/pure-white-cover.png";
         let white_px = vec![255u8; 64 * 64 * 4];
-        let white_pal = [Color::rgb(255, 255, 255); 4];
         assert!(renderer.upload_decoded_artwork(
             WHITE_URL.to_string(),
             DecodedArtworkCpu {
                 pixels: white_px,
                 width: 64,
                 height: 64,
-                palette: white_pal,
+                palette: [Color::rgb(255, 255, 255); 4],
             },
             true,
         ));
-        renderer.mesh_last_bake_at = None;
+        draw_cfg(&mut renderer, win_rect, Some(WHITE_URL), true, [0.0; 3], &cfg, None);
         renderer.finish_lyrics_backdrop_crossfade();
-        renderer.begin_draw(Color::rgb(10, 10, 14));
-        assert!(renderer.draw_lyrics_artwork_mesh_bg_with_bands(
-            RectF::new(0.0, 0.0, 640.0, 400.0),
-            Some(WHITE_URL),
-            10.5,
-            [0.5, 0.4, 0.3],
-            &white_pal,
-            true,
-            false,
-        ));
-        unsafe {
-            assert!(renderer.dc.EndDraw(None, None).is_ok());
-        }
-        // Render one more settled frame after cover upload so crossfade_t == 1.0 reflects pure-white art.
-        renderer.mesh_last_bake_at = None;
-        renderer.finish_lyrics_backdrop_crossfade();
-        renderer.begin_draw(Color::rgb(10, 10, 14));
-        assert!(renderer.draw_lyrics_artwork_mesh_bg_with_bands(
-            RectF::new(0.0, 0.0, 640.0, 400.0),
-            Some(WHITE_URL),
-            10.5,
-            [0.5, 0.4, 0.3],
-            &white_pal,
-            true,
-            false,
-        ));
-        unsafe {
-            assert!(renderer.dc.EndDraw(None, None).is_ok());
-        }
-        let (bw, bh, px) = renderer
-            .readback_backbuffer_bgra()
-            .expect("readback white cover dark");
+        draw_cfg(&mut renderer, win_rect, Some(WHITE_URL), true, [0.0; 3], &cfg, Some("07_blossom_white_scrim50.png"));
+
+        let (bw, bh, px) = renderer.readback_backbuffer_bgra().expect("readback white");
         let mut luma_sum = 0.0f64;
         let mut n = 0.0f64;
         for y in (16..bh.saturating_sub(16)).step_by(4) {
             for x in (16..bw.saturating_sub(16)).step_by(4) {
                 let i = ((y * bw + x) * 4) as usize;
-                let b = px[i] as f64 / 255.0;
-                let g = px[i + 1] as f64 / 255.0;
-                let r = px[i + 2] as f64 / 255.0;
-                luma_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                luma_sum += 0.2126 * (px[i + 2] as f64 / 255.0)
+                    + 0.7152 * (px[i + 1] as f64 / 255.0)
+                    + 0.0722 * (px[i] as f64 / 255.0);
                 n += 1.0;
             }
         }
         let mean_luma = luma_sum / n.max(1.0);
-        assert!(
-            mean_luma < 0.62,
-            "pure-white cover in dark mode overexposed! mean_luma={mean_luma:.3}"
-        );
-        if let Some(ref d) = proof_dir {
-            renderer
-                .save_backbuffer_to_png(&d.join("02_lyrics_backdrop_white_antiflash_dark.png"))
-                .expect("save white antiflash dark proof");
-        }
+        assert!(mean_luma < 0.65, "white cover overexposed: mean_luma={mean_luma:.3}");
 
-        // 3. Colorful cover in Light mode (settled after theme switch)
-        renderer.set_light_mode(true);
-        renderer.mesh_last_bake_at = None;
-        renderer.finish_lyrics_backdrop_crossfade();
-        renderer.begin_draw(Color::rgb(245, 245, 250));
-        assert!(renderer.draw_lyrics_artwork_mesh_bg_with_bands(
-            RectF::new(0.0, 0.0, 640.0, 400.0),
+        // Legacy lightweight 8-bit mesh still draws cleanly alongside Blossom.
+        renderer.begin_draw(Color::rgb(10, 10, 14));
+        assert!(renderer.draw_lyrics_backdrop_unified(
+            win_rect,
+            LyricsBackdropStyle::Lightweight,
             Some(ART_URL),
-            6.2,
-            [0.35, 0.30, 0.25],
-            &palette(),
             true,
+            true,
+            1.0 / 60.0,
+            1.2,
+            [0.3, 0.2, 0.1],
+            &pal,
+            &cfg,
             false,
+            None,
         ));
         unsafe {
             assert!(renderer.dc.EndDraw(None, None).is_ok());
-        }
-        if let Some(ref d) = proof_dir {
-            renderer
-                .save_backbuffer_to_png(&d.join("03_lyrics_backdrop_light.png"))
-                .expect("save colorful light proof");
         }
 
         assert_eq!(renderer.total_d2d_end_draw_errors(), 0);

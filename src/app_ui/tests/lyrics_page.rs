@@ -697,6 +697,10 @@ fn blossom_lyrics_lift_and_glow_renders_cleanly() {
     let (mut p, hwnd, com) = Page::new(windows::core::w!("BlossomLyricsProof"));
     p.cover("lp://blossom", [(34, 48, 128), (118, 36, 108), (22, 92, 146)]);
     let song = lyrics::parse_ttml_lyrics(BLOSSOM_TTML, "test").expect("blossom ttml");
+    assert!(
+        !p.ui.settings.lyrics_blossom_base_glow,
+        "base glow must be OFF by default"
+    );
     p.ui.settings.lyrics_blossom_motion = true;
     p.ui.settings.lyrics_blossom_lift_level = 2;
     p.ui.settings.lyrics_blossom_glow_boost = 1.6;
@@ -710,8 +714,20 @@ fn blossom_lyrics_lift_and_glow_renders_cleanly() {
         std::fs::create_dir_all(d).unwrap();
     }
 
-    // 1. English Emphasis Peak ("Watch how every silver wave will Glow")
-    p.play(6.0, 10.35);
+    // 1. Non-emphasized English words have ZERO base glow
+    p.play(6.0, 7.80);
+    assert_eq!(
+        p.ui.lyrics_view.animator.line_states[0].blossom.peak_glow(),
+        0.0,
+        "non-emphasized English words must not emit base glow"
+    );
+    if let Some(ref d) = proof_dir {
+        p.r.save_backbuffer_to_png(&d.join("blossom_en_normal_no_glow.png"))
+            .expect("save en normal png");
+    }
+
+    // 2. English Emphasis Peak ("Watch how every silver wave will Glow")
+    p.play(7.80, 10.35);
     assert!(
         p.ui.lyrics_view.animator.line_states[0].blossom.peak_glow() > 0.15,
         "expected strong emphasis glow on Glow"
@@ -726,26 +742,80 @@ fn blossom_lyrics_lift_and_glow_renders_cleanly() {
         p.r.save_backbuffer_to_png(&d.join("blossom_en_glow.png")).expect("save en png");
     }
 
-    // 2. CJK Character Wave Mid-Sweep ("微光轻轻落在指尖漫过整片海面")
-    p.play(12.3, 17.55);
+    // 3. English emphasis line-end completion ("Glow" at t=11.36s)
+    p.play(10.35, 11.36);
+    assert!(
+        p.ui.lyrics_view.animator.line_states[0].blossom.peak_glow() > 0.25,
+        "expected strong emphasis glow held through line end"
+    );
+    if let Some(ref d) = proof_dir {
+        p.r.save_backbuffer_to_png(&d.join("blossom_en_tail_glow.png"))
+            .expect("save en tail png");
+    }
+
+    // 4. CJK Character Wave Mid-Sweep ("微光轻轻落在指尖漫过整片海面")
+    // Verify silky graduated wave heights across consecutive CJK units (finished > 3.5dp, rising < 3.5dp).
+    p.play(12.3, 17.45);
     let cjk_words = &p.ui.lyrics_view.animator.line_states[1].blossom.words;
-    assert!(cjk_words.iter().any(|w| w.display_lift_dp() > 2.5));
+    assert!(
+        cjk_words.iter().any(|w| w.display_lift_dp() > 3.5),
+        "expected settled earlier CJK chars > 3.5dp"
+    );
+    assert!(
+        cjk_words
+            .iter()
+            .any(|w| w.display_lift_dp() > 0.1 && w.display_lift_dp() < 3.5),
+        "expected actively rising CJK char between 0.1..3.5dp for silky Blossom wave"
+    );
     assert!(cjk_words.iter().all(|w| w.glow_intensity == 0.0));
     if let Some(ref d) = proof_dir {
         p.r.save_backbuffer_to_png(&d.join("blossom_cjk_wave.png")).expect("save cjk png");
     }
 
-    // 3. Hangul 80-frame Motion Echo ("별빛이 천천히 내려와 빛나 영원히")
-    p.play(29.2, 35.15);
-    let ko_words = &p.ui.lyrics_view.animator.line_states[3].blossom.words;
+    // 5. CJK line-end ("面" at t=18.30s)
+    p.play(17.45, 18.30);
+    let cjk_words = &p.ui.lyrics_view.animator.line_states[1].blossom.words;
+    assert!(cjk_words.iter().all(|w| w.glow_intensity == 0.0));
+    if let Some(ref d) = proof_dir {
+        p.r.save_backbuffer_to_png(&d.join("blossom_cjk_tail.png"))
+            .expect("save cjk tail png");
+    }
+
+    // 6. LONG_ASCII single-pass smooth lift ("We are Unstoppable in the Dark")
+    p.play(19.0, 20.30);
+    let long_w = p.ui.lyrics_view.animator.line_states[2]
+        .blossom
+        .words
+        .iter()
+        .find(|w| w.meta.is_long_ascii)
+        .expect("Unstoppable LONG_ASCII word");
+    assert!(long_w.long_ascii_lift_dp() > 0.3);
+    if let Some(ref d) = proof_dir {
+        p.r.save_backbuffer_to_png(&d.join("blossom_long_ascii.png"))
+            .expect("save long ascii png");
+    }
+
+    p.play(20.30, 23.62);
+    if let Some(ref d) = proof_dir {
+        p.r.save_backbuffer_to_png(&d.join("blossom_dark_tail.png"))
+            .expect("save dark tail png");
+    }
+
+    // 7. Hangul 80-frame Motion Echo & line-end tail glow ("별빛이 천천히 내려와 빛나 영원히")
+    p.play(29.2, 36.12);
+    let ko_last = p.ui.lyrics_view.animator.line_states[3]
+        .blossom
+        .words
+        .last()
+        .expect("final Hangul unit");
     assert!(
-        ko_words
-            .iter()
-            .any(|w| w.meta.native_echo && w.glow_intensity > 0.10 && w.sample_char_echo(0).is_some()),
-        "expected Hangul syllable with native echo & glow at t=35.15"
+        ko_last.glow_intensity > 0.25 && ko_last.sample_char_echo(0).is_some(),
+        "expected final Hangul syllable with echo & glow > 0.25 at t=36.12, got glow={}",
+        ko_last.glow_intensity
     );
     if let Some(ref d) = proof_dir {
-        p.r.save_backbuffer_to_png(&d.join("blossom_ko_echo.png")).expect("save ko png");
+        p.r.save_backbuffer_to_png(&d.join("blossom_ko_tail_echo.png"))
+            .expect("save ko tail png");
     }
 
     assert_eq!(p.r.total_d2d_end_draw_errors(), 0);

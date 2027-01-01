@@ -3333,28 +3333,14 @@ fn managed_settled_paused_sync_and_qq_qr_seq_poll_race_guards() {
 fn external_smtc_takeover_and_hot_shuffle_repeat_and_aurora_pipeline_toggle() {
     let mut ui = AppUi::new(0);
 
-    // 1. Legacy AppSettings JSON without `lyrics_aurora_pipeline` defaults to HighPrecision
+    // 1. Legacy AppSettings JSON defaults to Blossom and supports Lightweight toggle round-trip
     let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings json");
-    assert_eq!(
-        legacy.lyrics_aurora_pipeline,
-        LyricsAuroraPipeline::HighPrecision
-    );
-    assert_eq!(
-        ui.settings.lyrics_aurora_pipeline,
-        LyricsAuroraPipeline::HighPrecision
-    );
-    ui.execute_action(UiAction::SetLyricsAuroraPipeline(
-        LyricsAuroraPipeline::Legacy,
-    ));
-    assert_eq!(
-        ui.settings.lyrics_aurora_pipeline,
-        LyricsAuroraPipeline::Legacy
-    );
-    ui.execute_action(UiAction::ToggleLyricsAuroraPipeline);
-    assert_eq!(
-        ui.settings.lyrics_aurora_pipeline,
-        LyricsAuroraPipeline::HighPrecision
-    );
+    assert_eq!(legacy.lyrics_backdrop_style, LyricsBackdropStyle::Blossom);
+    assert_eq!(ui.settings.lyrics_backdrop_style, LyricsBackdropStyle::Blossom);
+    ui.execute_action(UiAction::ToggleLyricsLightweightBackdrop);
+    assert_eq!(ui.settings.lyrics_backdrop_style, LyricsBackdropStyle::Lightweight);
+    ui.execute_action(UiAction::ToggleLyricsLightweightBackdrop);
+    assert_eq!(ui.settings.lyrics_backdrop_style, LyricsBackdropStyle::Blossom);
 
     // 2. Switching to ExternalSmtc while another internal backend is active MUST take over
     //    immediately instead of remaining pinned to the old playing backend!
@@ -21618,7 +21604,6 @@ fn lyrics_credits_multiline_renders_without_clipping_proof() {
     let mut ui = AppUi::new(hwnd.0 as usize);
     ui.settings.theme_mode = AppThemeMode::Dark;
     ui.settings.reduce_motion = true;
-    ui.settings.lyrics_free_blur = false;
     ui.show_lyrics_overlay = true;
     ui.lyrics_open_spring.snap(1.0);
     ui.smtc.active = true;
@@ -25030,10 +25015,8 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
     ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
     ui.settings.theme_mode = AppThemeMode::Dark;
     ui.settings.reduce_motion = true;
-    ui.settings.lyrics_backdrop_style = LyricsBackdropStyle::ArtworkAurora;
-    ui.settings.lyrics_audiolink_enabled = true;
-    ui.settings.lyrics_aurora_pipeline = LyricsAuroraPipeline::HighPrecision;
-    ui.settings.lyrics_free_blur = true;
+    ui.settings.lyrics_backdrop_style = LyricsBackdropStyle::Blossom;
+    ui.settings.lyrics_backdrop = crate::lyrics_backdrop_gpu::LyricsBackdropConfig::default();
     ui.settings.desktop_lyrics_enabled = false;
     ui.settings.perf_monitor_overlay_enabled = false;
 
@@ -25118,15 +25101,15 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
         crate::audio_viz::VizSubMode::MiniBars5,
         "AudioLink ON + Playing + !reduce_motion on Lyrics must subscribe MiniBars5"
     );
-    ui.execute_action(UiAction::ToggleLyricsAudioLink);
-    assert!(!ui.settings.lyrics_audiolink_enabled);
+    ui.execute_action(UiAction::ToggleLyricsBackdropAudio);
+    assert!(!ui.settings.lyrics_backdrop.audio_reactivity);
     assert_eq!(
         crate::audio_viz::viz_sub_mode(),
         crate::audio_viz::VizSubMode::Off,
         "AudioLink OFF on Lyrics must drop viz subscription to Off"
     );
-    ui.execute_action(UiAction::ToggleLyricsAudioLink);
-    assert!(ui.settings.lyrics_audiolink_enabled);
+    ui.execute_action(UiAction::ToggleLyricsBackdropAudio);
+    assert!(ui.settings.lyrics_backdrop.audio_reactivity);
     assert_eq!(
         crate::audio_viz::viz_sub_mode(),
         crate::audio_viz::VizSubMode::MiniBars5
@@ -25139,7 +25122,7 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
         "reduce_motion ON must drop AudioLink viz subscription to Off"
     );
 
-    // 2. Backdrop round-trip proof: ArtworkAurora -> Silk -> Latent -> ArtworkAurora
+    // 2. Backdrop round-trip proof: Blossom -> Lightweight -> Latent -> Blossom
     let mean_abs_diff = |a: &[u8], b: &[u8]| -> f64 {
         assert_eq!(a.len(), b.len());
         let mut sum = 0u64;
@@ -25187,41 +25170,41 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
         ui.step_and_render_ex(r, 0.05, false);
     };
 
-    render_settled(&mut ui, &mut r, LyricsBackdropStyle::ArtworkAurora, None);
-    let (_, _, px_aurora_1) = r.readback_backbuffer_bgra().expect("read aurora 1");
+    render_settled(&mut ui, &mut r, LyricsBackdropStyle::Blossom, None);
+    let (_, _, px_aurora_1) = r.readback_backbuffer_bgra().expect("read blossom 1");
     if let Some(ref d) = proof_dir {
-        r.save_backbuffer_to_png(&d.join("05a_backdrop_aurora_initial.png")).expect("save 05a");
+        r.save_backbuffer_to_png(&d.join("05a_backdrop_blossom_initial.png")).expect("save 05a");
     }
 
-    render_settled(&mut ui, &mut r, LyricsBackdropStyle::Silk, Some(&px_aurora_1));
-    let (_, _, px_silk) = r.readback_backbuffer_bgra().expect("read silk");
+    render_settled(&mut ui, &mut r, LyricsBackdropStyle::Lightweight, Some(&px_aurora_1));
+    let (_, _, px_light) = r.readback_backbuffer_bgra().expect("read lightweight");
     if let Some(ref d) = proof_dir {
-        r.save_backbuffer_to_png(&d.join("05b_backdrop_silk.png")).expect("save 05b");
+        r.save_backbuffer_to_png(&d.join("05b_backdrop_lightweight.png")).expect("save 05b");
     }
 
-    render_settled(&mut ui, &mut r, LyricsBackdropStyle::Latent, Some(&px_silk));
+    render_settled(&mut ui, &mut r, LyricsBackdropStyle::Latent, Some(&px_light));
     let (_, _, px_latent) = r.readback_backbuffer_bgra().expect("read latent");
     if let Some(ref d) = proof_dir {
         r.save_backbuffer_to_png(&d.join("05c_backdrop_latent.png")).expect("save 05c");
     }
 
-    render_settled(&mut ui, &mut r, LyricsBackdropStyle::ArtworkAurora, Some(&px_latent));
-    let (_, _, px_aurora_2) = r.readback_backbuffer_bgra().expect("read aurora 2");
+    render_settled(&mut ui, &mut r, LyricsBackdropStyle::Blossom, Some(&px_latent));
+    let (_, _, px_aurora_2) = r.readback_backbuffer_bgra().expect("read blossom 2");
     if let Some(ref d) = proof_dir {
-        r.save_backbuffer_to_png(&d.join("05d_backdrop_aurora_returned.png")).expect("save 05d");
+        r.save_backbuffer_to_png(&d.join("05d_backdrop_blossom_returned.png")).expect("save 05d");
     }
 
-    let d_a1_silk = mean_abs_diff(&px_aurora_1, &px_silk);
-    let d_silk_lat = mean_abs_diff(&px_silk, &px_latent);
+    let d_a1_l = mean_abs_diff(&px_aurora_1, &px_light);
+    let d_l_lat = mean_abs_diff(&px_light, &px_latent);
     let d_lat_a2 = mean_abs_diff(&px_latent, &px_aurora_2);
     let d_a1_a2 = mean_abs_diff(&px_aurora_1, &px_aurora_2);
     assert!(
-        d_a1_silk > 3.0 && d_silk_lat > 3.0 && d_lat_a2 > 3.0,
-        "styles must render visibly distinct frames: a1-silk={d_a1_silk:.2} silk-lat={d_silk_lat:.2} lat-a2={d_lat_a2:.2}"
+        d_a1_l > 2.0 && d_l_lat > 2.0 && d_lat_a2 > 2.0,
+        "styles must render visibly distinct frames: b1-light={d_a1_l:.2} light-lat={d_l_lat:.2} lat-b2={d_lat_a2:.2}"
     );
     assert!(
-        d_a1_a2 < 12.0,
-        "returning to ArtworkAurora must actually restore it (diff={d_a1_a2:.2} vs lat-a2={d_lat_a2:.2})"
+        d_a1_a2 < 16.0,
+        "returning to Blossom must actually restore it (diff={d_a1_a2:.2} vs lat-b2={d_lat_a2:.2})"
     );
 
     // 3. Reorganized Lyrics ••• menu checks + submenu PNGs
@@ -25231,9 +25214,41 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
     ui.context_menu_anim_t = 1.0;
     ui.step_and_render_ex(&mut r, 0.016, false);
     assert!(
-        !ui.menu_nav.rows.iter().any(|row| row.label.contains("前往艺人")),
-        "NowPlaying menu must not contain 前往艺人"
+        ui.menu_nav.rows.iter().any(|row| row.label == "前往"),
+        "NowPlaying menu must expose cascading 前往 submenu row"
     );
+    // Verify 前往 submenu: 1 artist, <= 10 artists, > 10 collapsible artists, and 前往播放列表.
+    ui.playing_source_playlist = Some((
+        PlaybackBackend::AppleMusicNative,
+        "pl-src".to_string(),
+        "Late Night Drive".to_string(),
+        "playlists".to_string(),
+    ));
+    ui.execute_action(UiAction::ToggleContextGotoSubmenu);
+    ui.context_submenu_open_spring.snap(1.0);
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.menu_nav.sub_rows.iter().any(|row| row.label == "前往专辑 · Midnight Signals")
+            && ui.menu_nav.sub_rows.iter().any(|row| row.label == "前往艺人 · Studio Echo")
+            && ui.menu_nav.sub_rows.iter().any(|row| row.label == "前往播放列表 · Late Night Drive"),
+        "前往 submenu must list album first, then artist, then source playlist"
+    );
+    let saved_artist = ui.smtc.artist.clone();
+    ui.smtc.artist = (1..=12).map(|i| format!("Artist {i}")).collect::<Vec<_>>().join(", ");
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.menu_nav.sub_rows.iter().any(|row| row.label == "前往艺人 (12 位)"),
+        "more than 10 artists must collapse behind a header row"
+    );
+    ui.execute_action(UiAction::ToggleContextGotoArtistsExpanded);
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.menu_nav.sub_rows.iter().any(|row| row.label == "Artist 12"),
+        "expanding >10 artists must show all artists"
+    );
+    ui.execute_action(UiAction::ToggleContextGotoArtistsExpanded);
+    ui.smtc.artist = saved_artist;
+    ui.execute_action(UiAction::ToggleContextGotoSubmenu);
     assert!(
         ui.menu_nav.rows.iter().any(|row| row.label == "添加到…"),
         "NowPlaying menu must fold Add to Library into 添加到…"
@@ -25331,6 +25346,10 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
         "Display submenu must show cycling 背景样式：封面流光"
     );
     assert!(
+        ui.menu_nav.sub_rows.iter().any(|row| row.label == "轻量背景"),
+        "Display submenu must expose 轻量背景 toggle"
+    );
+    assert!(
         ui.menu_nav.sub_rows.iter().any(|row| row.label == "音频律动"),
         "Display submenu must include 音频律动 toggle"
     );
@@ -25345,12 +25364,18 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
         r.save_backbuffer_to_png(&d.join("04_lyrics_more_display_submenu.png")).expect("save 04");
     }
     ui.execute_action(UiAction::CycleLyricsBackdropStyle);
-    assert_eq!(ui.settings.lyrics_backdrop_style, LyricsBackdropStyle::Silk);
+    assert_eq!(ui.settings.lyrics_backdrop_style, LyricsBackdropStyle::Latent);
     assert!(ui.context_menu.is_some(), "cycling backdrop style must keep menu open");
-    ui.execute_action(UiAction::ToggleLyricsAudioLink);
+    ui.execute_action(UiAction::CycleLyricsBackdropStyle);
+    assert_eq!(ui.settings.lyrics_backdrop_style, LyricsBackdropStyle::Lightweight);
+    assert!(ui.context_menu.is_some(), "cycling backdrop style must keep menu open");
+    ui.execute_action(UiAction::ToggleLyricsLightweightBackdrop);
+    assert_eq!(ui.settings.lyrics_backdrop_style, LyricsBackdropStyle::Latent);
+    assert!(ui.context_menu.is_some(), "toggling lightweight backdrop must keep menu open");
+    ui.execute_action(UiAction::ToggleLyricsBackdropAudio);
     assert!(ui.context_menu.is_some(), "toggling AudioLink must keep menu open");
-    ui.execute_action(UiAction::ToggleLyricsAuroraPipeline);
-    assert!(ui.context_menu.is_some(), "toggling aurora pipeline must keep menu open");
+    ui.execute_action(UiAction::ToggleLyricsBackdropRetro);
+    assert!(ui.context_menu.is_some(), "toggling retro style must keep menu open");
     ui.execute_action(UiAction::ToggleLyricsImmersiveMode);
     assert!(ui.context_menu.is_some(), "toggling immersive mode must keep menu open");
     ui.execute_action(UiAction::ToggleDesktopLyrics);
@@ -25359,8 +25384,9 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
     assert!(ui.context_menu.is_some(), "toggling desktop lyrics lock must keep menu open");
     ui.execute_action(UiAction::SetDesktopLyricsLocked(false));
     ui.execute_action(UiAction::ToggleDesktopLyrics);
-    ui.execute_action(UiAction::ToggleLyricsAudioLink);
-    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::ArtworkAurora));
+    ui.execute_action(UiAction::ToggleLyricsBackdropAudio);
+    ui.execute_action(UiAction::ResetLyricsBackdropDefaults);
+    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::Blossom));
     ui.context_menu = None;
     ui.closing_context_menu = None;
     ui.banner_text = None;

@@ -233,11 +233,9 @@ impl AppUi {
                         .await
                         .map(|(id, nm)| ("qq-artist".to_string(), id, nm))
                 }
-                PlaybackBackend::KuGou => kugou_api::search_catalog(&clean, kg_ck.as_deref())
+                PlaybackBackend::KuGou => kugou_api::resolve_artist_by_name(&clean, kg_ck.as_deref())
                     .await
-                    .ok()
-                    .and_then(|sr| sr.artists.into_iter().next())
-                    .map(|a| (a.kind, a.id, a.title)),
+                    .map(|(id, nm)| ("kg-artist".to_string(), id, nm)),
                 PlaybackBackend::Local => local_media::search_library(&local_sources, &clean)
                     .await
                     .ok()
@@ -265,6 +263,10 @@ impl AppUi {
                     name,
                 });
             } else if get_active_playback_backend() == backend {
+                let _ = tx.send(AsyncMsg::ResolvedArtistNavFailed {
+                    backend,
+                    name: clean.clone(),
+                });
                 let _ = tx.send(AsyncMsg::BannerError(format!(
                     "未找到艺人“{clean}”"
                 )));

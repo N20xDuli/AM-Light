@@ -1746,7 +1746,7 @@ mod app_settings_bridge {
                 frontier_wave: settings.lyrics_frontier_wave,
                 cjk_shear: settings.lyrics_cjk_wave_shear,
                 end_hold_glow: settings.lyrics_end_hold_glow,
-                free_blur: settings.lyrics_free_blur,
+                free_blur: false,
                 blur_downsample: settings.lyrics_blur_downsample,
                 hide_trad_trans: settings.lyrics_auto_hide_trad_zh_translation,
             },
@@ -1852,7 +1852,6 @@ mod app_settings_bridge {
         settings.lyrics_frontier_wave = preset.main.frontier_wave;
         settings.lyrics_cjk_wave_shear = preset.main.cjk_shear;
         settings.lyrics_end_hold_glow = preset.main.end_hold_glow;
-        settings.lyrics_free_blur = preset.main.free_blur;
         settings.lyrics_blur_downsample = preset.main.blur_downsample;
         settings.lyrics_auto_hide_trad_zh_translation = preset.main.hide_trad_trans;
 
@@ -2393,7 +2392,6 @@ mod tests {
         src.lyrics_frontier_wave = false;
         src.lyrics_cjk_wave_shear = false;
         src.lyrics_end_hold_glow = false;
-        src.lyrics_free_blur = true;
         src.lyrics_auto_hide_trad_zh_translation = false;
         src.desktop_lyrics_font_size = 34.0;
         src.desktop_lyrics_font_weight = 400;
@@ -2453,7 +2451,6 @@ mod tests {
         assert!(!dst.lyrics_frontier_wave);
         assert!(!dst.lyrics_cjk_wave_shear);
         assert!(!dst.lyrics_end_hold_glow);
-        assert!(dst.lyrics_free_blur);
         assert!(!dst.lyrics_auto_hide_trad_zh_translation);
         assert!((dst.desktop_lyrics_font_size - 34.0).abs() < 1e-4);
         assert_eq!(dst.desktop_lyrics_font_weight, 400);

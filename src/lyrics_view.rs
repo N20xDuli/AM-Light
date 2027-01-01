@@ -14,8 +14,9 @@ use crate::lyrics::{
     LyricsLiftDistance, LyricsSourcePref, NonEmphasisLyricsEffect, ParsedLyrics, Spring1D,
 };
 use crate::lyrics_blossom::{
-    clamp_glow_boost, eval_blossom_glyph_matrix, inverse_map_sweep_x, BlossomMotionConfig,
-    BlossomWordState, BLOSSOM_FEATHER_DIP,
+    clamp_glow_boost, eval_blossom_glyph_matrix, eval_blossom_progress_visual,
+    inverse_map_sweep_x, BlossomMarqueeSyncGroup, BlossomMotionConfig, BlossomWordState,
+    BLOSSOM_FEATHER_DIP,
 };
 pub use crate::lyrics::LyricsEmphasisEffectConfig;
 use crate::motion_art::MotionFrameSnapshot;
@@ -374,6 +375,61 @@ pub fn eval_lyric_line_glow_eligibility(
     non_emph_fx: NonEmphasisLyricsEffect,
 ) -> bool {
     use_vector_layer || (!has_word_sync && non_emph_fx.glow())
+}
+
+/// Evaluates continuous row-wide linear sweep endpoints `(row_x0, row_x1)` for one visual row.
+/// - Centers the 30 DIP feather directly on `edge_x` in the row interior (0 DIP sweep lag for CJK & Latin).
+/// - Smoothly ramps in at row start (zero premature bleed) and advances past `max_x + overhang`
+///   by row end (100% full brightness & glow even on 1.14x scaled/spread final letters).
+#[inline]
+fn eval_blossom_row_sweep_endpoints(
+    min_x: f32,
+    max_x: f32,
+    edge_x: f32,
+    has_edge: bool,
+    all_done: bool,
+    font_sz: f32,
+    is_rtl: bool,
+    feather_dip: f32,
+) -> (f32, f32) {
+    if !min_x.is_finite() || !max_x.is_finite() {
+        return (0.0, 0.0);
+    }
+    let row_w = (max_x - min_x).max(1.0);
+    let feather = feather_dip.min(row_w * 0.85).max(10.0);
+    let half_f = feather * 0.5;
+    let overhang = (font_sz * 0.55).max(16.0);
+    if !has_edge {
+        return if is_rtl {
+            (max_x + feather + 4.0, max_x + 4.0)
+        } else {
+            (min_x - feather - 4.0, min_x - 4.0)
+        };
+    }
+    if all_done {
+        return if is_rtl {
+            (min_x - overhang, min_x - overhang - feather)
+        } else {
+            (max_x + overhang, max_x + overhang + feather)
+        };
+    }
+    let prog = if is_rtl {
+        (max_x - edge_x).clamp(0.0, row_w)
+    } else {
+        (edge_x - min_x).clamp(0.0, row_w)
+    };
+    let ramp_in = (half_f * 1.2).min(row_w * 0.25).max(1.0);
+    let ramp_out = (half_f + overhang).min(row_w * 0.35).max(1.0);
+    let t_in = (prog / ramp_in).clamp(0.0, 1.0);
+    let t_out = ((prog - (row_w - ramp_out)) / ramp_out).clamp(0.0, 1.0);
+    let shift = -half_f * (1.0 - t_in) + (half_f + overhang) * t_out;
+    if is_rtl {
+        let center = max_x - prog - shift;
+        (center + half_f, center - half_f)
+    } else {
+        let center = min_x + prog + shift;
+        (center - half_f, center + half_f)
+    }
 }
 
 /// Computes integer-second conserved progress timestamps `(elapsed_sec, rem_sec, total_sec)` so
@@ -877,7 +933,6 @@ pub enum LyricsHitAction {
     ImportLocalLyrics,
     ToggleTranslation,
     OpenTranslationMenu(RectF),
-    ToggleFreeBlur,
     ToggleImmersiveMode,
     OpenMoreMenu(RectF),
     ToggleLikeCurrentTrack,
@@ -1618,7 +1673,6 @@ pub struct LyricsViewState {
     pub queue_column_rect: RectF,
     pub left_enlarged: bool,
     pub center_axis: bool,
-    pub music_free_blur: bool,
     /// Dedicated toggle for restrained localized CJK / ideographic frontier wave distortion.
     /// Toggling OFF disables ALL CJK wave shear cleanly while keeping English long-word float.
     pub cjk_wave_shear: bool,
@@ -1731,6 +1785,8 @@ pub struct LyricsViewState {
     cached_queue_active_key: (u64, usize, usize, String, String, String),
     cached_queue_active_idx: Option<usize>,
     marquee_start_time: std::time::Instant,
+    marquee_epoch_start: std::time::Instant,
+    blossom_marquee: BlossomMarqueeSyncGroup,
     marquee_overflow_dims: Option<(f32, f32)>,
     marquee_reduce_motion: bool,
     last_seen_aurora_bake_seq: u64,
@@ -1739,6 +1795,7 @@ pub struct LyricsViewState {
     last_draw_win_size: (i32, i32),
     last_draw_cover_rect: RectF,
     last_draw_title_rect: RectF,
+    last_draw_artist_rect: RectF,
     pub last_draw_dots_btn_rect: RectF,
     pub last_draw_translate_btn_rect: RectF,
     last_draw_progress_area_rect: RectF,
@@ -1770,8 +1827,12 @@ pub struct LyricsViewState {
     pub audiolink_enabled: bool,
     /// Live WASAPI beat pulse forwarded from `AppUi` when `audiolink_enabled` is on.
     pub live_beat_pulse: f32,
-    /// True while a backdrop style/pipeline/cover-ready crossfade is active.
+    /// True while a backdrop style/cover-ready crossfade is active.
     backdrop_style_fading: bool,
+    /// LyricsBlossom dynamic backdrop parameters mirrored from `AppSettings`.
+    pub backdrop_config: crate::lyrics_backdrop_gpu::LyricsBackdropConfig,
+    /// Clamped frame dt recorded during the last `step(...)` call.
+    last_step_dt_sec: f32,
     /// Whether the most recently drawn track had a non-empty title (guards transient missing art).
     last_has_active_track: bool,
     /// Last verified non-black cached artwork key (used to avoid dark mini-cover flashes).
@@ -1820,7 +1881,6 @@ impl Default for LyricsViewState {
             queue_column_rect: RectF::default(),
             left_enlarged: true,
             center_axis: false,
-            music_free_blur: false,
             cjk_wave_shear: true,
             latin_long_word_float: true,
             latin_letter_spacing: LyricsLatinLetterSpacing::Compact,
@@ -1908,6 +1968,8 @@ impl Default for LyricsViewState {
             cached_queue_active_key: (u64::MAX, 0, 0, String::new(), String::new(), String::new()),
             cached_queue_active_idx: None,
             marquee_start_time: std::time::Instant::now(),
+            marquee_epoch_start: std::time::Instant::now(),
+            blossom_marquee: BlossomMarqueeSyncGroup::new(),
             marquee_overflow_dims: None,
             marquee_reduce_motion: false,
             last_seen_aurora_bake_seq: 0,
@@ -1916,6 +1978,7 @@ impl Default for LyricsViewState {
             last_draw_win_size: (0, 0),
             last_draw_cover_rect: RectF::default(),
             last_draw_title_rect: RectF::default(),
+            last_draw_artist_rect: RectF::default(),
             last_draw_dots_btn_rect: RectF::default(),
             last_draw_translate_btn_rect: RectF::default(),
             last_draw_progress_area_rect: RectF::default(),
@@ -1935,10 +1998,12 @@ impl Default for LyricsViewState {
             pointer_idle_sec: 0.0,
             aurora_fading: false,
             cover_brightness: 0.0,
-            backdrop_style: crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora,
+            backdrop_style: crate::d2d_renderer::LyricsBackdropStyle::Blossom,
             audiolink_enabled: true,
             live_beat_pulse: 0.0,
             backdrop_style_fading: false,
+            backdrop_config: crate::lyrics_backdrop_gpu::LyricsBackdropConfig::default(),
+            last_step_dt_sec: 1.0 / 60.0,
             last_has_active_track: false,
             last_valid_artwork_key: None,
             cloudy_time_sec: 0.0,
@@ -2351,10 +2416,10 @@ impl LyricsViewState {
     /// Pre-frame check for whether the upcoming Lyrics frame will rebake the full-window aurora.
     #[inline]
     pub fn will_aurora_rebake(&self, r: &D2DRenderer, artwork_key: Option<&str>) -> bool {
-        self.backdrop_style != crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+        self.backdrop_style != crate::d2d_renderer::LyricsBackdropStyle::Lightweight
             || r.lyrics_style_is_crossfading()
             || !self.last_draw_drew_mesh
-            || r.will_lyrics_aurora_rebake(artwork_key, self.music_free_blur)
+            || r.will_lyrics_aurora_rebake(artwork_key, self.backdrop_style)
     }
 
     /// Computes conservative dynamic dirty rectangles for `Present1` partial presentation on
@@ -2406,12 +2471,16 @@ impl LyricsViewState {
                 rects.push(c);
             }
         }
-        if self.has_active_marquee()
-            && self.last_draw_title_rect.w > 1.0
-            && self.last_draw_title_rect.h > 1.0
-        {
-            if let Some(c) = clamp_win(self.last_draw_title_rect.inset(-6.0, -4.0)) {
-                rects.push(c);
+        if self.has_active_marquee() {
+            if self.last_draw_title_rect.w > 1.0 && self.last_draw_title_rect.h > 1.0 {
+                if let Some(c) = clamp_win(self.last_draw_title_rect.inset(-6.0, -4.0)) {
+                    rects.push(c);
+                }
+            }
+            if self.last_draw_artist_rect.w > 1.0 && self.last_draw_artist_rect.h > 1.0 {
+                if let Some(c) = clamp_win(self.last_draw_artist_rect.inset(-6.0, -4.0)) {
+                    rects.push(c);
+                }
             }
         }
         if self.last_draw_had_motion_cover
@@ -2712,6 +2781,9 @@ impl LyricsViewState {
         if self.marquee_reduce_motion {
             return false;
         }
+        if self.blossom_marquee.is_scrolling() {
+            return true;
+        }
         let Some((text_w, box_w)) = self.marquee_overflow_dims else {
             return false;
         };
@@ -2732,6 +2804,10 @@ impl LyricsViewState {
     pub fn marquee_pause_remaining_sec(&self) -> Option<f32> {
         if self.marquee_reduce_motion {
             return None;
+        }
+        let now_sec = self.marquee_epoch_start.elapsed().as_secs_f64();
+        if let Some(rem) = self.blossom_marquee.next_wake_sec(now_sec) {
+            return Some(rem);
         }
         let (text_w, box_w) = self.marquee_overflow_dims?;
         let elapsed = self.marquee_start_time.elapsed().as_secs_f32();
@@ -2844,6 +2920,7 @@ impl LyricsViewState {
                 self.paused_frozen_acoustic_lat = None;
                 self.last_playing_acoustic_lat = None;
                 self.marquee_start_time = std::time::Instant::now();
+                self.blossom_marquee.reset();
                 if self
                     .translation_track_override
                     .as_ref()
@@ -2916,6 +2993,7 @@ impl LyricsViewState {
             1.0 / 60.0
         };
         let phase_dt = dt.min(0.10);
+        self.last_step_dt_sec = phase_dt;
         let speed = if is_playing {
             0.34 + bass_energy * 0.65
         } else {
@@ -2923,7 +3001,7 @@ impl LyricsViewState {
         };
         // Always advance flowing aurora phase so「减弱动态效果」/「降低透明度」never freeze the lyrics aurora!
         self.mesh_phase_acc = (self.mesh_phase_acc + f64::from(phase_dt * speed))
-            % crate::lyrics_backdrop_gpu::PHASE_LOOP_SEC;
+            % 471_240.0;
         self.mesh_phase = self.mesh_phase_acc as f32;
 
         if let Some(pal) = target_palette {
@@ -3271,8 +3349,8 @@ impl LyricsViewState {
         }
     }
 
-    /// The album's colours (or AudioLink shader) that flow behind the page.
-    /// Returns whether the backdrop is artwork/shader-driven rather than the fallback orbs.
+    /// Renders the active lyrics backdrop (`Blossom` / `Lightweight` / `Latent`) behind the page.
+    /// Returns whether the backdrop rendered cleanly rather than falling back to a flat/orb fill.
     fn draw_backdrop(
         &self,
         r: &mut D2DRenderer,
@@ -3280,8 +3358,11 @@ impl LyricsViewState {
         artwork_key: Option<&str>,
         bass_energy: f32,
     ) -> bool {
-        let (phase, palette, free) = (self.mesh_phase, &self.smooth_palette, self.music_free_blur);
-        let bands = if self.audiolink_enabled && !self.animator.reduce_motion {
+        let has_lyrics = self.center_layout_spring.target < 0.5;
+        let audiolink_active = self.audiolink_enabled && !self.animator.reduce_motion;
+        let bands = if self.backdrop_style == crate::d2d_renderer::LyricsBackdropStyle::Blossom {
+            self.audio_bands
+        } else if audiolink_active {
             [
                 bass_energy.clamp(0.0, 1.0),
                 self.audio_bands[1].clamp(0.0, 1.0),
@@ -3290,7 +3371,7 @@ impl LyricsViewState {
         } else {
             [0.0; 3]
         };
-        let beat_pulse = if self.audiolink_enabled && !self.animator.reduce_motion {
+        let beat_pulse = if audiolink_active {
             self.cloudy_beat_pulse.clamp(0.0, 1.0)
         } else {
             0.0
@@ -3322,14 +3403,17 @@ impl LyricsViewState {
             self.backdrop_style,
             artwork_key,
             self.last_has_active_track,
-            phase,
+            has_lyrics,
+            self.last_step_dt_sec,
+            self.mesh_phase,
             bands,
-            palette,
-            free,
+            &self.smooth_palette,
+            &self.backdrop_config,
             self.animator.reduce_motion,
             cloudy_params.as_ref(),
         )
     }
+
 
     /// Leaves `shown` of the page drawn last, over its background.
     pub fn fade_content(
@@ -3466,14 +3550,14 @@ impl LyricsViewState {
         self.backdrop_style_fading = r.lyrics_style_is_crossfading();
         self.aurora_fading = drew_mesh && r.lyrics_aurora_is_fading();
         self.cover_brightness = if drew_mesh
-            && self.backdrop_style == crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+            && self.backdrop_style == crate::d2d_renderer::LyricsBackdropStyle::Blossom
         {
             r.lyrics_cover_brightness()
         } else {
             0.0
         };
         self.last_frame_aurora_rebaked = self.backdrop_style
-            != crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+            != crate::d2d_renderer::LyricsBackdropStyle::Lightweight
             || self.backdrop_style_fading
             || !drew_mesh
             || new_aurora_seq != prev_aurora_seq
@@ -3861,6 +3945,7 @@ impl LyricsViewState {
             &smtc.title,
             title_rect,
             stage.title_sz,
+            ctrl_scale,
             1.0,
             reduce_motion,
         );
@@ -3908,24 +3993,36 @@ impl LyricsViewState {
             });
         }
         // Clean borderless `•••` icon centered vertically with title/artist block
+        let plus_on = self.blossom_cfg.enabled;
         self.last_draw_dots_btn_rect = dots_btn;
         let dots_h = self.controls.hover(LyricsControl::More);
         let dots_plate = self.controls.plate_alpha(LyricsControl::More, 0.10, 0.0, 0.20);
-        if dots_plate > 0.004 {
-            r.fill_rounded_rect(
-                dots_btn,
-                dots_btn.h * 0.5,
-                Color::rgba(255, 255, 255, dots_plate),
+        r.with_plus_lighter(plus_on, |r| {
+            if dots_plate > 0.004 {
+                r.fill_rounded_rect(
+                    dots_btn,
+                    dots_btn.h * 0.5,
+                    Color::rgba(255, 255, 255, dots_plate),
+                );
+            }
+            r.draw_icon(
+                SfIcon::MoreDots,
+                centered_square(
+                    dots_btn,
+                    dots_btn.w * 0.54 * self.controls.glyph_scale(LyricsControl::More),
+                ),
+                Color::rgba(
+                    255,
+                    255,
+                    255,
+                    if plus_on {
+                        0.58 + 0.42 * dots_h
+                    } else {
+                        0.68 + 0.32 * dots_h
+                    },
+                ),
             );
-        }
-        r.draw_icon(
-            SfIcon::MoreDots,
-            centered_square(
-                dots_btn,
-                dots_btn.w * 0.54 * self.controls.glyph_scale(LyricsControl::More),
-            ),
-            Color::rgba(255, 255, 255, 0.68 + 0.32 * dots_h),
-        );
+        });
         self.hit_zones.push(LyricsHitZone {
             rect: min_target(dots_btn, 32.0),
             action: LyricsHitAction::OpenMoreMenu(dots_btn),
@@ -3938,19 +4035,27 @@ impl LyricsViewState {
             playback_loading,
             artist_rect,
             stage.artist_sz,
+            ctrl_scale,
             0.66,
             reduce_motion,
         );
 
-        // Interactive Progress Scrubber (unified loading animation & flicker-free smooth fill)
+        // Interactive Progress Scrubber (LyricsBlossom critically-damped 1.0->2.0 hover spring &
+        // dual-pass capsule kPlus blending: idle track 50 + fill 100 = 150/255 -> hover 100 + 255)
         let prog_bar = stage.prog_bar;
         let prog_hov = self.controls.hover(LyricsControl::Progress);
         let prog_held = self.controls.press(LyricsControl::Progress);
-        let track_idle_h = (5.2 * ctrl_scale).clamp(4.2, 8.0);
-        let track_hov_h = (7.5 * ctrl_scale).clamp(6.0, 11.0);
-        let track_h = track_idle_h
-            + (track_hov_h - track_idle_h) * prog_hov
-            + 2.0 * ctrl_scale.min(1.3) * prog_held;
+        let base_h = (6.5 * ctrl_scale).clamp(5.5, 9.0);
+        let vis = eval_blossom_progress_visual(base_h, self.controls.progress_scale(), sa);
+        let track_h = if plus_on {
+            vis.height
+        } else {
+            let track_idle_h = (5.2 * ctrl_scale).clamp(4.2, 8.0);
+            let track_hov_h = (7.5 * ctrl_scale).clamp(6.0, 11.0);
+            track_idle_h
+                + (track_hov_h - track_idle_h) * prog_hov
+                + 2.0 * ctrl_scale.min(1.3) * prog_held
+        };
         let track_r = RectF::new(
             meta_x,
             prog_bar.y + (prog_bar.h - track_h) * 0.5,
@@ -3958,7 +4063,6 @@ impl LyricsViewState {
             track_h,
         );
         self.progress_bar_rect = track_r;
-        r.fill_rounded_rect(track_r, track_h * 0.5, PROGRESS_TRACK_BG_COLOR);
         let dur = smtc.duration_sec.max(0.0);
         let pos = smtc.position_sec.clamp(0.0, dur.max(0.01));
         let ratio = if dur > 0.5 {
@@ -3966,20 +4070,46 @@ impl LyricsViewState {
         } else {
             0.0
         };
-        if playback_loading {
-            let (seg_r, seg_a) =
-                eval_loading_progress_segment(track_r, spinner_phase, reduce_motion);
-            if seg_r.w > 0.0 && seg_a > 0.001 {
-                r.fill_rounded_rect(
-                    seg_r,
-                    (seg_r.w * 0.5).min(track_h * 0.5),
-                    Color::rgba(255, 255, 255, seg_a),
-                );
+        r.with_plus_lighter(plus_on, |r| {
+            r.fill_rounded_rect(
+                track_r,
+                track_h * 0.5,
+                if plus_on {
+                    Color::rgba(255, 255, 255, vis.track_alpha)
+                } else {
+                    PROGRESS_TRACK_BG_COLOR
+                },
+            );
+            if playback_loading {
+                let (seg_r, seg_a) =
+                    eval_loading_progress_segment(track_r, spinner_phase, reduce_motion);
+                if seg_r.w > 0.0 && seg_a > 0.001 {
+                    r.fill_rounded_rect(
+                        seg_r,
+                        (seg_r.w * 0.5).min(track_h * 0.5),
+                        Color::rgba(255, 255, 255, seg_a),
+                    );
+                }
+            } else if plus_on {
+                if ratio > 0.0005 {
+                    r.push_clip(RectF::new(
+                        track_r.x,
+                        track_r.y - 1.0,
+                        track_r.w * ratio,
+                        track_r.h + 2.0,
+                    ));
+                    r.fill_rounded_rect(
+                        track_r,
+                        track_h * 0.5,
+                        Color::rgba(255, 255, 255, vis.fill_alpha),
+                    );
+                    r.pop_clip();
+                }
+            } else {
+                let fill_a = 0.92 + 0.08 * prog_held;
+                draw_smooth_progress_fill(r, track_r, ratio, Color::rgba(255, 255, 255, fill_a));
             }
-        } else {
-            let fill_a = 0.92 + 0.08 * prog_held;
-            draw_smooth_progress_fill(r, track_r, ratio, Color::rgba(255, 255, 255, fill_a));
-        }
+        });
         if dur > 0.5 {
             self.hit_zones.push(LyricsHitZone {
                 rect: prog_bar.inset(0.0, -5.0),
@@ -3989,31 +4119,42 @@ impl LyricsViewState {
         }
         self.last_draw_progress_area_rect = RectF::new(
             meta_x,
-            prog_bar.y - 4.0,
+            prog_bar.y - 6.0,
             meta_w,
-            (stage.time_y + stage.time_h + 2.0 - (prog_bar.y - 4.0)).max(34.0),
+            (stage.time_y + stage.time_h + 2.0 - (prog_bar.y - 6.0)).max(36.0),
         );
         let (elapsed_sec, rem_sec, _) = compute_conserved_progress_secs(pos, dur);
-        // The labels light up while the bar is dragged, so the new time is easy to read.
-        let time_col = Color::rgba(255, 255, 255, 0.54 + 0.10 * prog_hov + 0.32 * prog_held);
-        r.draw_mono_text_volatile(
-            &format_mmss_secs(elapsed_sec),
-            stage.elapsed_rect,
-            stage.time_sz,
-            500,
-            time_col,
-            TextAlign::Left,
-            true,
-        );
-        r.draw_mono_text_volatile(
-            &format!("-{}", format_mmss_secs(rem_sec)),
-            stage.remaining_rect,
-            stage.time_sz,
-            500,
-            time_col,
-            TextAlign::Right,
-            true,
-        );
+        // Idle timestamps match the unplayed progress track (`50/255`), brightening on hover/drag.
+        let time_col = if plus_on {
+            Color::rgba(
+                255,
+                255,
+                255,
+                ((50.0 + 35.0 * prog_hov + 125.0 * prog_held) / 255.0) * sa,
+            )
+        } else {
+            Color::rgba(255, 255, 255, 0.54 + 0.10 * prog_hov + 0.32 * prog_held)
+        };
+        r.with_plus_lighter(plus_on, |r| {
+            r.draw_mono_text_volatile(
+                &format_mmss_secs(elapsed_sec),
+                stage.elapsed_rect,
+                stage.time_sz,
+                500,
+                time_col,
+                TextAlign::Left,
+                true,
+            );
+            r.draw_mono_text_volatile(
+                &format!("-{}", format_mmss_secs(rem_sec)),
+                stage.remaining_rect,
+                stage.time_sz,
+                500,
+                time_col,
+                TextAlign::Right,
+                true,
+            );
+        });
 
         if let Some(badge) = resolve_audio_quality_badge(smtc, self.audio_quality_badge_cfg) {
             let side_pad = (46.0 * ctrl_scale).clamp(40.0, 56.0);
@@ -4038,6 +4179,7 @@ impl LyricsViewState {
         }
 
         // 5-Button Borderless Apple Music Transport Row: Shuffle / Prev / Play-Pause / Next / Repeat
+        r.with_plus_lighter(plus_on, |r| {
         for (br, sz, ctl, act) in [
             (
                 stage.transport_rects[0],
@@ -4159,24 +4301,54 @@ impl LyricsViewState {
                 line_idx: None,
             });
         }
+        });
 
         // Interactive Volume Slider
         if stage.show_volume {
             let vol = smtc.volume.unwrap_or(0.75).clamp(0.0, 1.0) as f32;
             let vol_hov = self.controls.hover(LyricsControl::Volume);
             let vol_held = self.controls.press(LyricsControl::Volume);
-            r.draw_icon(
-                SfIcon::Speaker,
-                stage.vol_spk_rect,
-                Color::rgba(255, 255, 255, 0.52 + 0.14 * vol_hov + 0.24 * vol_held),
-            );
             let vbar = stage.vol_bar_rect;
             self.volume_bar_rect = vbar;
             let grow = (0.9 * vol_hov + 0.9 * vol_held) * ctrl_scale.min(1.3);
             let bar = vbar.inset(0.0, -grow);
-            r.fill_rounded_rect(bar, bar.h * 0.5, Color::rgba(255, 255, 255, 0.20));
-            let fill_a = 0.80 + 0.10 * vol_hov + 0.10 * vol_held;
-            draw_smooth_progress_fill(r, bar, vol, Color::rgba(255, 255, 255, fill_a));
+            r.with_plus_lighter(plus_on, |r| {
+                r.draw_icon(
+                    SfIcon::Speaker,
+                    stage.vol_spk_rect,
+                    Color::rgba(
+                        255,
+                        255,
+                        255,
+                        if plus_on {
+                            0.36 + 0.24 * vol_hov + 0.40 * vol_held
+                        } else {
+                            0.52 + 0.14 * vol_hov + 0.24 * vol_held
+                        },
+                    ),
+                );
+                if plus_on {
+                    let vt = (vol_hov + vol_held).clamp(0.0, 1.0);
+                    r.fill_rounded_rect(
+                        bar,
+                        bar.h * 0.5,
+                        Color::rgba(255, 255, 255, ((50.0 + 50.0 * vt) / 255.0) * sa),
+                    );
+                    if vol > 0.0005 {
+                        r.push_clip(RectF::new(bar.x, bar.y - 1.0, bar.w * vol, bar.h + 2.0));
+                        r.fill_rounded_rect(
+                            bar,
+                            bar.h * 0.5,
+                            Color::rgba(255, 255, 255, ((100.0 + 155.0 * vt) / 255.0) * sa),
+                        );
+                        r.pop_clip();
+                    }
+                } else {
+                    r.fill_rounded_rect(bar, bar.h * 0.5, Color::rgba(255, 255, 255, 0.20));
+                    let fill_a = 0.80 + 0.10 * vol_hov + 0.10 * vol_held;
+                    draw_smooth_progress_fill(r, bar, vol, Color::rgba(255, 255, 255, fill_a));
+                }
+            });
             self.hit_zones.push(LyricsHitZone {
                 rect: stage.vol_hit_rect.inset(0.0, -3.0),
                 action: LyricsHitAction::ScrubVolumeBar(vbar),
@@ -4328,6 +4500,7 @@ impl LyricsViewState {
         self.lyrics_column_rect = RectF::default();
         self.queue_column_rect = RectF::default();
         self.marquee_overflow_dims = None;
+        self.blossom_marquee.reset();
         self.last_draw_win_size = (win_rect.w.round() as i32, win_rect.h.round() as i32);
         let title_trim = smtc.title.trim();
         let artist_trim = smtc.artist.trim();
@@ -5609,8 +5782,8 @@ impl LyricsViewState {
                     &[]
                 };
                 let any_glow_candidate = if blossom_active && line.has_word_sync {
-                    clamp_glow_boost(blossom_cfg.glow_boost) > 0.02
-                        || st.blossom.peak_glow() > 0.005
+                    let boost_ok = clamp_glow_boost(blossom_cfg.glow_boost) > 0.02;
+                    boost_ok && (blossom_cfg.base_glow || st.blossom.peak_glow() > 0.002)
                 } else if line.has_word_sync {
                     units.iter().any(|cu| {
                         let plan = eval_lyric_unit_visual_plan_with_fx(
@@ -5654,6 +5827,7 @@ impl LyricsViewState {
                         && gc.active_w_q.abs_diff(active_w_q) <= active_w_tol
                         && (line_t_sweep - gc.last_t_sweep).abs() < glow_sweep_eps
                         && gc.last_baked_at.is_some_and(|t| t.elapsed() < glow_ttl)
+                        && !(blossom_active && st.blossom.is_animating())
                         && r.has_active_lyrics_glow_slot_baked(slot);
                     if can_reuse_baked_glow {
                         glow_peak = gc.last_peak;
@@ -5693,14 +5867,20 @@ impl LyricsViewState {
                                     );
                                 if has_glow {
                                     let boost_scale = (clamp_glow_boost(blossom_cfg.glow_boost) / 1.6)
-                                        .clamp(0.25, 1.45);
+                                        .clamp(0.0, 1.45);
                                     let eff_s = lift_scale.max(1.0);
+                                    let base_inner = if blossom_cfg.base_glow { 0.16 } else { 0.0 };
+                                    let base_outer = if blossom_cfg.base_glow { 0.20 } else { 0.0 };
                                     let inner_sigma = 4.5 * eff_s;
-                                    let inner_alpha =
-                                        ((0.16 + peak * 0.36) * boost_scale * vis_mul).clamp(0.0, 0.68);
+                                    let inner_alpha = ((base_inner + peak * (0.52 - base_inner))
+                                        * boost_scale
+                                        * vis_mul)
+                                        .clamp(0.0, 0.68);
                                     let outer_sigma = (11.0 + peak * 4.5) * eff_s;
-                                    let outer_alpha =
-                                        ((0.20 + peak * 0.52) * boost_scale * vis_mul).clamp(0.0, 0.88);
+                                    let outer_alpha = ((base_outer + peak * (0.72 - base_outer))
+                                        * boost_scale
+                                        * vis_mul)
+                                        .clamp(0.0, 0.88);
                                     r.finish_and_bake_active_lyrics_glow_slot(
                                         slot,
                                         inner_sigma,
@@ -5823,6 +6003,7 @@ impl LyricsViewState {
             col_clip_rect.w + (col_clip_rect.x - fade_left) + 64.0,
             col_clip_rect.h,
         );
+        let lyrics_plus_layer = blossom_cfg.enabled && r.begin_lyrics_plus_layer(fade_rect);
         r.push_clip(fade_rect);
 
         // Draw Instrumental Break 3-Dot Indicator (`Specs.instrumentalBreakCountdownDotCount = 3`)
@@ -5987,9 +6168,17 @@ impl LyricsViewState {
             }
             if let Some(slot) = pl.glow_slot {
                 let inner_sigma = 3.8f32;
-                let inner_alpha = (0.48 + pl.glow_peak * 0.44) * pl.active_w * line_vis_alpha;
+                let inner_alpha = if blossom_active && !blossom_cfg.base_glow {
+                    (pl.glow_peak * 0.92) * pl.active_w * line_vis_alpha
+                } else {
+                    (0.48 + pl.glow_peak * 0.44) * pl.active_w * line_vis_alpha
+                };
                 let outer_sigma = 9.0 + pl.glow_peak * 6.5;
-                let outer_alpha = (0.22 + pl.glow_peak * 0.44) * pl.active_w * line_vis_alpha;
+                let outer_alpha = if blossom_active && !blossom_cfg.base_glow {
+                    (pl.glow_peak * 0.66) * pl.active_w * line_vis_alpha
+                } else {
+                    (0.22 + pl.glow_peak * 0.44) * pl.active_w * line_vis_alpha
+                };
                 r.composite_active_lyrics_glow_slot(
                     slot,
                     pl.origin_x,
@@ -6401,6 +6590,9 @@ impl LyricsViewState {
         self.last_lines_clip = fade_rect;
 
         r.pop_clip();
+        if lyrics_plus_layer {
+            r.end_lyrics_plus_layer(fade_rect);
+        }
         r.set_lyrics_subpixel_text_mode(false);
     }
 
@@ -6433,6 +6625,7 @@ impl LyricsViewState {
         if n > 0.0 { (sung / n, lift / n) } else { (1.0, 0.0) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_blossom_row_sweeps(
         shaped: &ShapedLyricLine,
         bindings: &[Vec<ClusterUnitBinding>],
@@ -6440,12 +6633,13 @@ impl LyricsViewState {
         unit_cells: &[Vec<DisjointUnitCell>],
         now_sec: f64,
         local_x: f32,
+        font_sz: f32,
         is_rtl: bool,
         feather_dip: f32,
     ) -> Vec<(f32, f32)> {
         let mut row_keys: Vec<i32> = Vec::with_capacity(shaped.runs.len());
-        // (min_x, max_x, edge_x, has_edge)
-        let mut row_bounds: Vec<(f32, f32, f32, bool)> = Vec::new();
+        // (min_x, max_x, edge_x, has_edge, all_done)
+        let mut row_bounds: Vec<(f32, f32, f32, bool, bool)> = Vec::new();
         let mut run_row_idx: Vec<usize> = Vec::with_capacity(shaped.runs.len());
 
         for (ri, run) in shaped.runs.iter().enumerate() {
@@ -6454,7 +6648,13 @@ impl LyricsViewState {
                 pos
             } else {
                 row_keys.push(rk);
-                row_bounds.push((f32::INFINITY, f32::NEG_INFINITY, if is_rtl { f32::INFINITY } else { f32::NEG_INFINITY }, false));
+                row_bounds.push((
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    if is_rtl { f32::INFINITY } else { f32::NEG_INFINITY },
+                    false,
+                    true,
+                ));
                 row_keys.len() - 1
             };
             run_row_idx.push(ridx);
@@ -6469,25 +6669,29 @@ impl LyricsViewState {
                 if cells.is_empty() {
                     continue;
                 }
-                let cell = cells[(bind.cell_idx as usize).min(cells.len() - 1)];
+                let cell_idx = (bind.cell_idx as usize).min(cells.len() - 1);
+                let cell = cells[cell_idx];
                 let cell_l = local_x + cell.raw_rect.x;
                 let cell_r = local_x + cell.raw_rect.right();
                 let b = &mut row_bounds[ridx];
                 b.0 = b.0.min(cell_l);
                 b.1 = b.1.max(cell_r);
-                let dur = (u.end_sec - u.start_sec).max(0.001);
-                if now_sec >= u.end_sec {
+                let raw_prog = u.sweep_progress(now_sec);
+                let sub_prog = Self::unit_cell_sub_prog(cells, cell_idx, raw_prog);
+                if sub_prog >= 0.996 {
                     b.2 = if is_rtl { b.2.min(cell_l) } else { b.2.max(cell_r) };
                     b.3 = true;
-                } else if now_sec > u.start_sec {
-                    let frac = ((now_sec - u.start_sec) / dur).clamp(0.0, 1.0) as f32;
+                } else if sub_prog > 0.001 {
+                    b.4 = false;
                     let e = if is_rtl {
-                        cell_r - (cell_r - cell_l) * frac
+                        cell_r - (cell_r - cell_l) * sub_prog
                     } else {
-                        cell_l + (cell_r - cell_l) * frac
+                        cell_l + (cell_r - cell_l) * sub_prog
                     };
                     b.2 = if is_rtl { b.2.min(e) } else { b.2.max(e) };
                     b.3 = true;
+                } else {
+                    b.4 = false;
                 }
             }
         }
@@ -6495,19 +6699,17 @@ impl LyricsViewState {
         run_row_idx
             .into_iter()
             .map(|ridx| {
-                let (min_x, max_x, edge_x, has_edge) = row_bounds[ridx];
-                if !min_x.is_finite() || !max_x.is_finite() {
-                    return (local_x - feather_dip, local_x);
-                }
-                if is_rtl {
-                    let prog = if has_edge { (max_x - edge_x).max(0.0) } else { 0.0 };
-                    let x1 = max_x + 2.0 - prog;
-                    (x1 + feather_dip, x1)
-                } else {
-                    let prog = if has_edge { (edge_x - min_x).max(0.0) } else { 0.0 };
-                    let x1 = min_x - 2.0 + prog;
-                    (x1 - feather_dip, x1)
-                }
+                let (min_x, max_x, edge_x, has_edge, all_done) = row_bounds[ridx];
+                eval_blossom_row_sweep_endpoints(
+                    min_x,
+                    max_x,
+                    edge_x,
+                    has_edge,
+                    all_done,
+                    font_sz,
+                    is_rtl,
+                    feather_dip,
+                )
             })
             .collect()
     }
@@ -6542,6 +6744,7 @@ impl LyricsViewState {
             unit_cells,
             now_sec,
             local_x,
+            font_sz,
             is_rtl,
             BLOSSOM_FEATHER_DIP,
         );
@@ -6570,13 +6773,27 @@ impl LyricsViewState {
                 if cells.is_empty() {
                     continue;
                 }
-                let cell = cells[(bind.cell_idx as usize).min(cells.len() - 1)];
                 let g_norm = (w.glow_intensity / 0.35).clamp(0.0, 1.0);
                 let density = cjk_glow_density_scale(&u.ch_str);
-                let hdr_a = boost_norm * 0.36 * density;
-                let emph_a = g_norm * (0.55 + boost_norm * 0.35).clamp(0.0, 0.96);
+                let hdr_a = if cfg.base_glow {
+                    boost_norm * 0.36 * density
+                } else {
+                    0.0
+                };
+                let emph_a = if g_norm > 0.005 {
+                    g_norm * (0.58 + boost_norm * 0.38).clamp(0.0, 0.98)
+                } else {
+                    0.0
+                };
                 let emission_a = emph_a.max(hdr_a).clamp(0.0, 1.0) * vis_mul;
                 if emission_a <= 0.004 {
+                    continue;
+                }
+                let cell_idx = (bind.cell_idx as usize).min(cells.len() - 1);
+                let cell = cells[cell_idx];
+                let raw_prog = u.sweep_progress(now_sec);
+                let sub_prog = Self::unit_cell_sub_prog(cells, cell_idx, raw_prog);
+                if raw_prog <= 0.001 || sub_prog <= 0.001 {
                     continue;
                 }
                 peak_g = peak_g.max(g_norm);
@@ -6586,50 +6803,21 @@ impl LyricsViewState {
                 let cx = local_x + 0.5 * (cx0 + cx1);
 
                 if !w.meta.is_animated {
-                    if w.meta.is_long_ascii {
-                        if (w.word_lift1_dp - w.word_lift2_dp).abs() > 0.15 {
-                            r.set_transform(&eval_blossom_glyph_matrix(
-                                0.0,
-                                0.0,
-                                1.0,
-                                cx,
-                                base_y,
-                                0.0,
-                                -w.word_lift1_dp * lift_scale,
-                                1.0,
-                            ));
-                            r.draw_glyph_span_lit_glow_linear(
-                                run,
-                                cl.glyph_range.clone(),
-                                local_x,
-                                local_y,
-                                row_x0,
-                                row_x1,
-                                emission_a * 0.55,
-                            );
-                        }
-                        r.set_transform(&eval_blossom_glyph_matrix(
-                            0.0,
-                            0.0,
-                            1.0,
-                            cx,
-                            base_y,
-                            0.0,
-                            -w.word_lift2_dp * lift_scale,
-                            1.0,
-                        ));
+                    let lift_dp = if w.meta.is_long_ascii {
+                        w.long_ascii_lift_dp()
                     } else {
-                        r.set_transform(&eval_blossom_glyph_matrix(
-                            0.0,
-                            0.0,
-                            1.0,
-                            cx,
-                            base_y,
-                            0.0,
-                            -w.normal_lift_dp * lift_scale,
-                            1.0,
-                        ));
-                    }
+                        w.normal_lift_dp
+                    };
+                    r.set_transform(&eval_blossom_glyph_matrix(
+                        0.0,
+                        0.0,
+                        1.0,
+                        cx,
+                        base_y,
+                        0.0,
+                        -lift_dp * lift_scale,
+                        1.0,
+                    ));
                     r.draw_glyph_span_lit_glow_linear(
                         run,
                         cl.glyph_range.clone(),
@@ -6658,7 +6846,7 @@ impl LyricsViewState {
                                 local_y,
                                 gx0,
                                 gx1,
-                                emission_a * 0.55,
+                                emission_a * 0.38,
                             );
                         }
                     }
@@ -6701,7 +6889,7 @@ impl LyricsViewState {
         combined_scale: f32,
         now_sec: f64,
         is_rtl: bool,
-        cfg: BlossomMotionConfig,
+        _cfg: BlossomMotionConfig,
         sung_col: Color,
         up_col: Color,
     ) {
@@ -6721,13 +6909,10 @@ impl LyricsViewState {
             unit_cells,
             now_sec,
             local_x,
+            font_sz,
             is_rtl,
             BLOSSOM_FEATHER_DIP,
         );
-        let scale_col = |c: Color, f: f32| -> Color {
-            Color { r: c.r, g: c.g, b: c.b, a: c.a * f }
-        };
-
         for (ri, run) in shaped.runs.iter().enumerate() {
             let (row_x0, row_x1) = row_sweeps[ri];
             let run_binds = &bindings[ri];
@@ -6753,51 +6938,21 @@ impl LyricsViewState {
                 let cx = local_x + 0.5 * (cx0 + cx1);
 
                 if !w.meta.is_animated {
-                    if w.meta.is_long_ascii {
-                        if (w.word_lift1_dp - w.word_lift2_dp).abs() > 0.15 {
-                            r.set_transform(&eval_blossom_glyph_matrix(
-                                pivot_x,
-                                pivot_y,
-                                combined_scale,
-                                cx,
-                                base_y,
-                                0.0,
-                                -w.word_lift1_dp * lift_scale,
-                                1.0,
-                            ));
-                            r.draw_glyph_span_linear_sweep(
-                                run,
-                                cl.glyph_range.clone(),
-                                local_x,
-                                local_y,
-                                row_x0,
-                                row_x1,
-                                scale_col(sung_col, 0.55),
-                                scale_col(up_col, 0.55),
-                            );
-                        }
-                        r.set_transform(&eval_blossom_glyph_matrix(
-                            pivot_x,
-                            pivot_y,
-                            combined_scale,
-                            cx,
-                            base_y,
-                            0.0,
-                            -w.word_lift2_dp * lift_scale,
-                            1.0,
-                        ));
+                    let lift_dp = if w.meta.is_long_ascii {
+                        w.long_ascii_lift_dp()
                     } else {
-                        r.set_transform(&eval_blossom_glyph_matrix(
-                            pivot_x,
-                            pivot_y,
-                            combined_scale,
-                            cx,
-                            base_y,
-                            0.0,
-                            -w.normal_lift_dp * lift_scale,
-                            1.0,
-                        ));
-                    }
+                        w.normal_lift_dp
+                    };
+                    r.set_transform(&eval_blossom_glyph_matrix(
+                        pivot_x,
+                        pivot_y,
+                        combined_scale,
+                        cx,
+                        base_y,
+                        0.0,
+                        -lift_dp * lift_scale,
+                        1.0,
+                    ));
                     r.draw_glyph_span_linear_sweep(
                         run,
                         cl.glyph_range.clone(),
@@ -6812,35 +6967,6 @@ impl LyricsViewState {
                     let char_idx = w.char_idx_for_rel_u16(cl.u16_start.saturating_sub(u.utf16_start));
                     let Some(ch) = w.chars.get(char_idx) else { continue; };
                     let avg_char_w = (cell.raw_rect.w / (w.chars.len().max(1) as f32)).max(font_sz * 0.45);
-                    if w.allow_echo(cfg.echo_mode) {
-                        if let Some(echo) = w.sample_char_echo(char_idx) {
-                            let dx = echo.x_spread_norm * avg_char_w;
-                            let dy = -echo.lift_dp * lift_scale;
-                            let s = echo.scale;
-                            r.set_transform(&eval_blossom_glyph_matrix(
-                                pivot_x,
-                                pivot_y,
-                                combined_scale,
-                                cx,
-                                base_y,
-                                dx,
-                                dy,
-                                s,
-                            ));
-                            let gx0 = inverse_map_sweep_x(row_x0, cx, dx, s);
-                            let gx1 = inverse_map_sweep_x(row_x1, cx, dx, s);
-                            r.draw_glyph_span_linear_sweep(
-                                run,
-                                cl.glyph_range.clone(),
-                                local_x,
-                                local_y,
-                                gx0,
-                                gx1,
-                                scale_col(sung_col, 0.55),
-                                scale_col(up_col, 0.55),
-                            );
-                        }
-                    }
                     let dx = ch.x_spread_norm * avg_char_w;
                     let dy = -ch.lift_dp * lift_scale;
                     let s = ch.scale;
@@ -10820,5 +10946,236 @@ mod glow_tier_ttl_tests {
             true,
             NonEmphasisLyricsEffect::GlowOnly
         ));
+    }
+
+    #[test]
+    fn eval_blossom_row_sweep_endpoints_zero_lag_and_complete_tails() {
+        // Before row starts: strictly ahead of min_x (LTR) / max_x (RTL).
+        let (ux0, ux1) = eval_blossom_row_sweep_endpoints(0.0, 616.0, 0.0, false, false, 44.0, false, 30.0);
+        assert!(ux1 < 0.0 && ux0 < ux1);
+        let (rux0, rux1) = eval_blossom_row_sweep_endpoints(0.0, 616.0, 616.0, false, false, 44.0, true, 30.0);
+        assert!(rux1 > 616.0 && rux0 > rux1);
+
+        // Mid-row: feather centered directly on edge_x (0.0 DIP lag) with exact 30 DIP width.
+        let (x0, x1) = eval_blossom_row_sweep_endpoints(0.0, 616.0, 242.0, true, false, 44.0, false, 30.0);
+        assert!((0.5 * (x0 + x1) - 242.0).abs() < 0.1, "mid={}", 0.5 * (x0 + x1));
+        assert!((x1 - x0 - 30.0).abs() < 1e-3, "width={}", x1 - x0);
+
+        // Single-char wrapped row: still centered on edge_x = 22.0.
+        let (sx0, sx1) = eval_blossom_row_sweep_endpoints(0.0, 44.0, 22.0, true, false, 44.0, false, 30.0);
+        assert!((0.5 * (sx0 + sx1) - 22.0).abs() < 0.1, "single mid={}", 0.5 * (sx0 + sx1));
+
+        // Row end: edge_x == max_x matches all_done == true seamlessly and clears scaled/spread final letter.
+        let (ex0, ex1) = eval_blossom_row_sweep_endpoints(0.0, 190.0, 190.0, true, false, 44.0, false, 30.0);
+        let (dx0, dx1) = eval_blossom_row_sweep_endpoints(0.0, 190.0, 190.0, true, true, 44.0, false, 30.0);
+        assert!((ex0 - dx0).abs() < 1e-3 && (ex1 - dx1).abs() < 1e-3);
+        let mapped = inverse_map_sweep_x(ex0, 176.0, 6.0, 1.14);
+        assert!(mapped >= 191.0, "mapped={mapped}");
+
+        // RTL mirrors cleanly at mid-row and row-end.
+        let (rx0, rx1) = eval_blossom_row_sweep_endpoints(0.0, 616.0, 374.0, true, false, 44.0, true, 30.0);
+        assert!(rx0 > rx1);
+        assert!((0.5 * (rx0 + rx1) - 374.0).abs() < 0.1, "rtl mid={}", 0.5 * (rx0 + rx1));
+        let (rex0, rex1) = eval_blossom_row_sweep_endpoints(0.0, 190.0, 0.0, true, false, 44.0, true, 30.0);
+        let (rdx0, rdx1) = eval_blossom_row_sweep_endpoints(0.0, 190.0, 0.0, true, true, 44.0, true, 30.0);
+        assert!(rex0 > rex1 && (rex0 - rdx0).abs() < 1e-3 && (rex1 - rdx1).abs() < 1e-3);
+        assert!(rex0 < -15.0, "rtl tail x0={rex0}");
+    }
+
+    #[test]
+    fn blossom_vibrancy_hover_marquee_offscreen_render_proof() {
+        use windows::core::w;
+        use windows::Win32::Graphics::Direct2D::D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        let w_px = 1180u32;
+        let h_px = 740u32;
+        let (hwnd, com_init) = unsafe {
+            let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("am_light_blossom_vibrancy_proof"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                w_px as i32,
+                h_px as i32,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW");
+            (hwnd, com_init)
+        };
+        let mut r = D2DRenderer::new(hwnd, w_px, h_px, 1.0).expect("D2DRenderer::new");
+        let dump_dir = std::env::var_os("AM_LIGHT_BLOSSOM_PR_PNG_DIR")
+            .map(std::path::PathBuf::from);
+        if let Some(ref dir) = dump_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        let win_rect = RectF::new(0.0, 0.0, w_px as f32, h_px as f32);
+        let mut view = LyricsViewState::default();
+        view.blossom_cfg = BlossomMotionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        view.smooth_palette = [
+            Color::rgba(255, 58, 138, 1.0),
+            Color::rgba(118, 48, 255, 1.0),
+            Color::rgba(255, 128, 56, 1.0),
+            Color::rgba(28, 118, 255, 1.0),
+        ];
+        view.show_lyrics = true;
+        view.show_queue = false;
+        view.show_translation = true;
+
+        let smtc = SmtcState {
+            title: "光年之外 · Interstellar Reverie (Spatial Audio Remaster 2026)".to_string(),
+            artist: "G.E.M. 邓紫棋 · London Philharmonic & Electronic Ensemble".to_string(),
+            status: "Playing".to_string(),
+            position_sec: 10.6,
+            duration_sec: 214.0,
+            volume: Some(0.68),
+            ..Default::default()
+        };
+
+        let yrc = "\
+[0,4400](0,800,0)玻璃(800,400,0)把(1200,1200,0)微光(2400,1000,0)折射(3400,1000,0)成海\n\
+[4400,4800](4400,1000,0)霓虹(5400,500,0)在(5900,1000,0)夜色(6900,900,0)边缘(7800,1400,0)晃动\n\
+[9200,4800](9200,1100,0)每一次(10300,900,0)呼吸(11200,500,0)都(11700,1300,0)浮现出(13000,1000,0)色彩\n\
+[14000,4800](14000,500,0)We (14500,900,0)drift (15400,900,0)through (16300,1500,0)translucent (17800,1000,0)echoes\n\
+[18800,4800](18800,1000,0)光标(19800,1000,0)划过(20800,500,0)时(21300,1000,0)冰层(22300,1300,0)点亮";
+        let lyr = crate::lyrics::parse_yrc_lyrics(yrc, None).expect("parse_yrc_lyrics");
+
+        let draw_once = |view: &mut LyricsViewState, r: &mut D2DRenderer, ptr: (f32, f32), save_name: Option<&str>| {
+            view.step(
+                Some(&lyr),
+                false,
+                "blossom_pr_proof_key",
+                10.6,
+                true,
+                0.25,
+                None,
+                h_px as f32,
+                1.0 / 60.0,
+                false,
+                true,
+            );
+            view.step_controls(ptr, false, false, false, true, 1.0 / 60.0, false);
+            r.begin_draw(Color::rgba(15, 13, 28, 1.0));
+            view.draw(
+                r,
+                win_rect,
+                &smtc,
+                None,
+                Some(&lyr),
+                "blossom_pr_proof_key",
+                false,
+                false,
+                0.0,
+                0.25,
+                false,
+                false,
+                ptr,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                NonEmphasisLyricsEffect::None,
+                true,
+                LyricsEmphasisEffectConfig::default(),
+                LyricsEmphasisEffectConfig::default(),
+                true,
+                true,
+                1.0,
+                None,
+            );
+            r.end_draw_and_present(false);
+            let blend_after = unsafe { r.dc.GetPrimitiveBlend() };
+            assert_eq!(blend_after, D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            if let (Some(ref dir), Some(name)) = (&dump_dir, save_name) {
+                r.save_backbuffer_to_png(&dir.join(name))
+                    .expect("save_backbuffer_to_png");
+            }
+        };
+
+        // Prime layout & settle lines on frame 0..20
+        for _ in 0..20 {
+            draw_once(&mut view, &mut r, (-100.0, -100.0), None);
+        }
+        let rest_bar_h = view.progress_bar_rect.h;
+        assert!(rest_bar_h > 4.0 && rest_bar_h < 12.0, "rest_bar_h={rest_bar_h}");
+        // Verify Title & Artist share identical left-gutter geometry (`rest_x` matches column left)
+        assert!(
+            (view.last_draw_title_rect.x - view.last_draw_artist_rect.x).abs() < 0.5,
+            "title_x={} artist_x={}",
+            view.last_draw_title_rect.x,
+            view.last_draw_artist_rect.x
+        );
+        draw_once(&mut view, &mut r, (-100.0, -100.0), Some("pr_rest.png"));
+
+        // State 2: Hover over progress bar until spring settles near 2.0x height
+        let hover_pt = (
+            view.progress_bar_rect.center_x(),
+            view.progress_bar_rect.center_y(),
+        );
+        for _ in 0..60 {
+            draw_once(&mut view, &mut r, hover_pt, None);
+        }
+        let hover_bar_h = view.progress_bar_rect.h;
+        assert!(
+            hover_bar_h > rest_bar_h * 1.85,
+            "expected ~2x swell: rest={rest_bar_h}, hover={hover_bar_h}"
+        );
+        draw_once(&mut view, &mut r, hover_pt, Some("pr_hover.png"));
+
+        // State 3: Advance marquee epoch clock past the 2.0s pause into active lockstep scrolling
+        view.marquee_epoch_start = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs_f32(3.1))
+            .unwrap();
+        view.blossom_marquee.reset();
+        let start_t = view.marquee_epoch_start.elapsed().as_secs_f64();
+        let stage = compute_lyrics_stage_layout(
+            win_rect,
+            view.left_enlarged,
+            view.center_axis,
+            0.0,
+            view.cover_scale,
+        );
+        let geom = crate::lyrics_blossom::BlossomMarqueeGeometry::from_column(
+            stage.title_rect,
+            stage.ctrl_scale,
+        );
+        let tw_t = r.measure_single_line_text_width(&smtc.title, stage.title_sz, 700);
+        let tw_a = r.measure_single_line_text_width(&smtc.artist, stage.artist_sz, 500);
+        view.blossom_marquee.sync_slot(0, &smtc.title, tw_t, geom.avail_width, start_t - 3.1, false);
+        view.blossom_marquee.sync_slot(1, &smtc.artist, tw_a, geom.avail_width, start_t - 3.1, false);
+        view.blossom_marquee.step(start_t - 1.1, false);
+        view.blossom_marquee.step(start_t, false);
+        let (off_t, ov_t) = view.blossom_marquee.slot_state(0);
+        let (off_a, ov_a) = view.blossom_marquee.slot_state(1);
+        assert!(ov_t && ov_a, "expected both title and artist to overflow");
+        assert!(
+            off_t > 50.0 && (off_t - off_a).abs() < 1e-2,
+            "expected lockstep scroll: off_t={off_t}, off_a={off_a}"
+        );
+        draw_once(&mut view, &mut r, (-100.0, -100.0), Some("pr_marquee_scroll.png"));
+
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+        drop(r);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            if com_init {
+                CoUninitialize();
+            }
+        }
     }
 }

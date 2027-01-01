@@ -103,9 +103,11 @@ pub struct ContextMenuState {
     pub show_artist_submenu: bool,
     pub show_sort_submenu: bool,
     pub show_lyrics_submenu: bool,
-    /// `0` = none, `1` = sort, `2` = artist, `3` = display, `4` = playlists, `5` = lyrics (tracks the last floating submenu for smooth close morphs).
+    pub show_goto_submenu: bool,
+    /// `0` = none, `1` = sort, `2` = artist, `3` = display, `4` = playlists, `5` = lyrics, `6` = goto (tracks the last floating submenu for smooth close morphs).
     pub last_floating_submenu: u8,
     pub lyrics_source_expanded: bool,
+    pub goto_artists_expanded: bool,
     pub from_lyrics: bool,
     pub scroll_y: f32,
     pub max_scroll_y: f32,
@@ -115,6 +117,7 @@ pub struct ContextMenuState {
     pub display_row_rect: RectF,
     pub playlist_row_rect: RectF,
     pub lyrics_row_rect: RectF,
+    pub goto_row_rect: RectF,
     pub submenu_anchor_row: RectF,
     pub submenu_rect: RectF,
     pub submenu_scroll_y: f32,
@@ -136,8 +139,10 @@ impl ContextMenuState {
             show_artist_submenu: false,
             show_sort_submenu: false,
             show_lyrics_submenu: false,
+            show_goto_submenu: false,
             last_floating_submenu: 0,
             lyrics_source_expanded: false,
+            goto_artists_expanded: false,
             from_lyrics,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
@@ -147,6 +152,7 @@ impl ContextMenuState {
             display_row_rect: RectF::default(),
             playlist_row_rect: RectF::default(),
             lyrics_row_rect: RectF::default(),
+            goto_row_rect: RectF::default(),
             submenu_anchor_row: RectF::default(),
             submenu_rect: RectF::default(),
             submenu_scroll_y: 0.0,
@@ -171,6 +177,8 @@ impl ContextMenuState {
             4
         } else if self.show_lyrics_submenu {
             5
+        } else if self.show_goto_submenu {
+            6
         } else {
             0
         }
@@ -182,6 +190,7 @@ impl ContextMenuState {
         self.show_display_submenu = kind == 3;
         self.show_playlist_submenu = kind == 4;
         self.show_lyrics_submenu = kind == 5;
+        self.show_goto_submenu = kind == 6;
         if kind != 0 {
             self.last_floating_submenu = kind;
             self.submenu_scroll_y = 0.0;
@@ -196,6 +205,7 @@ impl ContextMenuState {
             self.display_row_rect,
             self.playlist_row_rect,
             self.lyrics_row_rect,
+            self.goto_row_rect,
         ]
         .iter()
         .position(|row| row.w > 1.0 && row.contains(x, y))
@@ -1087,6 +1097,10 @@ pub enum AsyncMsg {
         id: String,
         name: String,
     },
+    ResolvedArtistNavFailed {
+        backend: PlaybackBackend,
+        name: String,
+    },
     ResolvedAlbumNav {
         backend: PlaybackBackend,
         kind: String,
@@ -1482,6 +1496,11 @@ pub enum ActiveDrag {
     DesktopLyricsOpacity(RectF),
     DesktopLyricsGlowIntensity(RectF),
     LyricsBlossomGlowBoost(RectF),
+    LyricsBackdropSensitivity(RectF),
+    LyricsBackdropSpeed(RectF),
+    LyricsBackdropSaturation(RectF),
+    LyricsBackdropManualScrim(RectF),
+    LyricsBackdropManualBlur(RectF),
     PageScrollbar {
         track: RectF,
         thumb_h: f32,
@@ -2165,6 +2184,7 @@ pub enum UiAction {
     SetLyricsBlossomLiftLevel(u8),
     SetLyricsBlossomEmphasisVersion(crate::lyrics_blossom::BlossomEmphasisVersion),
     ScrubLyricsBlossomGlowBoost(RectF),
+    ToggleLyricsBlossomBaseGlow,
     SetLyricsBlossomEchoMode(crate::lyrics_blossom::BlossomEchoMode),
     ToggleLyricsFrontierWave,
     ToggleLyricsCjkWaveShear,
@@ -2180,13 +2200,27 @@ pub enum UiAction {
     ToggleLiveEqIconSpectrum,
     ToggleAggressiveMemoryRelease,
     TogglePerfMonitorOverlay,
-    ToggleLyricsBlurMode,
     SetLyricsBackdropStyle(LyricsBackdropStyle),
     CycleLyricsBackdropStyle,
-    ToggleLyricsAudioLink,
-    SetLyricsAuroraPipeline(LyricsAuroraPipeline),
+    ToggleLyricsLightweightBackdrop,
+    ToggleLyricsBackdropAudio,
+    ToggleLyricsBackdropVolumeNorm,
+    ScrubLyricsBackdropSensitivity(RectF),
+    SetLyricsBackdropPreset(u8),
+    CycleLyricsBackdropPreset,
+    ScrubLyricsBackdropSpeed(RectF),
+    ScrubLyricsBackdropSaturation(RectF),
+    ToggleLyricsBackdropAutoScrim,
+    ScrubLyricsBackdropManualScrim(RectF),
+    ToggleLyricsBackdropAutoBlur,
+    ScrubLyricsBackdropManualBlur(RectF),
+    ToggleLyricsBackdropRetro,
+    ToggleLyricsBackdropReduceMotion,
+    ToggleLyricsBackdropPortraitScrim,
+    ToggleLyricsBackdropWireframe,
+    SetLyricsBackdropStage(BackdropStageView),
+    ResetLyricsBackdropDefaults,
     SetVisualRenderTier(VisualRenderTier),
-    ToggleLyricsAuroraPipeline,
     ToggleLyricsImmersiveMode,
     ToggleLyricsAutoHideTradZhTranslation,
     ToggleLyricsShowTranslation,
@@ -2286,6 +2320,9 @@ pub enum UiAction {
     ToggleContextSortSubmenu,
     ToggleContextLyricsSubmenu,
     ToggleContextLyricsSourceExpanded,
+    ToggleContextGotoSubmenu,
+    ToggleContextGotoArtistsExpanded,
+    GoToPlayingSourcePlaylist,
     ToggleMorePopoverArtistSubmenu,
     ToggleMorePopoverDevicesSubmenu,
     OpenArtistMenu { artists: Vec<String> },

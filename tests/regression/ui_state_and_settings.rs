@@ -999,11 +999,11 @@ fn test_performance_investigation_optimizations() {
     assert_eq!(viz_sub_mode(), VizSubMode::FullVisualizer);
 
     ui.show_lyrics_overlay = true;
-    ui.settings.lyrics_audiolink_enabled = true;
+    ui.settings.lyrics_backdrop.audio_reactivity = true;
     ui.settings.reduce_motion = false;
     ui.update_viz_subscription();
     assert_eq!(viz_sub_mode(), VizSubMode::MiniBars5);
-    ui.settings.lyrics_audiolink_enabled = false;
+    ui.settings.lyrics_backdrop.audio_reactivity = false;
     ui.update_viz_subscription();
     assert_eq!(viz_sub_mode(), VizSubMode::Off);
     set_viz_sub_mode(VizSubMode::Off);
@@ -2867,7 +2867,6 @@ fn test_audit_part3_hardening_cleanup_throttle_height_snap_and_dirty_rects() {
         assert!(renderer.upload_decoded_artwork(art_key.clone(), decoded, true));
 
         let mut lv = LyricsViewState::default();
-        lv.music_free_blur = false; // steady aurora mesh mode -> no per-frame rebake
         let smtc = SmtcState {
             title: "Dirty Rect Lyric".to_string(),
             artist: "QA".to_string(),
@@ -3393,8 +3392,6 @@ fn test_hard_gate_2_zero_d2d_end_draw_errors_and_seek_scroll_unlock() {
 
         let mut ui = AppUi::new(0);
         ui.settings.reduce_motion = false;
-        ui.settings.lyrics_free_blur = true;
-        ui.lyrics_view.music_free_blur = true;
         ui.settings.lyrics_auto_emphasis = false;
         ui.settings.lyrics_latin_long_word_float = true;
         ui.settings.playback_backend = PlaybackBackend::NetEase;
@@ -3438,9 +3435,9 @@ fn test_hard_gate_2_zero_d2d_end_draw_errors_and_seek_scroll_unlock() {
             "P0-1/P0-2: expanded Lyrics fast path must use DirtyFramePlan::full()"
         );
 
-        // Phase B (35 frames): Non-aurora cached mesh frames (lyrics_free_blur = false)
-        ui.settings.lyrics_free_blur = false;
-        ui.lyrics_view.music_free_blur = false;
+        // Phase B (35 frames): Cached lightweight mesh frames
+        ui.settings.lyrics_backdrop_style = am_light_lib::d2d_renderer::LyricsBackdropStyle::Lightweight;
+        ui.lyrics_view.backdrop_style = am_light_lib::d2d_renderer::LyricsBackdropStyle::Lightweight;
         // Let the 0.72s backdrop style crossfade settle before asserting cached non-aurora frames.
         ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
         std::thread::sleep(std::time::Duration::from_millis(760));
@@ -3767,8 +3764,6 @@ fn test_hard_gate_4_zero_disk_pollution_and_visual_png_export() {
 
         let mut ui = AppUi::new(0);
         ui.settings.reduce_motion = false;
-        ui.settings.lyrics_free_blur = true;
-        ui.lyrics_view.music_free_blur = true;
         ui.settings.lyrics_auto_emphasis = false; // Plan A default!
         ui.settings.lyrics_latin_long_word_float = true; // Plan A default!
         ui.settings.lyrics_end_hold_glow = true;

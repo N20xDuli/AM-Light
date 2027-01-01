@@ -59,9 +59,9 @@ impl AppUi {
         }
         crate::perf_monitor::set_enabled(settings.perf_monitor_overlay_enabled && wake_hwnd != 0);
         let mut lyrics_view = LyricsViewState::default();
-        lyrics_view.music_free_blur = settings.lyrics_free_blur;
         lyrics_view.backdrop_style = settings.lyrics_backdrop_style;
-        lyrics_view.audiolink_enabled = settings.lyrics_audiolink_enabled;
+        lyrics_view.backdrop_config = settings.lyrics_backdrop.clamped();
+        lyrics_view.audiolink_enabled = settings.lyrics_backdrop.audio_reactivity;
         lyrics_view.immersive_mode = settings.lyrics_immersive_mode;
         lyrics_view.left_enlarged = settings.lyrics_left_enlarged;
         lyrics_view.center_axis = settings.lyrics_center_axis;
@@ -462,6 +462,7 @@ impl AppUi {
             viz_state,
             immersive_viz_hud_alpha: 1.0,
             latest_viz_snap: LiveVisualizerSnapshot::default(),
+            playing_source_playlist: None,
             lyrics_view,
             desktop_lyrics: crate::desktop_lyrics::DesktopLyricsBridge::default(),
             perf_window,
@@ -2797,10 +2798,14 @@ impl AppUi {
             && !self.settings.reduce_motion
             && self.smtc.status == "Playing"
             && !self.show_lyrics_overlay;
+        let lyr_style = self.settings.lyrics_backdrop_style;
         let want_lyrics_audiolink = !self.is_window_minimized
             && self.show_lyrics_overlay
-            && self.settings.lyrics_audiolink_enabled
-            && !self.settings.reduce_motion
+            && lyr_style != LyricsBackdropStyle::Lightweight
+            && self.settings.lyrics_backdrop.audio_reactivity
+            && !(self.settings.reduce_motion
+                || (lyr_style == LyricsBackdropStyle::Blossom
+                    && self.settings.lyrics_backdrop.reduce_motion))
             && self.smtc.status == "Playing";
         let mode = if on_viz {
             audio_viz::VizSubMode::FullVisualizer
@@ -3476,9 +3481,8 @@ impl AppUi {
         self.settings.desktop_lyrics_enabled.hash(&mut h);
         self.settings.desktop_lyrics_locked.hash(&mut h);
         self.settings.desktop_lyrics_above_taskbar.hash(&mut h);
-        self.settings.lyrics_aurora_pipeline.hash(&mut h);
         self.settings.lyrics_backdrop_style.hash(&mut h);
-        self.settings.lyrics_audiolink_enabled.hash(&mut h);
+        self.settings.lyrics_backdrop.fingerprint().hash(&mut h);
         self.search_focused.hash(&mut h);
         self.search_query.hash(&mut h);
         self.search_cursor.hash(&mut h);
@@ -4055,9 +4059,8 @@ impl AppUi {
                 self.settings.page_cache_enabled.hash(&mut ch);
                 self.settings.aggressive_memory_release.hash(&mut ch);
                 self.settings.live_eq_icon_spectrum.hash(&mut ch);
-                self.settings.lyrics_free_blur.hash(&mut ch);
                 self.settings.lyrics_backdrop_style.hash(&mut ch);
-                self.settings.lyrics_audiolink_enabled.hash(&mut ch);
+                self.settings.lyrics_backdrop.fingerprint().hash(&mut ch);
                 self.settings.perf_monitor_overlay_enabled.hash(&mut ch);
                 self.settings.lyrics_immersive_mode.hash(&mut ch);
                 self.settings.lyrics_disable_blur.hash(&mut ch);

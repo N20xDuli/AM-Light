@@ -79,11 +79,37 @@ const BG_FILE: &[Need] = &[Only("仅适用于图片 / 矢量背景", |ui| {
 const BG_ANY: &[Need] = &[Only("不适用于默认背景", |ui| {
     ui.settings.custom_bg_mode != CustomBgMode::Default
 })];
-const AUTO_EMPHASIS: &[Need] = &[On("自动强调歌词", |ui| ui.settings.lyrics_auto_emphasis)];
 const BLOSSOM_MOTION: &[Need] = &[On("新版歌词", |ui| ui.settings.lyrics_blossom_motion)];
-const AURORA_ONLY: &[Need] = &[Only("仅在封面流光背景时可用", |ui| {
-    ui.settings.lyrics_backdrop_style == d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+const LEGACY_LYRICS: &[Need] = &[Only("需关闭“新版歌词”后可用", |ui| !ui.settings.lyrics_blossom_motion)];
+const BLOSSOM_BACKDROP: &[Need] = &[Only("仅在封面流光背景时可用", |ui| {
+    ui.settings.lyrics_backdrop_style == d2d_renderer::LyricsBackdropStyle::Blossom
 })];
+const NON_LIGHTWEIGHT_BACKDROP: &[Need] = &[Only("轻量背景不支持音频律动", |ui| {
+    ui.settings.lyrics_backdrop_style != d2d_renderer::LyricsBackdropStyle::Lightweight
+})];
+const BLOSSOM_AUDIO: &[Need] = &[
+    Only("仅在封面流光背景时可用", |ui| {
+        ui.settings.lyrics_backdrop_style == d2d_renderer::LyricsBackdropStyle::Blossom
+    }),
+    On("音频律动", |ui| ui.settings.lyrics_backdrop.audio_reactivity),
+];
+const BLOSSOM_MANUAL_SCRIM: &[Need] = &[
+    Only("仅在封面流光背景时可用", |ui| {
+        ui.settings.lyrics_backdrop_style == d2d_renderer::LyricsBackdropStyle::Blossom
+    }),
+    Only("需关闭“自动压暗强度”", |ui| !ui.settings.lyrics_backdrop.auto_scrim),
+];
+const BLOSSOM_MANUAL_BLUR: &[Need] = &[
+    Only("仅在封面流光背景时可用", |ui| {
+        ui.settings.lyrics_backdrop_style == d2d_renderer::LyricsBackdropStyle::Blossom
+    }),
+    Only("需关闭“自动模糊半径”", |ui| !ui.settings.lyrics_backdrop.auto_blur),
+];
+const BLUR_ON: &[Need] = &[Only("需关闭“关闭歌词模糊”", |ui| !ui.settings.lyrics_disable_blur)];
+const LEGACY_AUTO_EMPHASIS: &[Need] = &[
+    Only("需关闭“新版歌词”后可用", |ui| !ui.settings.lyrics_blossom_motion),
+    On("自动强调歌词", |ui| ui.settings.lyrics_auto_emphasis),
+];
 const ANTIALIASING: &[Need] = &[On("歌词页抗锯齿", |ui| ui.settings.lyrics_antialiasing_enabled)];
 const BADGE: &[Need] = &[BADGE_ON];
 const BADGE_ON: Need = On("显示音质标识", |ui| ui.settings.lyrics_audio_quality_badge.enabled);
@@ -129,19 +155,19 @@ index! {
     General (Hotkeys) => {
         "全局媒体快捷键", "热键 组合键 hotkey keyboard shortcut",
         "启用全局媒体快捷键", "热键 组合键 hotkey" => ToggleGlobalHotkeys,
-        "播放 / 暂停", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::PlayPause),
-        "下一首", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::NextTrack),
-        "上一首", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::PrevTrack),
-        "再听一遍", "重播 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::RestartTrack),
-        "音量 +", "增大音量 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::VolumeUp),
-        "音量 -", "减小音量 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::VolumeDown),
-        "静音/取消静音", "静音 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleMute),
-        "喜欢当前歌曲", "红心 收藏 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::LikeCurrentTrack),
-        "显示/隐藏窗口", "托盘 最小化 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleWindow),
-        "桌面歌词 开/关", "悬浮歌词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleDesktopLyrics),
-        "桌面歌词 锁定/解锁", "锁词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleDesktopLyricsLock),
-        "迷你窗口 开/关", "精简模式 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleMinimalMode),
-        "歌词页 开/关", "全屏歌词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleLyricsOverlay),
+        "播放 / 暂停", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::PlayPause) | SelectGlobalHotkeySlot(GlobalHotkeySlot::PlayPause),
+        "下一首", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::NextTrack) | SelectGlobalHotkeySlot(GlobalHotkeySlot::NextTrack),
+        "上一首", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::PrevTrack) | SelectGlobalHotkeySlot(GlobalHotkeySlot::PrevTrack),
+        "再听一遍", "重播 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::RestartTrack) | SelectGlobalHotkeySlot(GlobalHotkeySlot::RestartTrack),
+        "音量 +", "增大音量 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::VolumeUp) | SelectGlobalHotkeySlot(GlobalHotkeySlot::VolumeUp),
+        "音量 -", "减小音量 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::VolumeDown) | SelectGlobalHotkeySlot(GlobalHotkeySlot::VolumeDown),
+        "静音/取消静音", "静音 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleMute) | SelectGlobalHotkeySlot(GlobalHotkeySlot::ToggleMute),
+        "喜欢当前歌曲", "红心 收藏 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::LikeCurrentTrack) | SelectGlobalHotkeySlot(GlobalHotkeySlot::LikeCurrentTrack),
+        "显示/隐藏窗口", "托盘 最小化 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleWindow) | SelectGlobalHotkeySlot(GlobalHotkeySlot::ToggleWindow),
+        "桌面歌词 开/关", "悬浮歌词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleDesktopLyrics) | SelectGlobalHotkeySlot(GlobalHotkeySlot::ToggleDesktopLyrics),
+        "桌面歌词 锁定/解锁", "锁词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleDesktopLyricsLock) | SelectGlobalHotkeySlot(GlobalHotkeySlot::ToggleDesktopLyricsLock),
+        "迷你窗口 开/关", "精简模式 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleMinimalMode) | SelectGlobalHotkeySlot(GlobalHotkeySlot::ToggleMinimalMode),
+        "歌词页 开/关", "全屏歌词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleLyricsOverlay) | SelectGlobalHotkeySlot(GlobalHotkeySlot::ToggleLyricsOverlay),
     }
     General (Proxy) => {
         "网络代理", "proxy",
@@ -282,22 +308,37 @@ index! {
         "上浮档位", "LyricsBlossom 歌词上浮 2dp 3dp 4dp 5dp 6dp" [BLOSSOM_MOTION] => SetLyricsBlossomLiftLevel(_),
         "强调上浮版本", "LyricsBlossom v0 v1 强调上浮 叠加高潮" [BLOSSOM_MOTION] => SetLyricsBlossomEmphasisVersion(_),
         "高光强度", "LyricsBlossom HDR+ 外发光 高光强度" [BLOSSOM_MOTION] => ScrubLyricsBlossomGlowBoost(_),
+        "基础文字发光", "LyricsBlossom 普通歌词 发光 HDR+ 基础发光" [BLOSSOM_MOTION] => ToggleLyricsBlossomBaseGlow,
         "80 帧运动残影", "LyricsBlossom 残影 echo 环形缓冲" [BLOSSOM_MOTION] => SetLyricsBlossomEchoMode(_),
-        "标注强调的效果", "歌词标注强调效果 发光 放大 浮动 飘动" => ToggleLyricsEmphasisFx { auto_detected: false, .. },
-        "自动强调歌词", "自动检测歌词强调 长音" => ToggleLyricsAutoEmphasis,
-        "自动强调的效果", "自动检测强调效果 发光 放大 浮动 飘动" [AUTO_EMPHASIS] => ToggleLyricsEmphasisFx { auto_detected: true, .. },
-        "非强调歌词效果", "非强调歌词附加发光 / 放大 特效" => SetLyricsNonEmphasisEffect(_),
-        "上浮距离", "歌词上浮距离 飘动" => SetLyricsLiftDistance(_),
-        "西文按词律动", "西文歌词按词律动 逐字 英文" => ToggleLyricsLatinByWord,
-        "长单词逐字母浮动", "英文长词单字符飘动 上浮" => ToggleLyricsLatinLongWordFloat,
-        "进度波浪效果", "歌词进度边界弹性波浪" => ToggleLyricsFrontierWave,
-        "中日文字形变", "中文/日文等方块字扭曲动效 波浪" => ToggleLyricsCjkWaveShear,
-        "行末单词渐亮", "末尾停留整词渐亮 发光" => ToggleLyricsEndHoldGlow,
-        "背景样式", "封面流光 丝绸流光 隐现像素 AudioLink 像素 歌词背景" => SetLyricsBackdropStyle(_),
-        "音频律动 (AudioLink)", "AudioLink 律动 音频律动 节奏 封面流光 丝绸流光 隐现像素 歌词背景" => ToggleLyricsAudioLink,
-        "背景渲染", "歌词背景渲染管线 标准 轻量 经典轻量 高精度 卡顿" [AURORA_ONLY] => SetLyricsAuroraPipeline(_),
-        "流动封面背景", "歌词页流动封面纹理 FreeBlur 模糊" [AURORA_ONLY] => ToggleLyricsBlurMode,
-        "降低未唱歌词清晰度", "未唱歌词轻度降采样节能 模糊 省电" => ToggleLyricsBlurDownsample,
+        "标注强调的效果", "歌词标注强调效果 发光 放大 浮动 飘动" [LEGACY_LYRICS] => ToggleLyricsEmphasisFx { auto_detected: false, .. },
+        "自动强调歌词", "自动检测歌词强调 长音" [LEGACY_LYRICS] => ToggleLyricsAutoEmphasis,
+        "自动强调的效果", "自动检测强调效果 发光 放大 浮动 飘动" [LEGACY_AUTO_EMPHASIS] => ToggleLyricsEmphasisFx { auto_detected: true, .. },
+        "非强调歌词效果", "非强调歌词附加发光 / 放大 特效" [LEGACY_LYRICS] => SetLyricsNonEmphasisEffect(_),
+        "上浮距离", "歌词上浮距离 飘动" [LEGACY_LYRICS] => SetLyricsLiftDistance(_),
+        "西文按词律动", "西文歌词按词律动 逐字 英文" [LEGACY_LYRICS] => ToggleLyricsLatinByWord,
+        "长单词逐字母浮动", "英文长词单字符飘动 上浮" [LEGACY_LYRICS] => ToggleLyricsLatinLongWordFloat,
+        "进度波浪效果", "歌词进度边界弹性波浪" [LEGACY_LYRICS] => ToggleLyricsFrontierWave,
+        "中日文字形变", "中文/日文等方块字扭曲动效 波浪" [LEGACY_LYRICS] => ToggleLyricsCjkWaveShear,
+        "行末单词渐亮", "末尾停留整词渐亮 发光" [LEGACY_LYRICS] => ToggleLyricsEndHoldGlow,
+        "背景样式", "封面流光 轻量背景 像素矩阵 AudioLink 歌词背景" => SetLyricsBackdropStyle(_),
+        "音频律动", "LyricsBlossom 背景 律动 音频律动 节奏 频谱" [NON_LIGHTWEIGHT_BACKDROP] => ToggleLyricsBackdropAudio,
+        "音量归一化 (AGC)", "LyricsBlossom AGC 自动增益 音量归一化 音频律动" [BLOSSOM_AUDIO] => ToggleLyricsBackdropVolumeNorm,
+        "律动灵敏度", "LyricsBlossom 灵敏度 缩放 脉冲 音频律动" [BLOSSOM_AUDIO] => ScrubLyricsBackdropSensitivity(_),
+        "阶段视图", "LyricsBlossom 最终 模糊 三层 对比 调试 视图" [BLOSSOM_BACKDROP] => SetLyricsBackdropStage(_),
+        "网格预设", "LyricsBlossom 网格 预设 自动 P1 P2 P3 P4 P5" [BLOSSOM_BACKDROP] => SetLyricsBackdropPreset(_),
+        "旋转速度倍率", "LyricsBlossom 旋转 速度 倍率 流速" [BLOSSOM_BACKDROP] => ScrubLyricsBackdropSpeed(_),
+        "基础饱和度", "LyricsBlossom 饱和度 颜色 鲜艳" [BLOSSOM_BACKDROP] => ScrubLyricsBackdropSaturation(_),
+        "自动压暗强度", "LyricsBlossom 压暗 遮罩 自动 Scrim" [BLOSSOM_BACKDROP] => ToggleLyricsBackdropAutoScrim,
+        "手动压暗强度", "LyricsBlossom 手动 压暗 遮罩 Scrim" [BLOSSOM_MANUAL_SCRIM] => ScrubLyricsBackdropManualScrim(_),
+        "自动模糊半径", "LyricsBlossom 模糊 半径 自动 BroadBlur" [BLOSSOM_BACKDROP] => ToggleLyricsBackdropAutoBlur,
+        "手动模糊半径", "LyricsBlossom 手动 模糊 半径 BroadBlur" [BLOSSOM_MANUAL_BLUR] => ScrubLyricsBackdropManualBlur(_),
+        "复古横屏风格", "LyricsBlossom 复古 横屏 风格 Retro" [BLOSSOM_BACKDROP] => ToggleLyricsBackdropRetro,
+        "减弱背景动态", "LyricsBlossom 减弱动态 背景 动态" [BLOSSOM_BACKDROP] => ToggleLyricsBackdropReduceMotion,
+        "竖屏渐变遮罩", "LyricsBlossom 竖屏 渐变 遮罩 Scrim" [BLOSSOM_BACKDROP] => ToggleLyricsBackdropPortraitScrim,
+        "显示网格线框", "LyricsBlossom 网格 线框 Wireframe 调试" [BLOSSOM_BACKDROP] => ToggleLyricsBackdropWireframe,
+        "恢复背景默认参数", "LyricsBlossom 恢复默认 重置 背景参数" [BLOSSOM_BACKDROP] => ResetLyricsBackdropDefaults,
+        "关闭歌词模糊", "歌词 模糊 景深 省电 显卡" => ToggleLyricsDisableBlur,
+        "降低未唱歌词清晰度", "未唱歌词轻度降采样节能 模糊 省电" [BLUR_ON] => ToggleLyricsBlurDownsample,
         "歌词页抗锯齿", "歌词 锯齿 平滑 清晰 MSAA TAA" => ToggleLyricsAntialiasing,
         "抗锯齿性能档位", "歌词 锯齿 MSAA TAA" [ANTIALIASING] => SetLyricsAntialiasingMode(_),
     }

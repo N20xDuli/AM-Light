@@ -39,7 +39,6 @@ pub(in crate::app_ui) enum SettingsToggleId {
 
     LyricsLimitUnfocusedFps = 401,
     LyricsImmersive = 402,
-    LyricsFreeBlur = 403,
     LyricsLatinByWord = 404,
     LyricsAutoEmphasis = 405,
     LyricsFrontierWave = 406,
@@ -62,9 +61,17 @@ pub(in crate::app_ui) enum SettingsToggleId {
     LyricsQualityShowIcon = 423,
     LyricsQualityShowBorder = 424,
     LyricsAntialiasingEnabled = 425,
-    LyricsAudioLink = 426,
     LyricsBlossomMotion = 427,
     LyricsDisableBlur = 428,
+    LyricsBlossomBaseGlow = 429,
+    LyricsBackdropAudio = 430,
+    LyricsBackdropVolumeNorm = 431,
+    LyricsBackdropAutoScrim = 432,
+    LyricsBackdropAutoBlur = 433,
+    LyricsBackdropRetro = 434,
+    LyricsBackdropReduceMotion = 435,
+    LyricsBackdropPortraitScrim = 436,
+    LyricsBackdropWireframe = 437,
 
     VisualLiveEqIcon = 501,
     VisualMotionArtwork = 502,
@@ -215,6 +222,31 @@ fn slider_default(action: &UiAction) -> Option<f32> {
                 d.lyrics_blossom_glow_boost,
                 crate::lyrics_blossom::BLOSSOM_GLOW_BOOST_MIN,
                 crate::lyrics_blossom::BLOSSOM_GLOW_BOOST_MAX,
+            ),
+            UiAction::ScrubLyricsBackdropSensitivity(_) => span(
+                d.lyrics_backdrop.sensitivity,
+                crate::lyrics_backdrop_gpu::SENSITIVITY_MIN,
+                crate::lyrics_backdrop_gpu::SENSITIVITY_MAX,
+            ),
+            UiAction::ScrubLyricsBackdropSpeed(_) => span(
+                d.lyrics_backdrop.speed_mul,
+                crate::lyrics_backdrop_gpu::SPEED_MUL_MIN,
+                crate::lyrics_backdrop_gpu::SPEED_MUL_MAX,
+            ),
+            UiAction::ScrubLyricsBackdropSaturation(_) => span(
+                d.lyrics_backdrop.base_saturation,
+                crate::lyrics_backdrop_gpu::BASE_SAT_MIN,
+                crate::lyrics_backdrop_gpu::BASE_SAT_MAX,
+            ),
+            UiAction::ScrubLyricsBackdropManualScrim(_) => span(
+                d.lyrics_backdrop.manual_scrim,
+                crate::lyrics_backdrop_gpu::MANUAL_SCRIM_MIN,
+                crate::lyrics_backdrop_gpu::MANUAL_SCRIM_MAX,
+            ),
+            UiAction::ScrubLyricsBackdropManualBlur(_) => span(
+                d.lyrics_backdrop.manual_blur,
+                crate::lyrics_backdrop_gpu::MANUAL_BLUR_MIN,
+                crate::lyrics_backdrop_gpu::MANUAL_BLUR_MAX,
             ),
             UiAction::ScrubLyricsFontScale(_) => span(
                 d.lyrics_font_style.lyrics_font_scale,

@@ -2093,6 +2093,7 @@ impl AppUi {
         let mut sort_submenu_items: Vec<CascadingSubmenuItem> = Vec::new();
         let mut display_submenu_items: Vec<CascadingSubmenuItem> = Vec::new();
         let mut lyrics_submenu_items: Vec<CascadingSubmenuItem> = Vec::new();
+        let mut goto_submenu_items: Vec<CascadingSubmenuItem> = Vec::new();
         let is_lyrics_translate = matches!(cm.target, ContextMenuTarget::LyricsTranslate);
         let is_now_playing = matches!(
             cm.target,
@@ -2702,20 +2703,96 @@ impl AppUi {
                     playlist_track_opt = Some(np_tr);
                 }
                 let has_track = !self.smtc.title.trim().is_empty();
-                let mut had_track_rows = false;
-                if !self.smtc.album.trim().is_empty() {
+                {
+                    let album_clean = self.smtc.album.trim();
+                    let parsed_artists = if self.smtc.artist.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        backends::split_artist_names(&self.smtc.artist, Some(&self.smtc.title))
+                    };
+                    if !album_clean.is_empty() {
+                        goto_submenu_items.push(CascadingSubmenuItem::IconOption {
+                            icon: SfIcon::Albums,
+                            label: format!("前往专辑 · {album_clean}"),
+                            action: UiAction::GoToAlbumByName {
+                                album_name: self.smtc.album.clone(),
+                                artist_name: self.smtc.artist.clone(),
+                            },
+                            selected: false,
+                            toggle_state: None,
+                            disabled: false,
+                            chevron: None,
+                        });
+                    }
+                    if !album_clean.is_empty() && !parsed_artists.is_empty() {
+                        goto_submenu_items.push(CascadingSubmenuItem::Divider);
+                    }
+                    if parsed_artists.len() == 1 {
+                        let a = parsed_artists[0].clone();
+                        goto_submenu_items.push(CascadingSubmenuItem::IconOption {
+                            icon: SfIcon::Mic,
+                            label: format!("前往艺人 · {a}"),
+                            action: UiAction::GoToArtistExact(a),
+                            selected: false,
+                            toggle_state: None,
+                            disabled: false,
+                            chevron: None,
+                        });
+                    } else if parsed_artists.len() <= 10 {
+                        for a in parsed_artists {
+                            goto_submenu_items.push(CascadingSubmenuItem::Named {
+                                icon: SfIcon::Mic,
+                                label: a.clone(),
+                                action: UiAction::GoToArtistExact(a),
+                            });
+                        }
+                    } else {
+                        let count = parsed_artists.len();
+                        goto_submenu_items.push(CascadingSubmenuItem::IconOption {
+                            icon: SfIcon::Mic,
+                            label: format!("前往艺人 ({count} 位)"),
+                            action: UiAction::ToggleContextGotoArtistsExpanded,
+                            selected: false,
+                            toggle_state: None,
+                            disabled: false,
+                            chevron: Some(cm.goto_artists_expanded),
+                        });
+                        if cm.goto_artists_expanded {
+                            for a in parsed_artists {
+                                goto_submenu_items.push(CascadingSubmenuItem::Named {
+                                    icon: SfIcon::Mic,
+                                    label: a.clone(),
+                                    action: UiAction::GoToArtistExact(a),
+                                });
+                            }
+                        }
+                    }
+                    if !goto_submenu_items.is_empty() {
+                        goto_submenu_items.push(CascadingSubmenuItem::Divider);
+                    }
+                    let pl_label = match self.playing_source_playlist.as_ref() {
+                        Some((_, _, title, _)) if !title.trim().is_empty() => {
+                            format!("前往播放列表 · {}", title.trim())
+                        }
+                        _ => "前往播放列表".to_string(),
+                    };
+                    goto_submenu_items.push(CascadingSubmenuItem::IconOption {
+                        icon: SfIcon::PlaylistNote,
+                        label: pl_label,
+                        action: UiAction::GoToPlayingSourcePlaylist,
+                        selected: false,
+                        toggle_state: None,
+                        disabled: false,
+                        chevron: None,
+                    });
                     items.push(CtxMenuItem::IconAction {
-                        icon: SfIcon::Albums,
-                        label: format!("前往专辑 · {}", self.smtc.album),
-                        action: Some(UiAction::GoToAlbumByName {
-                            album_name: self.smtc.album.clone(),
-                            artist_name: self.smtc.artist.clone(),
-                        }),
+                        icon: SfIcon::Share,
+                        label: "前往".to_string(),
+                        action: Some(UiAction::ToggleContextGotoSubmenu),
                         accent: false,
                         toggle_state: None,
                         disabled: false,
                     });
-                    had_track_rows = true;
                 }
                 let np_is_local = self.smtc.adam_id.as_deref().is_some_and(|id| {
                     id.starts_with("local:")
@@ -2755,7 +2832,6 @@ impl AppUi {
                             disabled: false,
                         });
                     }
-                    had_track_rows = true;
                 }
                 if np_is_local {
                     if let Some(aid) = self.smtc.adam_id.clone() {
@@ -2781,8 +2857,7 @@ impl AppUi {
                             toggle_state: None,
                             disabled: false,
                         });
-                        had_track_rows = true;
-                    }
+                        }
                 }
                 let np_remove_lib_aid = self.smtc.adam_id.clone().filter(|aid| {
                     !aid.is_empty() && self.can_remove_song_from_library(aid)
@@ -2813,7 +2888,6 @@ impl AppUi {
                         toggle_state: None,
                         disabled: false,
                     });
-                    had_track_rows = true;
                 }
                 if let Some(ref tr) = playlist_track_opt {
                     if self.is_track_downloadable(tr) {
@@ -2825,8 +2899,7 @@ impl AppUi {
                             toggle_state: None,
                             disabled: false,
                         });
-                        had_track_rows = true;
-                    }
+                        }
                 }
                 if playlist_track_opt.is_some() || add_to_lib_aid.is_some() {
                     items.push(CtxMenuItem::IconAction {
@@ -2837,7 +2910,6 @@ impl AppUi {
                         toggle_state: None,
                         disabled: false,
                     });
-                    had_track_rows = true;
                 }
                 if let Some(aid) = np_remove_lib_aid {
                     items.push(CtxMenuItem::IconAction {
@@ -2851,11 +2923,8 @@ impl AppUi {
                         toggle_state: None,
                         disabled: false,
                     });
-                    had_track_rows = true;
                 }
-                if had_track_rows {
-                    items.push(CtxMenuItem::Divider);
-                }
+                items.push(CtxMenuItem::Divider);
 
                 // Group 2: Folded Lyrics submenu (includes timing offset at top)
                 items.push(CtxMenuItem::IconAction {
@@ -2993,10 +3062,13 @@ impl AppUi {
                     disabled: false,
                 });
                 let cur_style = self.settings.lyrics_backdrop_style;
+                let cfg = self.settings.lyrics_backdrop.clamped();
+                let is_blossom = cur_style == LyricsBackdropStyle::Blossom;
+                let is_lightweight = cur_style == LyricsBackdropStyle::Lightweight;
                 let style_cycle_lbl = match cur_style {
-                    LyricsBackdropStyle::ArtworkAurora => "背景样式：封面流光",
-                    LyricsBackdropStyle::Silk => "背景样式：丝绸流光",
-                    LyricsBackdropStyle::Latent => "背景样式：隐现像素",
+                    LyricsBackdropStyle::Blossom => "背景样式：封面流光",
+                    LyricsBackdropStyle::Lightweight => "背景样式：轻量背景",
+                    LyricsBackdropStyle::Latent => "背景样式：像素矩阵",
                 };
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::SparklesOutline,
@@ -3008,39 +3080,57 @@ impl AppUi {
                     chevron: None,
                 });
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
-                    icon: SfIcon::Visualizer,
-                    label: "音频律动".to_string(),
-                    action: UiAction::ToggleLyricsAudioLink,
-                    selected: self.settings.lyrics_audiolink_enabled,
-                    toggle_state: Some(self.settings.lyrics_audiolink_enabled),
+                    icon: SfIcon::Layers,
+                    label: "轻量背景".to_string(),
+                    action: UiAction::ToggleLyricsLightweightBackdrop,
+                    selected: is_lightweight,
+                    toggle_state: Some(is_lightweight),
                     disabled: false,
                     chevron: None,
                 });
+                display_submenu_items.push(CascadingSubmenuItem::IconOption {
+                    icon: SfIcon::Visualizer,
+                    label: "音频律动".to_string(),
+                    action: UiAction::ToggleLyricsBackdropAudio,
+                    selected: cfg.audio_reactivity,
+                    toggle_state: Some(cfg.audio_reactivity),
+                    disabled: is_lightweight,
+                    chevron: None,
+                });
                 display_submenu_items.push(CascadingSubmenuItem::Divider);
-                let aurora_only_disabled = cur_style != LyricsBackdropStyle::ArtworkAurora;
+                let preset_cycle_lbl = match cfg.mesh_preset {
+                    0 => "网格预设：自动",
+                    1 => "网格预设：P1",
+                    2 => "网格预设：P2",
+                    3 => "网格预设：P3",
+                    4 => "网格预设：P4",
+                    _ => "网格预设：P5",
+                };
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::SparklesOutline,
-                    label: if self.settings.lyrics_free_blur {
-                        "背景：流光".to_string()
-                    } else {
-                        "背景：柔焦".to_string()
-                    },
-                    action: UiAction::ToggleLyricsBlurMode,
-                    selected: false,
-                    toggle_state: None,
-                    disabled: aurora_only_disabled,
+                    label: "复古横屏风格".to_string(),
+                    action: UiAction::ToggleLyricsBackdropRetro,
+                    selected: cfg.retro_style,
+                    toggle_state: Some(cfg.retro_style),
+                    disabled: !is_blossom,
                     chevron: None,
                 });
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::Layers,
-                    label: match self.settings.lyrics_aurora_pipeline {
-                        LyricsAuroraPipeline::HighPrecision => "背景渲染：标准".to_string(),
-                        LyricsAuroraPipeline::Legacy => "背景渲染：轻量".to_string(),
-                    },
-                    action: UiAction::ToggleLyricsAuroraPipeline,
+                    label: preset_cycle_lbl.to_string(),
+                    action: UiAction::CycleLyricsBackdropPreset,
                     selected: false,
                     toggle_state: None,
-                    disabled: aurora_only_disabled,
+                    disabled: !is_blossom,
+                    chevron: None,
+                });
+                display_submenu_items.push(CascadingSubmenuItem::IconOption {
+                    icon: SfIcon::Refresh,
+                    label: "恢复背景默认参数".to_string(),
+                    action: UiAction::ResetLyricsBackdropDefaults,
+                    selected: false,
+                    toggle_state: None,
+                    disabled: !is_blossom,
                     chevron: None,
                 });
                 display_submenu_items.push(CascadingSubmenuItem::Divider);
@@ -3368,6 +3458,9 @@ impl AppUi {
         if lyrics_submenu_items.is_empty() {
             cm.show_lyrics_submenu = false;
         }
+        if goto_submenu_items.is_empty() {
+            cm.show_goto_submenu = false;
+        }
         if cm.has_floating_submenu() {
             cm.last_floating_submenu = cm.floating_submenu();
         }
@@ -3559,6 +3652,7 @@ impl AppUi {
         cm.display_row_rect = RectF::default();
         cm.playlist_row_rect = RectF::default();
         cm.lyrics_row_rect = RectF::default();
+        cm.goto_row_rect = RectF::default();
         self.menu_nav.view = clip_r;
         let mut cy = menu_r.y + (if is_now_playing { 11.0 } else { 8.0 }) - cm.scroll_y;
         for item in items {
@@ -3618,12 +3712,18 @@ impl AppUi {
                         matches!(act_opt, Some(UiAction::ToggleContextDisplaySubmenu));
                     let is_lyrics_toggle =
                         matches!(act_opt, Some(UiAction::ToggleContextLyricsSubmenu));
-                    let has_sub_chevron =
-                        is_artist_toggle || is_display_toggle || is_pl_toggle || is_lyrics_toggle;
+                    let is_goto_toggle =
+                        matches!(act_opt, Some(UiAction::ToggleContextGotoSubmenu));
+                    let has_sub_chevron = is_artist_toggle
+                        || is_display_toggle
+                        || is_pl_toggle
+                        || is_lyrics_toggle
+                        || is_goto_toggle;
                     let submenu_open = (is_artist_toggle && cm.show_artist_submenu)
                         || (is_display_toggle && cm.show_display_submenu)
                         || (is_pl_toggle && cm.show_playlist_submenu)
-                        || (is_lyrics_toggle && cm.show_lyrics_submenu);
+                        || (is_lyrics_toggle && cm.show_lyrics_submenu)
+                        || (is_goto_toggle && cm.show_goto_submenu);
                     let rr = RectF::new(
                         menu_r.x + left_pad,
                         cy,
@@ -3640,6 +3740,8 @@ impl AppUi {
                             cm.playlist_row_rect = hr;
                         } else if is_lyrics_toggle {
                             cm.lyrics_row_rect = hr;
+                        } else if is_goto_toggle {
+                            cm.goto_row_rect = hr;
                         }
                     }
                     let under_pointer =
@@ -3902,6 +4004,12 @@ impl AppUi {
                     false,
                     "ctx_lyr_sub",
                     lyrics_submenu_items,
+                ),
+                6 if !goto_submenu_items.is_empty() => (
+                    cm.goto_row_rect,
+                    false,
+                    "ctx_goto_sub",
+                    goto_submenu_items,
                 ),
                 _ => (RectF::default(), false, "ctx_sub", Vec::new()),
             };

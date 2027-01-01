@@ -174,9 +174,9 @@ impl AppUi {
         r.set_glass_shadow_enabled(self.settings.liquid_glass_shadow_enabled);
         r.set_glass_button_hover_enabled(self.settings.liquid_glass_button_hover_enabled);
         r.set_lyrics_latin_letter_spacing(self.settings.lyrics_latin_letter_spacing);
-        r.set_lyrics_aurora_pipeline(self.settings.lyrics_aurora_pipeline);
         self.lyrics_view.backdrop_style = self.settings.lyrics_backdrop_style;
-        self.lyrics_view.audiolink_enabled = self.settings.lyrics_audiolink_enabled;
+        self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop.clamped();
+        self.lyrics_view.audiolink_enabled = self.settings.lyrics_backdrop.audio_reactivity;
         if self.settings.perf_monitor_overlay_enabled {
             let need_vram = self
                 .perf_vram_sampled_at
@@ -1614,11 +1614,15 @@ impl AppUi {
             && self.settings.live_eq_icon_spectrum
             && !self.settings.reduce_motion
             && !self.show_lyrics_overlay;
+        let lyr_style = self.settings.lyrics_backdrop_style;
         let use_lyrics_audiolink = !on_visualizer_page
             && is_playing_now
             && self.show_lyrics_overlay
-            && self.settings.lyrics_audiolink_enabled
-            && !self.settings.reduce_motion;
+            && lyr_style != LyricsBackdropStyle::Lightweight
+            && self.settings.lyrics_backdrop.audio_reactivity
+            && !(self.settings.reduce_motion
+                || (lyr_style == LyricsBackdropStyle::Blossom
+                    && self.settings.lyrics_backdrop.reduce_motion));
         let sidebar_eq_visible = !is_narrow
             && sb_open_t > 0.003
             && self.settings.live_eq_icon_spectrum
@@ -1651,7 +1655,9 @@ impl AppUi {
                 self.latest_viz_snap = audio_viz::sample_live_visualizer(eq_dt);
                 self.viz_state
                     .step_active(&self.latest_viz_snap, eq_dt, self.settings.reduce_motion);
-            } else if use_live_icon_fft || use_lyrics_audiolink {
+            } else if use_live_icon_fft
+                || (use_lyrics_audiolink && lyr_style == LyricsBackdropStyle::Latent)
+            {
                 let (active, bass, mid, high, beat, spec32) =
                     audio_viz::sample_rhythm_levels_fast(eq_dt);
                 self.latest_viz_snap.active_signal = active;
@@ -1660,6 +1666,15 @@ impl AppUi {
                 self.latest_viz_snap.high_energy = high;
                 self.latest_viz_snap.beat_pulse = beat;
                 self.latest_viz_snap.spectrum_32 = spec32;
+            } else if use_lyrics_audiolink {
+                let cfg = self.settings.lyrics_backdrop.clamped();
+                let (active, bands, beat) =
+                    audio_viz::sample_lyrics_blossom_bands(eq_dt, cfg.volume_norm, cfg.sensitivity);
+                self.latest_viz_snap.active_signal = active;
+                self.latest_viz_snap.bass_energy = bands[0];
+                self.latest_viz_snap.mid_energy = bands[1];
+                self.latest_viz_snap.high_energy = bands[2];
+                self.latest_viz_snap.beat_pulse = beat;
             } else {
                 self.latest_viz_snap.active_signal = false;
                 self.latest_viz_snap.beat_pulse = 0.0;
@@ -1782,7 +1797,7 @@ impl AppUi {
                 self.latest_viz_snap.mid_energy,
                 self.latest_viz_snap.high_energy,
             ];
-            self.lyrics_view.live_beat_pulse = if self.settings.lyrics_audiolink_enabled {
+            self.lyrics_view.live_beat_pulse = if use_lyrics_audiolink {
                 self.latest_viz_snap.beat_pulse
             } else {
                 0.0

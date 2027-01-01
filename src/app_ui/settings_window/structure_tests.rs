@@ -117,6 +117,8 @@ const REMOVED: &[&str] = &[
     "ToggleBinauralEnabled", "ToggleBinauralBypass", "SetBinauralPreset",
     "AdjustBinauralWidth", "AdjustBinauralRoom",
     "ScrubBinauralWidth", "ScrubBinauralRoom",
+    // Replaced by the unified 3-backdrop model (`Blossom`, `Lightweight`, `Latent`).
+    "SetLyricsAuroraPipeline", "ToggleLyricsBlurMode",
 ];
 
 /// Shown by the settings route only, which has a level above the pages.
@@ -168,6 +170,9 @@ fn everything_on(ui: &mut AppUi) {
     s.custom_bg_gradient_enabled = true;
     s.lyrics_auto_emphasis = true;
     s.lyrics_blossom_motion = true;
+    s.lyrics_backdrop.audio_reactivity = true;
+    s.lyrics_backdrop.auto_scrim = false;
+    s.lyrics_backdrop.auto_blur = false;
     s.lyrics_audio_quality_badge.enabled = true;
     s.lyrics_audio_quality_badge.show_icon = true;
     s.desktop_lyrics_enabled = true;
@@ -279,6 +284,19 @@ fn every_settings_action_of_the_base_is_still_reachable() {
         b.ui.settings.playback_backend = backend;
         collect(&mut b, &mut s);
     }
+    // Visit both New Lyrics (Blossom) and Legacy lyrics motion rows, plus all 3 backdrop styles.
+    b.ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    for blossom in [true, false] {
+        b.ui.settings.lyrics_blossom_motion = blossom;
+        b.ui.settings.lyrics_disable_blur = false;
+        collect(&mut b, &mut s);
+    }
+    b.ui.settings.lyrics_blossom_motion = true;
+    for style in d2d_renderer::LyricsBackdropStyle::ALL {
+        b.ui.settings.lyrics_backdrop_style = style;
+        collect(&mut b, &mut s);
+    }
+    b.ui.settings.lyrics_backdrop_style = d2d_renderer::LyricsBackdropStyle::Blossom;
     b.ui.settings.custom_bg_mode = CustomBgMode::CustomMedia;
     b.ui.settings.custom_bg_path = "C:\\Pictures\\paper.png".into();
     b.ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
@@ -339,6 +357,17 @@ fn search_leads_to_a_row_that_is_drawn_or_says_why_not() {
     }
     everything_on(&mut b.ui);
     b.ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    for blossom in [true, false] {
+        b.ui.settings.lyrics_blossom_motion = blossom;
+        b.ui.settings.lyrics_disable_blur = false;
+        check(&mut b, &mut s, &format!("blossom={blossom}"));
+    }
+    b.ui.settings.lyrics_blossom_motion = true;
+    for bstyle in d2d_renderer::LyricsBackdropStyle::ALL {
+        b.ui.settings.lyrics_backdrop_style = bstyle;
+        check(&mut b, &mut s, &format!("{bstyle:?}"));
+    }
+    b.ui.settings.lyrics_backdrop_style = d2d_renderer::LyricsBackdropStyle::Blossom;
     for style in [UiSurfaceStyle::LiquidGlass, UiSurfaceStyle::FrostedGlass, UiSurfaceStyle::Solid] {
         b.ui.settings.set_surface_style(style);
         for mode in [CustomBgMode::Default, CustomBgMode::SolidColor, CustomBgMode::CustomMedia] {
@@ -1013,5 +1042,44 @@ fn settings_animations_come_to_rest() {
     assert!(s.escape(&mut b.ui));
     assert!(s.page_move == PageMove::Pop);
     settle(&mut b, &mut s, "pop");
+    b.close();
+}
+
+#[test]
+fn lyrics_backdrop_settings_index_and_card_proof() {
+    let mut b = Bench::new("settings_lyrics_backdrop", 980, 2600);
+    let mut s = SettingsSurface::detached();
+    s.open(&mut b.ui);
+    let motion_items: Vec<_> = SETTINGS
+        .iter()
+        .filter(|i| i.section == Section::Lyrics && i.page == Some(Detail::Motion))
+        .collect();
+    assert!(!motion_items.is_empty());
+
+    let check_state = |b: &mut Bench, s: &mut SettingsSurface, label: &str| {
+        b.show(s, Section::Lyrics, Some(Detail::Motion));
+        for item in &motion_items {
+            let drawn = item.anchor(&s.hits).is_some();
+            let why = item.unavailable(&b.ui);
+            match why {
+                Some(w) => assert!(!drawn, "{label}: {} drawn although \"{w}\"", item.label),
+                None if item.is_page() => {}
+                None => assert!(drawn, "{label}: {} offered but not drawn", item.label),
+            }
+        }
+    };
+
+    for style in d2d_renderer::LyricsBackdropStyle::ALL {
+        b.ui.settings.lyrics_backdrop_style = style;
+        b.ui.settings.lyrics_backdrop = crate::lyrics_backdrop_gpu::LyricsBackdropConfig::default();
+        check_state(&mut b, &mut s, &format!("{style:?}_default"));
+    }
+    b.ui.settings.lyrics_backdrop_style = d2d_renderer::LyricsBackdropStyle::Blossom;
+    b.ui.settings.lyrics_backdrop.audio_reactivity = false;
+    b.ui.settings.lyrics_backdrop.auto_scrim = false;
+    b.ui.settings.lyrics_backdrop.auto_blur = false;
+    check_state(&mut b, &mut s, "blossom_audio_off_manual");
+    b.ui.settings.lyrics_backdrop.audio_reactivity = true;
+    check_state(&mut b, &mut s, "blossom_all_rows");
     b.close();
 }

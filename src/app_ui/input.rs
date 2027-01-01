@@ -1638,6 +1638,31 @@ impl AppUi {
                     self.apply_drag_at(x, false);
                     return true;
                 }
+                UiAction::ScrubLyricsBackdropSensitivity(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LyricsBackdropSensitivity(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubLyricsBackdropSpeed(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LyricsBackdropSpeed(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubLyricsBackdropSaturation(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LyricsBackdropSaturation(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubLyricsBackdropManualScrim(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LyricsBackdropManualScrim(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubLyricsBackdropManualBlur(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LyricsBackdropManualBlur(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
                 UiAction::ScrubVizCustomFps(bar_r) => {
                     self.active_drag = Some(ActiveDrag::VizCustomFps(bar_r));
                     self.apply_drag_at(x, false);
@@ -3361,6 +3386,66 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            ActiveDrag::LyricsBackdropSensitivity(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::SENSITIVITY_MIN;
+                let hi = crate::lyrics_backdrop_gpu::SENSITIVITY_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.sensitivity = (raw / 0.05).round() * 0.05;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::LyricsBackdropSpeed(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::SPEED_MUL_MIN;
+                let hi = crate::lyrics_backdrop_gpu::SPEED_MUL_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.speed_mul = (raw / 0.05).round() * 0.05;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::LyricsBackdropSaturation(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::BASE_SAT_MIN;
+                let hi = crate::lyrics_backdrop_gpu::BASE_SAT_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.base_saturation = (raw / 0.05).round() * 0.05;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::LyricsBackdropManualScrim(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::MANUAL_SCRIM_MIN;
+                let hi = crate::lyrics_backdrop_gpu::MANUAL_SCRIM_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.manual_scrim = (raw / 0.01).round() * 0.01;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::LyricsBackdropManualBlur(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let lo = crate::lyrics_backdrop_gpu::MANUAL_BLUR_MIN;
+                let hi = crate::lyrics_backdrop_gpu::MANUAL_BLUR_MAX;
+                let raw = lo + t * (hi - lo);
+                self.settings.lyrics_backdrop.manual_blur = (raw / 0.5).round() * 0.5;
+                self.settings.lyrics_backdrop = self.settings.lyrics_backdrop.clamped();
+                self.lyrics_view.backdrop_config = self.settings.lyrics_backdrop;
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             ActiveDrag::VizCustomFps(bar) => {
                 let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
                 let fps = (30.0 + t * 330.0).round() as u32;
@@ -3941,11 +4026,6 @@ impl AppUi {
                         self.settings.reduce_motion,
                     );
                 }
-            }
-            LyricsHitAction::ToggleFreeBlur => {
-                self.lyrics_view.music_free_blur = !self.lyrics_view.music_free_blur;
-                self.settings.lyrics_free_blur = self.lyrics_view.music_free_blur;
-                self.save_settings();
             }
             LyricsHitAction::ToggleImmersiveMode => {
                 self.execute_action(UiAction::ToggleLyricsImmersiveMode);

@@ -5219,7 +5219,7 @@ impl AppUi {
     ) -> f32 {
         let header = "新版歌词";
         let legacy_on = !self.settings.lyrics_blossom_motion;
-        let bh = ROW_H + if !legacy_on { 54.0 * 3.0 + ROW_H } else { 0.0 };
+        let bh = ROW_H + if !legacy_on { 54.0 * 3.0 + ROW_H * 2.0 } else { 0.0 };
         let b_group_h = group_height(header, bh, 18.0);
         if on_screen(y, b_group_h, view_h) {
             let cy = Self::draw_settings_card(r, cx, y, cw, header, bh);
@@ -5288,6 +5288,16 @@ impl AppUi {
                     matches!(self.active_drag, Some(ActiveDrag::LyricsBlossomGlowBoost(_))),
                     None,
                     UiAction::ScrubLyricsBlossomGlowBoost,
+                );
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBlossomBaseGlow,
+                    "基础文字发光",
+                    "",
+                    self.settings.lyrics_blossom_base_glow,
+                    UiAction::ToggleLyricsBlossomBaseGlow,
                 );
                 let echo_mode = self.settings.lyrics_blossom_echo_mode;
                 self.draw_settings_segmented_row(
@@ -5437,12 +5447,24 @@ impl AppUi {
 
         let header = "背景与清晰度";
         let style = self.settings.lyrics_backdrop_style;
-        let is_artwork_aurora = style == LyricsBackdropStyle::ArtworkAurora;
+        let cfg = self.settings.lyrics_backdrop.clamped();
+        let is_blossom = style == LyricsBackdropStyle::Blossom;
+        let is_latent = style == LyricsBackdropStyle::Latent;
         let smooth = self.settings.lyrics_antialiasing_enabled;
         let disable_blur = self.settings.lyrics_disable_blur;
+        let backdrop_h = if is_blossom {
+            ROW_H * 10.0
+                + 108.0
+                + if cfg.audio_reactivity { DEP_H * 2.0 } else { 0.0 }
+                + if !cfg.auto_scrim { DEP_H } else { 0.0 }
+                + if !cfg.auto_blur { DEP_H } else { 0.0 }
+        } else if is_latent {
+            ROW_H
+        } else {
+            0.0
+        };
         let h = 54.0
-            + ROW_H
-            + if is_artwork_aurora { 54.0 + ROW_H } else { 0.0 }
+            + backdrop_h
             + ROW_H
             + if disable_blur { 0.0 } else { ROW_H }
             + ROW_H
@@ -5465,41 +5487,208 @@ impl AppUi {
                     )
                 }),
             );
-            self.draw_settings_toggle_row(
-                r,
-                next(ROW_H),
-                RowKind::Next,
-                SettingsToggleId::LyricsAudioLink,
-                "音频律动 (AudioLink)",
-                "",
-                self.settings.lyrics_audiolink_enabled,
-                UiAction::ToggleLyricsAudioLink,
-            );
-            if is_artwork_aurora {
-                let pipeline = self.settings.lyrics_aurora_pipeline;
+            if is_blossom {
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBackdropAudio,
+                    "音频律动",
+                    "",
+                    cfg.audio_reactivity,
+                    UiAction::ToggleLyricsBackdropAudio,
+                );
+                if cfg.audio_reactivity {
+                    self.draw_settings_toggle_row(
+                        r,
+                        next(DEP_H),
+                        RowKind::Dependent,
+                        SettingsToggleId::LyricsBackdropVolumeNorm,
+                        "音量归一化 (AGC)",
+                        "",
+                        cfg.volume_norm,
+                        UiAction::ToggleLyricsBackdropVolumeNorm,
+                    );
+                    let sens_lo = crate::lyrics_backdrop_gpu::SENSITIVITY_MIN;
+                    let sens_hi = crate::lyrics_backdrop_gpu::SENSITIVITY_MAX;
+                    self.draw_settings_slider_row(
+                        r,
+                        next(DEP_H),
+                        RowKind::Dependent,
+                        "律动灵敏度",
+                        &format!("{:.2}×", cfg.sensitivity),
+                        (cfg.sensitivity - sens_lo) / (sens_hi - sens_lo),
+                        matches!(self.active_drag, Some(ActiveDrag::LyricsBackdropSensitivity(_))),
+                        None,
+                        UiAction::ScrubLyricsBackdropSensitivity,
+                    );
+                }
                 self.draw_settings_segmented_row(
                     r,
                     next(54.0),
                     RowKind::Next,
-                    "背景渲染",
-                    240.0,
+                    "阶段视图",
+                    280.0,
+                    BackdropStageView::ALL.map(|v| {
+                        (v.label(), cfg.stage == v, UiAction::SetLyricsBackdropStage(v))
+                    }),
+                );
+                self.draw_settings_segmented_row(
+                    r,
+                    next(54.0),
+                    RowKind::Next,
+                    "网格预设",
+                    360.0,
                     [
-                        ("标准", LyricsAuroraPipeline::HighPrecision),
-                        ("轻量", LyricsAuroraPipeline::Legacy),
+                        ("自动", 0u8),
+                        ("P1", 1),
+                        ("P2", 2),
+                        ("P3", 3),
+                        ("P4", 4),
+                        ("P5", 5),
                     ]
                     .map(|(label, v)| {
-                        (label, pipeline == v, UiAction::SetLyricsAuroraPipeline(v))
+                        (
+                            label,
+                            cfg.mesh_preset == v,
+                            UiAction::SetLyricsBackdropPreset(v),
+                        )
                     }),
+                );
+                let spd_lo = crate::lyrics_backdrop_gpu::SPEED_MUL_MIN;
+                let spd_hi = crate::lyrics_backdrop_gpu::SPEED_MUL_MAX;
+                self.draw_settings_slider_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    "旋转速度倍率",
+                    &format!("{:.2}×", cfg.speed_mul),
+                    (cfg.speed_mul - spd_lo) / (spd_hi - spd_lo),
+                    matches!(self.active_drag, Some(ActiveDrag::LyricsBackdropSpeed(_))),
+                    None,
+                    UiAction::ScrubLyricsBackdropSpeed,
+                );
+                let sat_lo = crate::lyrics_backdrop_gpu::BASE_SAT_MIN;
+                let sat_hi = crate::lyrics_backdrop_gpu::BASE_SAT_MAX;
+                self.draw_settings_slider_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    "基础饱和度",
+                    &format!("{:.2}", cfg.base_saturation),
+                    (cfg.base_saturation - sat_lo) / (sat_hi - sat_lo),
+                    matches!(self.active_drag, Some(ActiveDrag::LyricsBackdropSaturation(_))),
+                    None,
+                    UiAction::ScrubLyricsBackdropSaturation,
                 );
                 self.draw_settings_toggle_row(
                     r,
                     next(ROW_H),
                     RowKind::Next,
-                    SettingsToggleId::LyricsFreeBlur,
-                    "流动封面背景",
+                    SettingsToggleId::LyricsBackdropAutoScrim,
+                    "自动压暗强度",
                     "",
-                    self.settings.lyrics_free_blur,
-                    UiAction::ToggleLyricsBlurMode,
+                    cfg.auto_scrim,
+                    UiAction::ToggleLyricsBackdropAutoScrim,
+                );
+                if !cfg.auto_scrim {
+                    let scr_lo = crate::lyrics_backdrop_gpu::MANUAL_SCRIM_MIN;
+                    let scr_hi = crate::lyrics_backdrop_gpu::MANUAL_SCRIM_MAX;
+                    self.draw_settings_slider_row(
+                        r,
+                        next(DEP_H),
+                        RowKind::Dependent,
+                        "手动压暗强度",
+                        &format!("{:.2}", cfg.manual_scrim),
+                        (cfg.manual_scrim - scr_lo) / (scr_hi - scr_lo),
+                        matches!(self.active_drag, Some(ActiveDrag::LyricsBackdropManualScrim(_))),
+                        None,
+                        UiAction::ScrubLyricsBackdropManualScrim,
+                    );
+                }
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBackdropAutoBlur,
+                    "自动模糊半径",
+                    "",
+                    cfg.auto_blur,
+                    UiAction::ToggleLyricsBackdropAutoBlur,
+                );
+                if !cfg.auto_blur {
+                    let blr_lo = crate::lyrics_backdrop_gpu::MANUAL_BLUR_MIN;
+                    let blr_hi = crate::lyrics_backdrop_gpu::MANUAL_BLUR_MAX;
+                    self.draw_settings_slider_row(
+                        r,
+                        next(DEP_H),
+                        RowKind::Dependent,
+                        "手动模糊半径",
+                        &format!("{:.1}", cfg.manual_blur),
+                        (cfg.manual_blur - blr_lo) / (blr_hi - blr_lo),
+                        matches!(self.active_drag, Some(ActiveDrag::LyricsBackdropManualBlur(_))),
+                        None,
+                        UiAction::ScrubLyricsBackdropManualBlur,
+                    );
+                }
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBackdropRetro,
+                    "复古横屏风格",
+                    "",
+                    cfg.retro_style,
+                    UiAction::ToggleLyricsBackdropRetro,
+                );
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBackdropReduceMotion,
+                    "减弱背景动态",
+                    "",
+                    cfg.reduce_motion,
+                    UiAction::ToggleLyricsBackdropReduceMotion,
+                );
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBackdropPortraitScrim,
+                    "竖屏渐变遮罩",
+                    "",
+                    cfg.portrait_scrim,
+                    UiAction::ToggleLyricsBackdropPortraitScrim,
+                );
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBackdropWireframe,
+                    "显示网格线框",
+                    "",
+                    cfg.wireframe,
+                    UiAction::ToggleLyricsBackdropWireframe,
+                );
+                self.draw_settings_button_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    "恢复背景默认参数",
+                    "",
+                    [("恢复默认", Some(UiAction::ResetLyricsBackdropDefaults))],
+                );
+            } else if is_latent {
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBackdropAudio,
+                    "音频律动",
+                    "",
+                    cfg.audio_reactivity,
+                    UiAction::ToggleLyricsBackdropAudio,
                 );
             }
             self.draw_settings_toggle_row(
@@ -5558,10 +5747,12 @@ impl AppUi {
                 cw,
                 if disable_blur {
                     "关闭未唱歌词的景深模糊效果并降低显卡占用"
-                } else if is_artwork_aurora {
-                    "卡顿时可将背景渲染改为轻量。"
+                } else if is_blossom {
+                    "所有歌词背景参数均实时生效，自动压暗与自动模糊会在切歌或有无歌词时平滑过渡。"
+                } else if is_latent {
+                    "像素矩阵由 AudioLink 着色器实时渲染。"
                 } else {
-                    "丝绸流光与隐现像素由 AudioLink 着色器实时渲染。"
+                    "轻量背景使用经典低开销渲染，不支持音频律动。"
                 },
                 20.0,
             );

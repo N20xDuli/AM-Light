@@ -132,6 +132,79 @@ static KG_TRACK_CACHE: Lazy<Mutex<HashMap<String, KuGouTrackMeta>>> =
 static KG_VIP_CACHE: Lazy<Mutex<HashMap<u64, (u32, String)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+const KG_ID_CACHE_CAP: usize = 2048;
+static KG_ARTIST_ID_CACHE: Lazy<Mutex<HashMap<String, (String, String)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static KG_ALBUM_ID_CACHE: Lazy<Mutex<HashMap<String, (String, String)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn kg_cache_insert_id(
+    cache: &Mutex<HashMap<String, (String, String)>>,
+    key_name: &str,
+    id: &str,
+    display_name: &str,
+) {
+    let k = key_name.trim().to_lowercase();
+    let id = id.trim();
+    if k.is_empty() || id.is_empty() || id == "0" {
+        return;
+    }
+    let disp = display_name.trim();
+    let val_name = if disp.is_empty() { key_name.trim() } else { disp };
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= KG_ID_CACHE_CAP && !map.contains_key(&k) {
+            let drop_keys: Vec<String> = map.keys().take(KG_ID_CACHE_CAP / 2).cloned().collect();
+            for dk in drop_keys {
+                map.remove(&dk);
+            }
+        }
+        map.insert(k, (id.to_string(), val_name.to_string()));
+    }
+}
+
+fn kg_cache_lookup_id(
+    cache: &Mutex<HashMap<String, (String, String)>>,
+    key_name: &str,
+) -> Option<(String, String)> {
+    let k = key_name.trim().to_lowercase();
+    if k.is_empty() {
+        return None;
+    }
+    cache.lock().ok()?.get(&k).cloned()
+}
+
+fn cache_artist_id_pair(name: &str, id: &str) {
+    kg_cache_insert_id(&KG_ARTIST_ID_CACHE, name, id, name);
+}
+
+fn cache_album_id_pair(album_name: &str, artist_name: &str, id: &str) {
+    let clean_alb = album_name.trim();
+    if clean_alb.is_empty() {
+        return;
+    }
+    let clean_art = artist_name.trim().to_lowercase();
+    if !clean_art.is_empty() {
+        kg_cache_insert_id(
+            &KG_ALBUM_ID_CACHE,
+            &format!("{}\0{}", clean_alb.to_lowercase(), clean_art),
+            id,
+            clean_alb,
+        );
+    }
+    kg_cache_insert_id(&KG_ALBUM_ID_CACHE, clean_alb, id, clean_alb);
+}
+
+fn cached_track_album_id(track_id: &str) -> Option<String> {
+    let hash = parse_kugou_track_id(track_id)?;
+    let key = hash.trim().to_ascii_lowercase();
+    KG_TRACK_CACHE
+        .lock()
+        .ok()?
+        .get(&key)
+        .map(|m| m.album_id.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "0")
+}
+
 // ============================================================================
 // Public DTOs
 // ============================================================================
@@ -966,7 +1039,15 @@ pub fn signature_web_params(params: &[(String, String)], body: &str) -> String {
 }
 
 pub fn sign_params_key(data: &str) -> String {
-    md5_hex(&format!("{KG_APPID}{KG_ANDROID_SALT}{KG_CLIENTVER}{data}"))
+    sign_params_key_for_lite(data, false)
+}
+
+pub fn sign_params_key_for_lite(data: &str, is_lite: bool) -> String {
+    if is_lite {
+        md5_hex(&format!("{KG_LITE_APPID}{KG_LITE_ANDROID_SALT}{KG_LITE_CLIENTVER}{data}"))
+    } else {
+        md5_hex(&format!("{KG_APPID}{KG_ANDROID_SALT}{KG_CLIENTVER}{data}"))
+    }
 }
 
 pub fn sign_track_key(hash: &str, mid: &str, userid: u64) -> String {
@@ -2063,10 +2144,43 @@ pub fn parse_track_value(item: &Value, fallback_album: Option<&str>, fallback_co
     }
 
     let album = album_info
-        .and_then(|a| first_non_empty_str(a, &["album_name", "name"]))
+        .and_then(|a| first_non_empty_str(a, &["album_name", "albumname", "name"]))
+        .or_else(|| first_non_empty_str(base, &["album_name", "albumname"]))
         .or_else(|| first_non_empty_str(item, &["album_name", "AlbumName", "albumname"]))
         .or_else(|| fallback_album.map(str::to_string))
         .unwrap_or_default();
+
+    // Populate album & artist ID caches from rich live track payloads so click-through resolves instantly.
+    if !album_id.is_empty() && !album.trim().is_empty() {
+        cache_album_id_pair(&strip_em_tags(&album), &strip_em_tags(&artist), &album_id);
+    }
+    for (arr_key, id_key, name_key) in [
+        ("authors", "author_id", "author_name"),
+        ("Singers", "id", "name"),
+        ("singerinfo", "id", "name"),
+    ] {
+        if let Some(arr) = item
+            .get(arr_key)
+            .or_else(|| base.get(arr_key))
+            .and_then(Value::as_array)
+        {
+            for entry in arr {
+                let sid = value_as_id_str(
+                    entry
+                        .get(id_key)
+                        .or_else(|| entry.get("author_id"))
+                        .or_else(|| entry.get("singerid")),
+                );
+                if let Some(sn) =
+                    first_non_empty_str(entry, &[name_key, "author_name", "singername", "name"])
+                {
+                    if !sid.is_empty() && sid != "0" {
+                        cache_artist_id_pair(&strip_em_tags(&sn), &sid);
+                    }
+                }
+            }
+        }
+    }
 
     let dur = duration_ms_or_sec(
         audio
@@ -2082,7 +2196,7 @@ pub fn parse_track_value(item: &Value, fallback_album: Option<&str>, fallback_co
     let artwork_url = [
         first_non_empty_str(tp, &["union_cover", "sizable_cover"]),
         album_info.and_then(|a| first_non_empty_str(a, &["sizable_cover", "cover", "img"])),
-        first_non_empty_str(item, &["sizable_cover", "cover", "Image", "AlbumImage", "img", "pic"]),
+        first_non_empty_str(item, &["album_sizable_cover", "sizable_cover", "cover", "Image", "AlbumImage", "img", "pic"]),
         fallback_cover.map(str::to_string),
     ]
     .into_iter()
@@ -2218,12 +2332,15 @@ fn parse_album_card(item: &Value) -> Option<PlatformCard> {
         .unwrap_or_default();
     let artwork_url = first_non_empty_str(item, &["sizable_cover", "imgurl", "img", "cover"])
         .and_then(|s| normalize_cover_url(&s));
+    let clean_title = strip_em_tags(&title);
+    let clean_subtitle = strip_em_tags(&subtitle);
+    cache_album_id_pair(&clean_title, &clean_subtitle, &id);
     let count = value_as_u64(item.get("songcount").or_else(|| item.get("song_count")));
     Some(PlatformCard {
         id,
         kind: "kg-album".to_string(),
-        title: strip_em_tags(&title),
-        subtitle: strip_em_tags(&subtitle),
+        title: clean_title,
+        subtitle: clean_subtitle,
         description: first_non_empty_str(item, &["intro"]).unwrap_or_default(),
         artwork_url,
         badge: None,
@@ -2236,11 +2353,12 @@ fn parse_album_card(item: &Value) -> Option<PlatformCard> {
 }
 
 fn parse_artist_card(item: &Value) -> Option<PlatformCard> {
+    // Never fall back to `item.get("id")`, which on `/v4/follow_list` can be account `userid`.
     let id = value_as_id_str(
         item.get("AuthorId")
             .or_else(|| item.get("author_id"))
             .or_else(|| item.get("singerid"))
-            .or_else(|| item.get("id")),
+            .or_else(|| item.get("SingerId")),
     );
     if id.is_empty() || id == "0" {
         return None;
@@ -2249,7 +2367,11 @@ fn parse_artist_card(item: &Value) -> Option<PlatformCard> {
         item,
         &["AuthorName", "author_name", "singername", "nickname", "name"],
     )?;
-    let fans = value_as_u64(item.get("FansNum").or_else(|| item.get("fansnums")));
+    let fans = value_as_u64(
+        item.get("FansNum")
+            .or_else(|| item.get("fansnums"))
+            .or_else(|| item.get("fanscount")),
+    );
     let subtitle = if fans >= 10_000 {
         format!("{:.1} 万粉丝", fans as f64 / 10_000.0)
     } else if fans > 0 {
@@ -2268,11 +2390,18 @@ fn parse_artist_card(item: &Value) -> Option<PlatformCard> {
             "imgurl",
         ],
     )
+    .or_else(|| {
+        item.pointer("/dycover/first_frame_image")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
     .and_then(|s| normalize_cover_url(&s));
+    let clean_title = strip_em_tags(&title);
+    cache_artist_id_pair(&clean_title, &id);
     Some(PlatformCard {
         id,
         kind: "kg-artist".to_string(),
-        title: strip_em_tags(&title),
+        title: clean_title,
         subtitle,
         description: String::new(),
         artwork_url,
@@ -2323,18 +2452,21 @@ async fn fetch_recommended_playlists(
 ) -> Result<Vec<PlatformCard>, String> {
     let auth = cookie.map(parse_kugou_cookie).unwrap_or_default();
     let (_, mid) = ensure_guid_and_mid(&auth.mid);
+    let is_lite = auth.is_lite();
+    let appid = if is_lite { KG_LITE_APPID } else { KG_APPID };
+    let clientver = if is_lite { KG_LITE_CLIENTVER } else { KG_CLIENTVER };
     let ct = now_unix_sec().to_string();
     let body = json!({
-        "appid": KG_APPID,
+        "appid": appid,
         "mid": mid,
-        "clientver": KG_CLIENTVER,
+        "clientver": clientver,
         "platform": "android",
         "clienttime": ct,
         "userid": auth.userid,
         "module_id": 1,
         "page": 1,
         "pagesize": pagesize,
-        "key": sign_params_key(&ct),
+        "key": sign_params_key_for_lite(&ct, is_lite),
         "special_recommend": {
             "withtag": 1,
             "withsong": 0,
@@ -2481,13 +2613,16 @@ async fn fetch_new_albums(pagesize: usize, cookie: Option<&str>) -> Result<Vec<P
 pub async fn fetch_radio_stations(cookie: Option<&str>) -> Result<Vec<PlatformCard>, String> {
     let auth = cookie.map(parse_kugou_cookie).unwrap_or_default();
     let (_, mid) = ensure_guid_and_mid(&auth.mid);
+    let is_lite = auth.is_lite();
+    let appid = if is_lite { KG_LITE_APPID } else { KG_APPID };
+    let clientver = if is_lite { KG_LITE_CLIENTVER } else { KG_CLIENTVER };
     let ms = now_unix_ms();
     let body = json!({
-        "appid": KG_APPID,
-        "clientver": KG_CLIENTVER,
+        "appid": appid,
+        "clientver": clientver,
         "clienttime": ms,
         "mid": mid,
-        "key": sign_params_key(&ms.to_string()),
+        "key": sign_params_key_for_lite(&ms.to_string(), is_lite),
         "rcmdsongcount": 0,
         "level": 0,
         "area_code": 1,
@@ -2768,6 +2903,203 @@ pub async fn search_catalog(query: &str, cookie: Option<&str>) -> Result<KuGouSe
         playlists: playlists_raw.iter().filter_map(parse_playlist_card).collect(),
         songs,
     })
+}
+
+fn score_name_match(candidate: &str, target: &str) -> i32 {
+    let c = strip_em_tags(candidate).trim().to_lowercase();
+    let t = target.trim().to_lowercase();
+    if c.is_empty() || t.is_empty() {
+        return 0;
+    }
+    if c == t {
+        100
+    } else if c.starts_with(&t) || t.starts_with(&c) {
+        70
+    } else if c.contains(&t) || t.contains(&c) {
+        45
+    } else {
+        10
+    }
+}
+
+pub async fn resolve_album_by_name(
+    album_name: &str,
+    artist_name: &str,
+    current_track_id: Option<&str>,
+    cookie: Option<&str>,
+) -> Option<(String, String)> {
+    let clean_alb = album_name.trim();
+    if clean_alb.is_empty() {
+        return None;
+    }
+    if let Some(tid) = current_track_id {
+        if let Some(aid) = cached_track_album_id(tid) {
+            cache_album_id_pair(clean_alb, artist_name, &aid);
+            return Some((aid, clean_alb.to_string()));
+        }
+    }
+    let clean_art = artist_name.trim();
+    if !clean_art.is_empty() {
+        let pair_key = format!("{}\0{}", clean_alb.to_lowercase(), clean_art.to_lowercase());
+        if let Some(hit) = kg_cache_lookup_id(&KG_ALBUM_ID_CACHE, &pair_key) {
+            return Some(hit);
+        }
+    }
+    if let Some(hit) = kg_cache_lookup_id(&KG_ALBUM_ID_CACHE, clean_alb) {
+        return Some(hit);
+    }
+    let query = if clean_art.is_empty() {
+        clean_alb.to_string()
+    } else {
+        format!("{clean_alb} {clean_art}")
+    };
+    let mut best: Option<(i32, String, String)> = None;
+    for raw in search_category("album", &query, 15, cookie).await {
+        if let Some(card) = parse_album_card(&raw) {
+            let mut score = score_name_match(&card.title, clean_alb);
+            if !clean_art.is_empty() {
+                let art_low = clean_art.to_lowercase();
+                let sub_low = card.subtitle.to_lowercase();
+                if sub_low == art_low {
+                    score += 50;
+                } else if sub_low.contains(&art_low) || art_low.contains(&sub_low) {
+                    score += 25;
+                }
+            }
+            if best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, card.id, card.title));
+            }
+        }
+    }
+    if let Some((_, id, title)) = best {
+        cache_album_id_pair(clean_alb, clean_art, &id);
+        return Some((id, title));
+    }
+    // Fallback: search songs to populate album_id cache from track metadata.
+    for tr in search_songs_only(&query, 10, cookie).await.unwrap_or_default() {
+        if let Some(aid) = cached_track_album_id(&tr.id) {
+            if score_name_match(&tr.album_name, clean_alb) >= 45 {
+                let nm = if tr.album_name.trim().is_empty() {
+                    clean_alb.to_string()
+                } else {
+                    tr.album_name.clone()
+                };
+                cache_album_id_pair(&nm, &tr.artist_name, &aid);
+                return Some((aid, nm));
+            }
+        }
+    }
+    None
+}
+
+pub async fn resolve_artist_by_name(
+    artist_name: &str,
+    cookie: Option<&str>,
+) -> Option<(String, String)> {
+    let clean = artist_name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(hit) = kg_cache_lookup_id(&KG_ARTIST_ID_CACHE, clean) {
+        return Some(hit);
+    }
+    let mut best: Option<(i32, String, String)> = None;
+    for raw in search_category("author", clean, 12, cookie).await {
+        if let Some(card) = parse_artist_card(&raw) {
+            let score = score_name_match(&card.title, clean);
+            if best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, card.id, card.title));
+            }
+        }
+    }
+    if let Some((_, id, title)) = best {
+        cache_artist_id_pair(&title, &id);
+        return Some((id, title));
+    }
+    // Fallback: song search populates `KG_ARTIST_ID_CACHE` from `authors`/`Singers`/`singerinfo`.
+    let _ = search_songs_only(clean, 10, cookie).await;
+    kg_cache_lookup_id(&KG_ARTIST_ID_CACHE, clean)
+}
+
+pub async fn fetch_popular_artists(pagesize: usize, cookie: Option<&str>) -> Result<Vec<PlatformCard>, String> {
+    let json = kg_send_json(KgReqOpts {
+        base: KG_GATEWAY_BASE,
+        path: "/ocean/v6/singer/list",
+        is_post: false,
+        params: vec![
+            ("showtype".to_string(), "2".to_string()),
+            ("sextype".to_string(), "0".to_string()),
+            ("sort".to_string(), "1".to_string()),
+            ("type".to_string(), "0".to_string()),
+            ("musician".to_string(), "0".to_string()),
+            ("hotsize".to_string(), pagesize.to_string()),
+            ("pagesize".to_string(), pagesize.to_string()),
+            ("page".to_string(), "1".to_string()),
+        ],
+        body: None,
+        content_type: None,
+        extra_headers: Vec::new(),
+        sign_mode: SignMode::Android,
+        encrypt_key: false,
+        clear_default_params: false,
+        cookie,
+        force_dfid: None,
+    })
+    .await?;
+    check_kg_status(&json, "获取酷狗热门歌手失败")?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(groups) = json.pointer("/data/info").and_then(Value::as_array) {
+        for g in groups {
+            if let Some(singers) = g.get("singer").and_then(Value::as_array) {
+                for s in singers {
+                    if let Some(card) = parse_artist_card(s) {
+                        if seen.insert(card.id.clone()) {
+                            out.push(card);
+                        }
+                    }
+                }
+            } else if let Some(card) = parse_artist_card(g) {
+                if seen.insert(card.id.clone()) {
+                    out.push(card);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub async fn fetch_library_albums(cookie: Option<&str>) -> Result<Vec<PlatformCard>, String> {
+    let primary = fetch_new_albums(30, cookie).await.unwrap_or_default();
+    if !primary.is_empty() {
+        return Ok(primary);
+    }
+    let json = kg_send_json(KgReqOpts {
+        base: KG_GATEWAY_BASE,
+        path: "/ocean/v6/album/list",
+        is_post: false,
+        params: vec![
+            ("type".to_string(), "1".to_string()),
+            ("page".to_string(), "1".to_string()),
+            ("pagesize".to_string(), "30".to_string()),
+        ],
+        body: None,
+        content_type: None,
+        extra_headers: Vec::new(),
+        sign_mode: SignMode::Android,
+        encrypt_key: false,
+        clear_default_params: false,
+        cookie,
+        force_dfid: None,
+    })
+    .await?;
+    check_kg_status(&json, "获取酷狗专辑列表失败")?;
+    let list = json
+        .pointer("/data/info")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_album_card).collect())
+        .unwrap_or_default();
+    Ok(list)
 }
 
 pub async fn fetch_fm_songs(
@@ -3251,8 +3583,13 @@ async fn fetch_album_songs_json(
     cookie: Option<&str>,
     page: usize,
 ) -> Result<Value, String> {
+    let album_id_val = album_id
+        .trim()
+        .parse::<u64>()
+        .map(Value::from)
+        .unwrap_or_else(|_| Value::from(album_id.trim()));
     let body = json!({
-        "album_id": album_id,
+        "album_id": album_id_val,
         "is_buy": "",
         "page": page,
         "pagesize": KG_ALBUM_PAGE,
@@ -3323,18 +3660,42 @@ async fn fetch_album_detail(
     let description = first_non_empty_str(&meta, &["intro"]).unwrap_or_default();
     let artwork_url = first_non_empty_str(&meta, &["sizable_cover", "imgurl", "cover"])
         .and_then(|s| normalize_cover_url(&s));
-    let creator_id = meta
-        .pointer("/authors/0/author_id")
+    let authors_arr = meta.get("authors").and_then(Value::as_array);
+    let creator_id = authors_arr
+        .filter(|arr| arr.len() == 1)
+        .and_then(|arr| arr.first())
+        .and_then(|a| a.get("author_id"))
         .map(|v| value_as_id_str(Some(v)))
         .filter(|s| !s.is_empty() && s != "0");
+    if let Some(arr) = authors_arr {
+        for a in arr {
+            let sid = value_as_id_str(a.get("author_id"));
+            if let Some(sn) = first_non_empty_str(a, &["author_name", "name"]) {
+                cache_artist_id_pair(&strip_em_tags(&sn), &sid);
+            }
+        }
+    }
+    cache_album_id_pair(&title, &artist, aid);
 
     let parse = &|json: &Value| {
         let cover = artwork_url.as_deref();
-        KgTrackPage::parse_of_album(json, &["/data/songs"], &["/data/total"], Some(&title), cover)
+        KgTrackPage::parse_of_album(
+            json,
+            &["/data/songs", "/data/list", "/data/info"],
+            &["/data/total", "/data/count"],
+            Some(&title),
+            cover,
+        )
     };
-    let page = |p| async move { fetch_album_songs_json(aid, cookie, p).await.map(|j| parse(&j)) };
-    let list = collect_kg_pages(parse(&songs_res?), KG_ALBUM_PAGE, page).await;
-    let (tracks, total) = (list.tracks, list.total);
+    let (tracks, total) = match songs_res {
+        Ok(ref first_json) => {
+            let page = |p| async move { fetch_album_songs_json(aid, cookie, p).await.map(|j| parse(&j)) };
+            let list = collect_kg_pages(parse(first_json), KG_ALBUM_PAGE, page).await;
+            (list.tracks, list.total)
+        }
+        Err(e) if meta.is_null() => return Err(e),
+        Err(_) => (Vec::new(), 0),
+    };
     let subtitle = match (artist.is_empty(), pub_date.is_empty()) {
         (false, false) => format!("{artist} · {pub_date}"),
         (false, true) => artist.clone(),
@@ -3417,13 +3778,16 @@ async fn fetch_artist_detail(
     let (_, mid) = ensure_guid_and_mid(&auth.mid);
     let ct = now_unix_sec();
 
+    let is_lite = auth.is_lite();
+    let appid = if is_lite { KG_LITE_APPID } else { KG_APPID };
+    let clientver = if is_lite { KG_LITE_CLIENTVER } else { KG_CLIENTVER };
     let info_body = json!({ "author_id": aid });
     let songs_body = json!({
-        "appid": KG_APPID,
-        "clientver": KG_CLIENTVER,
+        "appid": appid,
+        "clientver": clientver,
         "mid": mid,
         "clienttime": ct,
-        "key": sign_params_key(&ct.to_string()),
+        "key": sign_params_key_for_lite(&ct.to_string(), is_lite),
         "author_id": aid,
         "pagesize": 50,
         "page": 1,
@@ -3468,15 +3832,17 @@ async fn fetch_artist_detail(
         fetch_artist_album_page(aid, cookie, 1),
     );
 
-    if let (Err(e), Err(_)) = (&songs_res, &info_res) {
-        return Err(e.clone());
-    }
     let data = info_res
         .ok()
-        .and_then(|j| j.get("data").cloned())
+        .and_then(|j| match j.get("data") {
+            Some(Value::Array(arr)) => arr.first().cloned(),
+            Some(v) => Some(v.clone()),
+            None => None,
+        })
         .unwrap_or(Value::Null);
     let title = first_non_empty_str(&data, &["author_name", "singername"])
         .unwrap_or_else(|| title_hint.to_string());
+    cache_artist_id_pair(&title, aid);
     let artwork_url = first_non_empty_str(&data, &["sizable_avatar", "avatar"])
         .and_then(|s| normalize_cover_url(&s));
     let description = data
@@ -3487,8 +3853,8 @@ async fn fetch_artist_detail(
         .map(str::to_string)
         .or_else(|| first_non_empty_str(&data, &["intro"]))
         .unwrap_or_default();
-    let fans = value_as_u64(data.get("fansnums"));
-    let album_cnt = value_as_u64(data.get("album_count"));
+    let fans = value_as_u64(data.get("fansnums").or_else(|| data.get("fanscount")));
+    let album_cnt = value_as_u64(data.get("album_count").or_else(|| data.get("albumcount")));
     let subtitle = if fans >= 10_000 {
         format!("{:.1} 万粉丝 · {} 张专辑", fans as f64 / 10_000.0, album_cnt)
     } else if album_cnt > 0 {
@@ -3497,11 +3863,46 @@ async fn fetch_artist_detail(
         "酷狗歌手".to_string()
     };
 
-    let tracks: Vec<AgentTrackInput> = songs_res
+    let mut tracks: Vec<AgentTrackInput> = songs_res
         .ok()
         .and_then(|j| j.get("data").and_then(Value::as_array).cloned())
         .map(|arr| arr.iter().filter_map(|v| parse_track_value(v, None, None)).collect())
         .unwrap_or_default();
+    if tracks.is_empty() {
+        // Retry via gateway host before falling back to song search.
+        if let Ok(gw) = kg_send_json(KgReqOpts {
+            base: KG_GATEWAY_BASE,
+            path: "/kmr/v1/audio_group/author",
+            is_post: true,
+            params: Vec::new(),
+            body: Some(songs_body.to_string()),
+            content_type: Some("application/json;charset=utf-8"),
+            extra_headers: vec![
+                ("x-router", "openapi.kugou.com".to_string()),
+                ("kg-tid", "220".to_string()),
+            ],
+            sign_mode: SignMode::Android,
+            encrypt_key: false,
+            clear_default_params: false,
+            cookie,
+            force_dfid: None,
+        })
+        .await
+        {
+            if let Some(arr) = gw.get("data").and_then(Value::as_array) {
+                tracks = arr.iter().filter_map(|v| parse_track_value(v, None, None)).collect();
+            }
+        }
+    }
+    if tracks.is_empty() && !title.trim().is_empty() {
+        if let Ok(found) = search_songs_only(&title, 20, cookie).await {
+            let low = title.trim().to_lowercase();
+            tracks = found
+                .into_iter()
+                .filter(|t| t.artist_name.to_lowercase().contains(&low))
+                .collect();
+        }
+    }
 
     let first_albums = albums_res.unwrap_or_default();
     let more = more_artist_album_pages(first_albums.len(), album_cnt as usize);
@@ -3657,10 +4058,11 @@ pub async fn fetch_user_followed_artists(raw_cookie: &str) -> Result<Vec<Platfor
         return Ok(Vec::new());
     }
     let ct = now_unix_sec();
-    let pk = rsa_encrypt_raw_hex_for_lite(
-        json!({ "clienttime": ct, "token": auth.token }).to_string().as_bytes(),
-        auth.is_lite(),
-    )?
+    let pk_payload = json!({ "clienttime": ct, "token": auth.token }).to_string();
+    if pk_payload.len() > 128 {
+        return Ok(Vec::new());
+    }
+    let pk = rsa_encrypt_raw_hex_for_lite(pk_payload.as_bytes(), auth.is_lite())?
         .to_ascii_uppercase();
     let body = json!({
         "merge": 2,
@@ -5297,5 +5699,50 @@ mod tests {
         let k_std = sign_track_key_for_appid("deadbeef", "111", 42, KG_APPID);
         let k_lite = sign_track_key_for_appid("deadbeef", "111", 42, KG_LITE_APPID);
         assert_ne!(k_std, k_lite, "Concept Edition must sign with Lite track key salt");
+    }
+
+    #[test]
+    fn album_artist_caches_lite_key_artist_card_and_rsa_guard() {
+        let p_std = sign_params_key_for_lite("1700000000", false);
+        let p_lite = sign_params_key_for_lite("1700000000", true);
+        assert_ne!(p_std, p_lite);
+        assert_eq!(p_std, sign_params_key("1700000000"));
+
+        let tr_json = json!({
+            "hash": "0123456789abcdef0123456789abcdef",
+            "album_id": 98765432,
+            "base": {
+                "audio_name": "Test Song",
+                "author_name": "Test Artist KG",
+                "album_name": "Test Album KG"
+            },
+            "album_sizable_cover": "http://imge.kugou.com/stdmusic/{size}/20250101/cover.jpg",
+            "authors": [{ "author_id": 445566, "author_name": "Test Artist KG" }]
+        });
+        let tr = parse_track_value(&tr_json, None, None).expect("parsed track");
+        assert_eq!(tr.album_name, "Test Album KG");
+        assert!(tr.artwork_url.as_deref().is_some_and(|u| u.contains("/400/")));
+        assert_eq!(cached_track_album_id(&tr.id).as_deref(), Some("98765432"));
+        assert_eq!(
+            kg_cache_lookup_id(&KG_ARTIST_ID_CACHE, "Test Artist KG").map(|x| x.0),
+            Some("445566".to_string())
+        );
+
+        let follow_item = json!({ "id": 999999, "nickname": "Wrong Account Id" });
+        assert!(parse_artist_card(&follow_item).is_none(), "must ignore account id on follow_list");
+
+        let singer_item = json!({
+            "singerid": 778899,
+            "singername": "Popular KG Singer",
+            "fanscount": 250000,
+            "dycover": { "first_frame_image": "http://img.kugou.com/s/{size}/a.jpg" }
+        });
+        let card = parse_artist_card(&singer_item).expect("popular singer card");
+        assert_eq!(card.id, "778899");
+        assert!(card.subtitle.contains("25.0 万粉丝"));
+        assert!(card.artwork_url.as_deref().is_some_and(|u| u.contains("/400/")));
+
+        let long_payload = json!({ "clienttime": 1700000000u64, "token": "a".repeat(140) }).to_string();
+        assert!(rsa_encrypt_raw_hex_for_lite(long_payload.as_bytes(), true).is_err());
     }
 }

@@ -4575,6 +4575,208 @@ pub fn sample_rhythm_levels_fast(dt_sec: f32) -> (bool, f32, f32, f32, f32, [f32
     (active_signal, bass, mid, high, sm.beat_pulse, sm.spec_32)
 }
 
+/// Exact LyricsBlossom 2048-pt unnormalized real FFT + Peak AGC + fixed 120 Hz smoother.
+///
+/// Mirrors `LyricsBlossom.exe`'s spectrum pipeline (`0x1442c0` Peak AGC, `0x143cf0` 2048-pt FFT,
+/// `0x1453f0` 120 Hz 4-frame FIR + per-band peak-hold decay + EMA + Perlin quintic S-curve).
+pub struct LyricsBlossomAudioAnalyzer {
+    stereo_2048: Vec<[f32; 2]>,
+    mono_2048: Vec<f32>,
+    fft_re: Vec<f32>,
+    fft_im: Vec<f32>,
+    agc_env: f32,
+    agc_gain: f32,
+    raw: [f32; 3],
+    hist: [[f32; 4]; 3],
+    peak: [f32; 3],
+    smooth: [f32; 3],
+    out: [f32; 3],
+    accum_sec: f32,
+}
+
+impl Default for LyricsBlossomAudioAnalyzer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LyricsBlossomAudioAnalyzer {
+    const FFT_N: usize = 2048;
+    const STEP_120HZ: f32 = 1.0 / 120.0;
+    const MAX_SUBSTEPS: usize = 8;
+    const DECAY: [f32; 3] = [1.0 - 1.0 / 50.0, 1.0 - 1.0 / 100.0, 1.0 - 1.0 / 1000.0];
+
+    pub fn new() -> Self {
+        Self {
+            stereo_2048: vec![[0.0, 0.0]; Self::FFT_N],
+            mono_2048: vec![0.0; Self::FFT_N],
+            fft_re: vec![0.0; Self::FFT_N],
+            fft_im: vec![0.0; Self::FFT_N],
+            agc_env: 0.2,
+            agc_gain: 1.0,
+            raw: [0.0; 3],
+            hist: [[0.0; 4]; 3],
+            peak: [0.0; 3],
+            smooth: [0.0; 3],
+            out: [0.0; 3],
+            accum_sec: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.agc_env = 0.2;
+        self.agc_gain = 1.0;
+        self.raw = [0.0; 3];
+        self.hist = [[0.0; 4]; 3];
+        self.peak = [0.0; 3];
+        self.smooth = [0.0; 3];
+        self.out = [0.0; 3];
+        self.accum_sec = 0.0;
+    }
+
+    /// Feeds one chronological 2048-sample mono block and advances the 120 Hz smoother by `dt_sec`.
+    /// Returns `(smoothed_bands, agc_gain)`.
+    pub fn process_mono_2048(
+        &mut self,
+        mono: &[f32],
+        sample_rate: u32,
+        active: bool,
+        dt_sec: f32,
+        volume_norm: bool,
+        sensitivity: f32,
+    ) -> ([f32; 3], f32) {
+        let sens = if sensitivity.is_finite() {
+            sensitivity.clamp(0.0, 2.5)
+        } else {
+            1.0
+        };
+        if active && mono.len() >= Self::FFT_N {
+            let mut pk = 0.0f32;
+            for &s in &mono[..Self::FFT_N] {
+                let a = s.abs();
+                if a > pk {
+                    pk = a;
+                }
+            }
+            let gain = if volume_norm {
+                let alpha = if pk > self.agc_env { 0.3 } else { 0.01 };
+                self.agc_env = (self.agc_env + alpha * (pk - self.agc_env)).max(0.001);
+                (0.5 / self.agc_env).clamp(0.1, 30.0)
+            } else {
+                1.0
+            };
+            self.agc_gain = gain;
+
+            for i in 0..Self::FFT_N {
+                self.fft_re[i] = mono[i] * gain;
+                self.fft_im[i] = 0.0;
+            }
+            fft_radix2_in_place(&mut self.fft_re, &mut self.fft_im);
+
+            let sr = (sample_rate.max(8_000)) as f32;
+            let bin_hz = sr / (Self::FFT_N as f32);
+            let half = Self::FFT_N / 2;
+            let high_max = (sr * 0.5).min(23_000.0);
+            let mut total_power = 0.0f32;
+            let mut sum_l = 0.0f32;
+            let mut sum_m = 0.0f32;
+            let mut sum_h = 0.0f32;
+
+            for k in 0..half {
+                let re = self.fft_re[k];
+                let im = self.fft_im[k];
+                let p = re * re + im * im;
+                total_power += p;
+                let f = (k as f32) * bin_hz;
+                if (20.0..300.0).contains(&f) {
+                    sum_l += p;
+                } else if (300.0..3_500.0).contains(&f) {
+                    sum_m += p;
+                } else if f >= 3_500.0 && f <= high_max {
+                    sum_h += p;
+                }
+            }
+
+            if total_power > 1e-10 {
+                let log_total = (20.0 * total_power.log10()).max(0.0);
+                let inv_t = 1.0 / total_power;
+                self.raw[0] = ((log_total * (sum_l * inv_t)) / 120.0).clamp(0.0, 1.0) * sens;
+                self.raw[1] = ((log_total * (sum_m * inv_t)) / 120.0).clamp(0.0, 1.0) * sens;
+                self.raw[2] = ((log_total * (sum_h * inv_t)) / 120.0).clamp(0.0, 1.0) * sens;
+            } else {
+                self.raw = [0.0; 3];
+            }
+        } else {
+            self.agc_gain = 1.0;
+            self.raw = [0.0; 3];
+        }
+
+        let dt = if dt_sec.is_finite() {
+            dt_sec.clamp(0.0, 0.25)
+        } else {
+            1.0 / 60.0
+        };
+        self.accum_sec += dt;
+        let mut steps = 0usize;
+        while self.accum_sec >= Self::STEP_120HZ && steps < Self::MAX_SUBSTEPS {
+            self.accum_sec -= Self::STEP_120HZ;
+            steps += 1;
+            for b in 0..3 {
+                let h = &mut self.hist[b];
+                h[0] = h[1];
+                h[1] = h[2];
+                h[2] = h[3];
+                h[3] = self.raw[b];
+                let avg = 0.1 * h[0] + 0.2 * h[1] + 0.3 * h[2] + 0.4 * h[3];
+                self.peak[b] = (self.peak[b] * Self::DECAY[b]).max(avg);
+                self.smooth[b] += 0.5 * (self.peak[b] - self.smooth[b]);
+                let t = self.smooth[b].clamp(0.0, 1.0);
+                // Perlin quintic smootherstep: 6t^5 - 15t^4 + 10t^3
+                self.out[b] = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+            }
+        }
+        if self.accum_sec > Self::STEP_120HZ * (Self::MAX_SUBSTEPS as f32) {
+            self.accum_sec = 0.0;
+        }
+        (self.out, self.agc_gain)
+    }
+}
+
+static LYRICS_BLOSSOM_AUDIO: Lazy<Mutex<LyricsBlossomAudioAnalyzer>> =
+    Lazy::new(|| Mutex::new(LyricsBlossomAudioAnalyzer::new()));
+
+/// Samples the live WASAPI loopback stream using the exact LyricsBlossom 2048-pt FFT + Peak AGC +
+/// 120 Hz fixed-timestep smoothing pipeline. Returns `(active_signal, [low, mid, high], agc_gain)`.
+pub fn sample_lyrics_blossom_bands(
+    dt_sec: f32,
+    volume_norm: bool,
+    sensitivity: f32,
+) -> (bool, [f32; 3], f32) {
+    ensure_loopback_worker();
+    let mut analyzer = mutex_recover(&LYRICS_BLOSSOM_AUDIO, "LYRICS_BLOSSOM_AUDIO");
+    let (active, sr) = {
+        let ring = rw_read_recover(&RING_STATE, "RING_STATE");
+        if ring.active_signal {
+            // Read the always-populated canonical 48 kHz stereo ring (works in both MiniBars5 and FullVisualizer).
+            ring.canonical
+                .copy_latest_stereo(&mut analyzer.stereo_2048[..LyricsBlossomAudioAnalyzer::FFT_N]);
+        }
+        (ring.active_signal, CANONICAL_VIZ_SR)
+    };
+    if active {
+        for i in 0..LyricsBlossomAudioAnalyzer::FFT_N {
+            let lr = analyzer.stereo_2048[i];
+            analyzer.mono_2048[i] = 0.5 * (lr[0] + lr[1]);
+        }
+    }
+    let mono_ref = std::mem::take(&mut analyzer.mono_2048);
+    let (bands, agc_gain) =
+        analyzer.process_mono_2048(&mono_ref, sr, active, dt_sec, volume_norm, sensitivity);
+    analyzer.mono_2048 = mono_ref;
+    (active, bands, agc_gain)
+}
+
+
 /// Zero-clone Arc wrapper around `sample_live_visualizer` for UI render paths.
 pub fn sample_live_visualizer_arc(dt_sec: f32) -> Arc<LiveVisualizerSnapshot> {
     Arc::new(sample_live_visualizer(dt_sec))
@@ -8845,5 +9047,74 @@ mod tests {
         let snap_after_reset = sample_live_visualizer(block_dt);
         assert!((snap_after_reset.estimated_bpm - 120.0).abs() < 1e-3);
         assert!(!snap_after_reset.beat_triggered);
+    }
+
+    #[test]
+    fn lyrics_blossom_audio_analyzer_bands_agc_and_decay() {
+        let sr = 48_000u32;
+        let make_sine = |freq: f32, amp: f32| -> Vec<f32> {
+            (0..LyricsBlossomAudioAnalyzer::FFT_N)
+                .map(|i| amp * (2.0 * PI * freq * (i as f32) / (sr as f32)).sin())
+                .collect()
+        };
+
+        // 1. 60 Hz / 1 kHz / 8 kHz cleanly isolate Low / Mid / High.
+        let mut a = LyricsBlossomAudioAnalyzer::new();
+        let low_tone = make_sine(60.0, 0.5);
+        for _ in 0..8 {
+            a.process_mono_2048(&low_tone, sr, true, 1.0 / 60.0, true, 1.0);
+        }
+        let (low_out, _) = a.process_mono_2048(&low_tone, sr, true, 1.0 / 60.0, true, 1.0);
+        assert!(low_out[0] > 0.35 && low_out[1] < 0.05 && low_out[2] < 0.05, "low={low_out:?}");
+
+        a.reset();
+        let mid_tone = make_sine(1_000.0, 0.5);
+        for _ in 0..8 {
+            a.process_mono_2048(&mid_tone, sr, true, 1.0 / 60.0, true, 1.0);
+        }
+        let (mid_out, _) = a.process_mono_2048(&mid_tone, sr, true, 1.0 / 60.0, true, 1.0);
+        assert!(mid_out[1] > 0.35 && mid_out[0] < 0.05 && mid_out[2] < 0.05, "mid={mid_out:?}");
+
+        a.reset();
+        let high_tone = make_sine(8_000.0, 0.5);
+        for _ in 0..8 {
+            a.process_mono_2048(&high_tone, sr, true, 1.0 / 60.0, true, 1.0);
+        }
+        let (high_out, _) = a.process_mono_2048(&high_tone, sr, true, 1.0 / 60.0, true, 1.0);
+        assert!(high_out[2] > 0.35 && high_out[0] < 0.05 && high_out[1] < 0.05, "high={high_out:?}");
+
+        // 2. Peak AGC boosts quiet signal toward 0.5 peak while disabled AGC leaves gain at 1.0.
+        a.reset();
+        let quiet = make_sine(120.0, 0.05);
+        let mut quiet_gain = 1.0;
+        for _ in 0..200 {
+            quiet_gain = a.process_mono_2048(&quiet, sr, true, 1.0 / 60.0, true, 1.0).1;
+        }
+        assert!(quiet_gain > 5.0 && quiet_gain <= 30.0, "quiet_gain={quiet_gain}");
+        let (_, no_agc_gain) = a.process_mono_2048(&quiet, sr, true, 1.0 / 60.0, false, 1.0);
+        assert_eq!(no_agc_gain, 1.0);
+
+        // 3. Per-band peak-hold decay ordering: Low decays fastest, Mid medium, High slowest.
+        a.reset();
+        let combo: Vec<f32> = (0..LyricsBlossomAudioAnalyzer::FFT_N)
+            .map(|i| {
+                let t = (i as f32) / (sr as f32);
+                0.25 * (2.0 * PI * 80.0 * t).sin()
+                    + 0.25 * (2.0 * PI * 1_000.0 * t).sin()
+                    + 0.25 * (2.0 * PI * 8_000.0 * t).sin()
+            })
+            .collect();
+        for _ in 0..10 {
+            a.process_mono_2048(&combo, sr, true, 1.0 / 60.0, true, 1.0);
+        }
+        let silent = vec![0.0f32; LyricsBlossomAudioAnalyzer::FFT_N];
+        let mut after = [0.0f32; 3];
+        for _ in 0..30 {
+            after = a.process_mono_2048(&silent, sr, false, 1.0 / 60.0, true, 1.0).0;
+        }
+        assert!(
+            after[0] < after[1] && after[1] < after[2],
+            "expected Low < Mid < High after decay, got {after:?}"
+        );
     }
 }

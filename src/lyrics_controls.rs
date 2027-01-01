@@ -79,6 +79,8 @@ pub(crate) struct LyricsControlFx {
     states: [ControlState; LyricsControl::COUNT],
     /// `0.0` = play glyph, `1.0` = pause glyph.
     playing: Spring1D,
+    /// Critically-damped LyricsBlossom progress-bar hover/drag thickness spring (`1.0 -> 2.0`).
+    progress_hover_spring: crate::lyrics_blossom::AnalyticSpring,
     held: Option<LyricsControl>,
     was_down: bool,
     primed: bool,
@@ -91,9 +93,16 @@ impl Default for LyricsControlFx {
             press: fade_spring(),
             on: fade_spring(),
         };
+        let mut progress_hover_spring = crate::lyrics_blossom::AnalyticSpring::new(
+            crate::lyrics_blossom::BLOSSOM_PROGRESS_SPRING_DAMPING,
+            crate::lyrics_blossom::BLOSSOM_PROGRESS_SPRING_RESPONSE_SEC,
+            1.0,
+        );
+        progress_hover_spring.set_settle_eps(0.002);
         Self {
             states: [rest; LyricsControl::COUNT],
             playing: fade_spring(),
+            progress_hover_spring,
             held: None,
             was_down: false,
             primed: false,
@@ -124,6 +133,8 @@ impl LyricsControlFx {
             for sp in self.springs_mut() {
                 sp.snap(sp.target);
             }
+            let pt = self.progress_hover_spring.target_f64();
+            self.progress_hover_spring.snap(pt);
         }
     }
 
@@ -163,13 +174,29 @@ impl LyricsControlFx {
                 sp.snap(sp.target);
             }
         }
+        let prog_target = if lit == Some(LyricsControl::Progress) {
+            2.0
+        } else {
+            1.0
+        };
+        if snap {
+            self.progress_hover_spring.snap(prog_target);
+        } else {
+            self.progress_hover_spring.set_target(prog_target, 0.0);
+            self.progress_hover_spring.step(dt_sec as f64);
+        }
     }
 
     pub(super) fn is_moving(&self) -> bool {
         !self.playing.is_settled_norm()
+            || !self.progress_hover_spring.is_settled()
             || self.states.iter().any(|s| {
                 !s.hover.is_settled_norm() || !s.press.is_settled_norm() || !s.on.is_settled_norm()
             })
+    }
+
+    pub(super) fn progress_scale(&self) -> f32 {
+        self.progress_hover_spring.value().clamp(1.0, 2.0)
     }
 
     pub(super) fn hover(&self, control: LyricsControl) -> f32 {
@@ -550,6 +577,7 @@ impl LyricsViewState {
         self.aurora_fading = false;
         self.outgoing_lines = None;
         self.lines_on_screen = false;
+        self.blossom_marquee.reset();
     }
 
     /// Keeps the lines of the last frame, so that they can fade out after their song is gone.
@@ -705,13 +733,16 @@ impl LyricsViewState {
         r.stroke_rounded_rect(rect, radius, Color::rgba(255, 255, 255, rim * sa), 1.0);
     }
 
-    /// Song title: scrolls when it is too long, and fades over when the song changes.
+    /// Song title: scrolls with a left-edge fade gutter when it is too long, fades over on track
+    /// change, and bypasses `plusLighter` (`SOURCE_OVER`) so primary text stays razor-crisp.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_stage_title(
         &mut self,
         r: &mut D2DRenderer,
         raw_title: &str,
         rect: RectF,
         size: f32,
+        ctrl_scale: f32,
         alpha: f32,
         reduce_motion: bool,
     ) {
@@ -720,13 +751,29 @@ impl LyricsViewState {
         } else {
             raw_title.into()
         };
-        self.last_draw_title_rect = rect;
+        let geom = crate::lyrics_blossom::BlossomMarqueeGeometry::from_column(rect, ctrl_scale);
+        self.last_draw_title_rect = geom.container_rect;
         if self.title_swap.set(&title, !reduce_motion) {
             self.marquee_start_time = std::time::Instant::now();
         }
         self.marquee_reduce_motion = reduce_motion;
+        let now_sec = self.marquee_epoch_start.elapsed().as_secs_f64();
         let text_w = r.measure_single_line_text_width(&title, size, 700);
-        self.marquee_overflow_dims = (text_w > rect.w + 0.5).then_some((text_w, rect.w));
+        self.marquee_overflow_dims =
+            (text_w > geom.avail_width + 0.5).then_some((text_w, geom.avail_width));
+        self.blossom_marquee.sync_slot(
+            crate::lyrics_blossom::BlossomMarqueeSyncGroup::TITLE,
+            &title,
+            text_w,
+            geom.avail_width,
+            now_sec,
+            reduce_motion,
+        );
+        self.blossom_marquee.step(now_sec, reduce_motion);
+        let (offset_dip, is_overflowing) = self
+            .blossom_marquee
+            .slot_state(crate::lyrics_blossom::BlossomMarqueeSyncGroup::TITLE);
+        let title_base_a = if self.blossom_cfg.enabled { 0.88 } else { 1.0 };
         let (old_a, new_a) = self.title_swap.alphas();
         if old_a > 0.004 {
             r.draw_text_raw(
@@ -734,25 +781,28 @@ impl LyricsViewState {
                 rect,
                 size,
                 700,
-                Theme::TEXT_PRIMARY.with_alpha(old_a * alpha),
+                Theme::TEXT_PRIMARY.with_alpha(old_a * alpha * title_base_a),
                 TextAlign::Left,
                 true,
                 false,
             );
         }
-        let _ = r.draw_marquee_text(
+        r.draw_blossom_marquee_text(
+            crate::lyrics_blossom::BlossomMarqueeSyncGroup::TITLE,
             &title,
-            rect,
+            geom,
             size,
             700,
-            Theme::TEXT_PRIMARY.with_alpha(new_a * alpha),
+            Color::rgba(255, 255, 255, new_a * alpha * title_base_a),
             true,
-            self.marquee_start_time.elapsed().as_secs_f32(),
-            reduce_motion,
+            offset_dip,
+            is_overflowing,
         );
     }
 
-    /// Artist line under the title, empty if the song names none. Artist names are never translated.
+    /// Artist line under the title, empty if the song names none. Artist names are never
+    /// translated. Scrolls in lockstep with Title via `BlossomMarqueeSyncGroup` and renders
+    /// through `plusLighter` (`D2D1_PRIMITIVE_BLEND_ADD`) when Blossom vibrancy is enabled.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_stage_artist(
         &mut self,
@@ -761,6 +811,7 @@ impl LyricsViewState {
         playback_loading: bool,
         rect: RectF,
         size: f32,
+        ctrl_scale: f32,
         alpha: f32,
         reduce_motion: bool,
     ) {
@@ -769,35 +820,66 @@ impl LyricsViewState {
         } else {
             raw_artist.into()
         };
+        let geom = crate::lyrics_blossom::BlossomMarqueeGeometry::from_column(rect, ctrl_scale);
+        self.last_draw_artist_rect = geom.container_rect;
         self.artist_swap.set(&artist, !reduce_motion);
         // The name leads to the artist's page.
-        let alpha = alpha + (0.96 - alpha).max(0.0) * self.controls.hover(LyricsControl::Artist);
+        let hov = self.controls.hover(LyricsControl::Artist);
+        let eff_alpha = if self.blossom_cfg.enabled {
+            0.44 * alpha + (0.90 - 0.44 * alpha).max(0.0) * hov
+        } else {
+            alpha + (0.96 - alpha).max(0.0) * hov
+        };
+        let now_sec = self.marquee_epoch_start.elapsed().as_secs_f64();
+        let text_w = r.measure_single_line_text_width(&artist, size, 500);
         if !playback_loading && !artist.is_empty() {
-            let text_w = r.measure_single_line_text_width(&artist, size, 500).min(rect.w);
             self.hit_zones.push(LyricsHitZone {
-                rect: RectF::new(rect.x, rect.y - 2.0, text_w, rect.h.max(28.0)),
+                rect: RectF::new(rect.x, rect.y - 2.0, text_w.min(rect.w), rect.h.max(28.0)),
                 action: LyricsHitAction::GoToArtist,
                 line_idx: None,
             });
         }
+        self.blossom_marquee.sync_slot(
+            crate::lyrics_blossom::BlossomMarqueeSyncGroup::ARTIST,
+            &artist,
+            text_w,
+            geom.avail_width,
+            now_sec,
+            reduce_motion,
+        );
+        self.blossom_marquee.step(now_sec, reduce_motion);
+        let (offset_dip, is_overflowing) = self
+            .blossom_marquee
+            .slot_state(crate::lyrics_blossom::BlossomMarqueeSyncGroup::ARTIST);
         let (old_a, new_a) = self.artist_swap.alphas();
-        for (text, a) in [
-            (self.artist_swap.prev.as_str(), old_a),
-            (self.artist_swap.cur.as_str(), new_a),
-        ] {
-            if a > 0.004 && !text.is_empty() {
+        let plus_on = self.blossom_cfg.enabled;
+        r.with_plus_lighter(plus_on, |r| {
+            if old_a > 0.004 && !self.artist_swap.prev.is_empty() {
                 r.draw_text_raw(
-                    text,
+                    &self.artist_swap.prev,
                     rect,
                     size,
                     500,
-                    Color::rgba(255, 255, 255, a * alpha),
+                    Color::rgba(255, 255, 255, old_a * eff_alpha),
                     TextAlign::Left,
                     true,
                     false,
                 );
             }
-        }
+            if new_a > 0.004 && !self.artist_swap.cur.is_empty() {
+                r.draw_blossom_marquee_text(
+                    crate::lyrics_blossom::BlossomMarqueeSyncGroup::ARTIST,
+                    &self.artist_swap.cur,
+                    geom,
+                    size,
+                    500,
+                    Color::rgba(255, 255, 255, new_a * eff_alpha),
+                    true,
+                    offset_dip,
+                    is_overflowing,
+                );
+            }
+        });
     }
 
     /// Hover plate of a top-bar button. Returns the glyph colour to go with it.
@@ -1003,5 +1085,34 @@ mod tests {
         assert_eq!(swap.alphas(), (0.0, 1.0));
         swap.set("three", false);
         assert_eq!(swap.alphas(), (0.0, 1.0));
+    }
+
+    #[test]
+    fn progress_hover_spring_expands_critically_damped_to_2x_without_overshoot() {
+        let mut fx = LyricsControlFx::default();
+        fx.prime();
+        assert!((fx.progress_scale() - 1.0).abs() < 1e-4);
+
+        let mut max_seen = 1.0f32;
+        for _ in 0..90 {
+            fx.step(Some(LyricsControl::Progress), false, DT, false);
+            max_seen = max_seen.max(fx.progress_scale());
+        }
+        assert!(fx.progress_scale() > 1.98, "scale={}", fx.progress_scale());
+        assert!(max_seen <= 2.001, "critically damped must not overshoot: {max_seen}");
+
+        // Dragging outside remains expanded at 2.0 until released.
+        fx.step(Some(LyricsControl::Progress), true, DT, false);
+        fx.step(None, true, DT, false);
+        assert!(fx.progress_scale() > 1.98);
+
+        for _ in 0..90 {
+            fx.step(None, false, DT, false);
+        }
+        assert!((fx.progress_scale() - 1.0).abs() < 0.02);
+
+        // `reduce_motion` snaps immediately.
+        fx.step(Some(LyricsControl::Progress), false, DT, true);
+        assert!((fx.progress_scale() - 2.0).abs() < 1e-4);
     }
 }

@@ -580,25 +580,34 @@ impl AppUi {
                             });
                         }
                         PageRoute::LibAlbums => {
-                            if let Ok(data) = backends::backend_for(PlaybackBackend::KuGou)
-                                .fetch_home(home_ctx())
-                                .await
-                            {
-                                let cards: Vec<MediaCardItem> = data
-                                    .albums
+                            let mut cards: Vec<MediaCardItem> =
+                                kugou_api::fetch_library_albums(non_empty_opt(&ck).as_deref())
+                                    .await
+                                    .unwrap_or_default()
                                     .into_iter()
                                     .map(platform_card_to_media_card)
                                     .collect();
-                                let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
-                                    backend: PlaybackBackend::KuGou,
-                                    epoch: sidebar_epoch,
-                                    route_key: "albums".to_string(),
-                                    cards,
-                                });
+                            if cards.is_empty() {
+                                if let Ok(data) = backends::backend_for(PlaybackBackend::KuGou)
+                                    .fetch_home(home_ctx())
+                                    .await
+                                {
+                                    cards = data
+                                        .albums
+                                        .into_iter()
+                                        .map(platform_card_to_media_card)
+                                        .collect();
+                                }
                             }
+                            let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                backend: PlaybackBackend::KuGou,
+                                epoch: sidebar_epoch,
+                                route_key: "albums".to_string(),
+                                cards,
+                            });
                         }
                         PageRoute::LibArtists => {
-                            let cards: Vec<MediaCardItem> = if authed {
+                            let mut cards: Vec<MediaCardItem> = if authed {
                                 kugou_api::fetch_user_followed_artists(&ck)
                                     .await
                                     .unwrap_or_default()
@@ -608,6 +617,14 @@ impl AppUi {
                             } else {
                                 Vec::new()
                             };
+                            if cards.is_empty() {
+                                cards = kugou_api::fetch_popular_artists(30, non_empty_opt(&ck).as_deref())
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(platform_card_to_media_card)
+                                    .collect();
+                            }
                             let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
                                 backend: PlaybackBackend::KuGou,
                                 epoch: sidebar_epoch,

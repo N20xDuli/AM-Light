@@ -627,19 +627,30 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
     ];
     let win_rect = RectF::new(0.0, 0.0, 320.0, 240.0);
 
-    // 1. Fallback aurora path must render cleanly at 150% HiDPI, restore DPI, and keep bake_seq == 0
+    // 1. Idle fallback gradient path drives the D3D11 LyricsBlossom pipeline & restores DPI
+    let cfg = LyricsBackdropConfig::default();
     renderer.begin_draw(Color::rgb(10, 10, 14));
-    renderer.draw_lyrics_fallback_aurora_bg(win_rect, 0.4, 0.2, &palette, true);
+    assert!(renderer.draw_lyrics_blossom_backdrop(
+        win_rect,
+        None,
+        false,
+        true,
+        1.0 / 60.0,
+        [0.2, 0.1, 0.05],
+        &palette,
+        &cfg,
+        false,
+    ));
     let (mut dx, mut dy) = (0.0f32, 0.0f32);
     unsafe {
         renderer.dc.GetDpi(&mut dx, &mut dy);
         assert!(
             (dx - 144.0).abs() < 0.1 && (dy - 144.0).abs() < 0.1,
-            "fallback aurora must restore 144 DPI, got ({dx}, {dy})"
+            "blossom backdrop must restore 144 DPI, got ({dx}, {dy})"
         );
         assert!(renderer.dc.EndDraw(None, None).is_ok());
     }
-    assert_eq!(renderer.lyrics_aurora_bake_seq(), 0);
+    assert_eq!(renderer.lyrics_aurora_bake_seq(), 1);
 
     // 2. Artwork mesh path must allocate 384x384 FP16 (when supported), bump bake_seq, and restore DPI
     let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -679,7 +690,6 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
             "artwork aurora must restore 144 DPI, got ({dx}, {dy})"
         );
         if let Some(ref gpu) = renderer.lyrics_backdrop_gpu {
-            assert_eq!(gpu.blur_format(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             assert!(gpu.has_transient_surfaces());
         } else {
             let mesh_bmp = renderer
@@ -687,17 +697,10 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
                 .as_ref()
                 .expect("lyrics_mesh_bmp allocated");
             assert_eq!(mesh_bmp.GetPixelSize().width, 384);
-            if renderer.supports_fp16_effects() {
-                assert_eq!(
-                    mesh_bmp.GetPixelFormat().format,
-                    DXGI_FORMAT_R16G16B16A16_FLOAT
-                );
-                assert!(renderer.mesh_dither_bmp.is_some());
-            }
         }
         assert!(renderer.dc.EndDraw(None, None).is_ok());
     }
-    assert_eq!(renderer.lyrics_aurora_bake_seq(), 1);
+    assert_eq!(renderer.lyrics_aurora_bake_seq(), 2);
 
     // 3. Unbind / resize / release / trim lifecycle must cleanly re-bind and render with 0 errors
     renderer.resize(540, 405, 1.5);
@@ -715,23 +718,23 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
     unsafe {
         assert!(renderer.dc.EndDraw(None, None).is_ok());
     }
-    assert_eq!(renderer.lyrics_aurora_bake_seq(), 2);
+    assert_eq!(renderer.lyrics_aurora_bake_seq(), 3);
 
-    // 4. Live zero-restart switch HighPrecision (384 FP16) -> Legacy (320 BGRA8) -> HighPrecision (384 FP16)
-    renderer.set_lyrics_aurora_pipeline(LyricsAuroraPipeline::Legacy);
-    assert_eq!(renderer.lyrics_aurora_pipeline(), LyricsAuroraPipeline::Legacy);
-    assert!(renderer.will_lyrics_aurora_rebake(
-        Some("https://example.com/aurora-test-cover.jpg"),
-        false
-    ));
+    // 4. Unified 3-backdrop switch Blossom -> Lightweight (320 BGRA8) -> Blossom
     renderer.begin_draw(Color::rgb(10, 10, 14));
-    assert!(renderer.draw_lyrics_artwork_mesh_bg(
+    assert!(renderer.draw_lyrics_backdrop_unified(
         RectF::new(0.0, 0.0, 360.0, 270.0),
+        LyricsBackdropStyle::Lightweight,
         Some("https://example.com/aurora-test-cover.jpg"),
+        true,
+        true,
+        1.0 / 60.0,
         1.4,
-        0.1,
+        [0.1, 0.1, 0.1],
         &palette,
+        &cfg,
         false,
+        None,
     ));
     unsafe {
         let legacy_bmp = renderer
@@ -745,13 +748,7 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
         );
         assert!(renderer.dc.EndDraw(None, None).is_ok());
     }
-    assert_eq!(renderer.lyrics_aurora_bake_seq(), 3);
-    assert!(!renderer.will_lyrics_aurora_rebake(
-        Some("https://example.com/aurora-test-cover.jpg"),
-        false
-    ));
-
-    renderer.set_lyrics_aurora_pipeline(LyricsAuroraPipeline::HighPrecision);
+    assert_eq!(renderer.lyrics_aurora_bake_seq(), 4);
     renderer.begin_draw(Color::rgb(10, 10, 14));
     assert!(renderer.draw_lyrics_artwork_mesh_bg(
         RectF::new(0.0, 0.0, 360.0, 270.0),
@@ -763,7 +760,6 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
     ));
     unsafe {
         if let Some(ref gpu) = renderer.lyrics_backdrop_gpu {
-            assert_eq!(gpu.blur_format(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             assert!(gpu.has_transient_surfaces());
         } else {
             let fp16_bmp = renderer

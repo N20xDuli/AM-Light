@@ -3503,6 +3503,10 @@ fn translate_ui_text_inner<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, st
         let p = pick(lang, ["前往專輯 · ", "Go to Album · ", "アルバムへ · ", "앨범으로 이동 · "]);
         return Cow::Owned(format!("{p}{rest}"));
     }
+    if let Some(rest) = input.strip_prefix("前往播放列表 · ") {
+        let p = pick(lang, ["前往播放清單 · ", "Go to Playlist · ", "プレイリストへ · ", "재생목록으로 이동 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
     if let Some(rest) = input.strip_prefix("声场宽度  ") {
         let p = pick(lang, ["聲場寬度  ", "Stage Width  ", "音場幅  ", "음장 폭  "]);
         return Cow::Owned(format!("{p}{rest}"));
