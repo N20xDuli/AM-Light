@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use windows::core::{GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Media::Audio::{
     eConsole, eMultimedia, eRender, IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
@@ -37,7 +37,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject,
+    CreateEventW, GetCurrentThread, ResetEvent, SetEvent, SetThreadPriority,
+    WaitForMultipleObjects, WaitForSingleObject,
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 use windows::Win32::System::Variant::VT_I8;
@@ -8103,7 +8104,60 @@ struct WasapiRenderSession {
     use_event_callback: bool,
     sample_fmt: bitperfect::OutFormat,
     is_exclusive: bool,
+    /// Event-driven exclusive stream only: the player's wake-ups, apart from the device's event.
+    wake_guard: Option<EventHandleGuard>,
+    /// Event-driven exclusive stream only: the device wants a buffer and has not been given it.
+    asked: bool,
     _viz_lease: Option<audio_viz::SyntheticModeLease>,
+}
+
+impl WasapiRenderSession {
+    /// Such a stream takes a whole buffer for each event and nothing else. Its padding does not
+    /// tell when: some drivers report 0 at that moment, others (USB Audio Class 2, HDMI) a full
+    /// buffer, the one that is playing.
+    fn takes_whole_buffers(&self) -> bool {
+        self.wake_guard.is_some()
+    }
+
+    /// Frames the device takes now.
+    unsafe fn room(&mut self, padding: u32) -> u32 {
+        if !self.takes_whole_buffers() {
+            return self.buf_frames.saturating_sub(padding);
+        }
+        self.wait(0);
+        if self.asked { self.buf_frames } else { 0 }
+    }
+
+    /// Waits until the device wants audio or the player has something to do.
+    unsafe fn wait(&mut self, timeout_ms: u32) {
+        match (&self.evt_guard, &self.wake_guard) {
+            (Some(evt), Some(wake)) => {
+                let by = WaitForMultipleObjects(&[evt.handle, wake.handle], false, timeout_ms);
+                self.asked |= by == WAIT_OBJECT_0;
+            }
+            (Some(evt), None) if self.use_event_callback => {
+                let _ = WaitForSingleObject(evt.handle, timeout_ms);
+            }
+            _ => thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(8)))),
+        }
+    }
+
+    /// Forgets a request from before a pause or a seek; to be called right before `Start`.
+    unsafe fn forget_request(&mut self) {
+        if self.takes_whole_buffers() {
+            self.asked = false;
+            if let Some(evt) = &self.evt_guard {
+                let _ = ResetEvent(evt.handle);
+            }
+        }
+    }
+}
+
+/// An exclusive event-driven stream refuses part of a buffer: all of it or nothing. Past the end
+/// of the song the rest is silence.
+#[inline]
+fn whole_buffer_or_nothing(avail: u32, buf_frames: u32, eof: bool) -> u32 {
+    if avail >= buf_frames || (eof && avail > 0) { buf_frames } else { 0 }
 }
 
 fn pack_f32_to_out_bytes(src: &[f32], fmt: bitperfect::OutFormat, dst: &mut Vec<u8>) {
@@ -8204,6 +8258,14 @@ unsafe fn open_wasapi_render_session_ex(
         ) {
             Ok((active_device_id, client, buf_frames, render, clock, evt_guard, sample_fmt, out_sr, viz_lease)) => {
                 let use_event_callback = evt_guard.is_some();
+                let wake_guard = if use_event_callback {
+                    let handle = CreateEventW(None, false, false, PCWSTR::null())
+                        .map_err(|e| format!("创建音频事件失败: {e}"))?;
+                    let _ = register_player_wake_event_for_gen(session_gen, handle.0 as usize);
+                    Some(EventHandleGuard { handle })
+                } else {
+                    None
+                };
                 let note = if out_sr != preferred_sr {
                     format!(
                         "WASAPI 独占 · 兼容采样率 {} → {}",
@@ -8226,6 +8288,8 @@ unsafe fn open_wasapi_render_session_ex(
                     use_event_callback,
                     sample_fmt,
                     is_exclusive: true,
+                    wake_guard,
+                    asked: false,
                     _viz_lease: Some(viz_lease),
                 });
             }
@@ -8329,6 +8393,8 @@ unsafe fn open_wasapi_render_session_ex(
             is_float: true,
         },
         is_exclusive: false,
+        wake_guard: None,
+        asked: false,
         _viz_lease: None,
     })
 }
@@ -10395,7 +10461,7 @@ fn render_audio_source_pass(
                 let mut resume_pos: Option<f64> = None;
                 let mut prefilled_frames: u64 = 0;
                 let mut start_clock_ticks: Option<u64> = None;
-                if let Some(ref s) = wasapi {
+                if let Some(ref mut s) = wasapi {
                     if need_reset_on_resume {
                         if let Err(e) = s.client.Reset() {
                             crate::logger::warn(
@@ -10416,6 +10482,11 @@ fn render_audio_source_pass(
                                 step_src_per_out,
                                 eof,
                             );
+                            let (silence, prefill) = if s.takes_whole_buffers() {
+                                (0, whole_buffer_or_nothing(silence + prefill, s.buf_frames, eof))
+                            } else {
+                                (silence, prefill)
+                            };
                             if prefill >= 64 {
                                 let is_f32_native = s.sample_fmt.is_float && s.sample_fmt.container_bytes == 4;
                                 if let Ok(ptr) = s.render.GetBuffer(silence + prefill) {
@@ -10500,6 +10571,7 @@ fn render_audio_source_pass(
                         {
                             continue;
                         }
+                        s.forget_request();
                         match s.client.Start() {
                             Ok(()) => {
                                 start_clock_ticks = query_wasapi_clock_ticks(s);
@@ -10568,7 +10640,7 @@ fn render_audio_source_pass(
                 clock_start_ticks = None;
                 continue;
             };
-            let raw_avail = s.buf_frames.saturating_sub(padding);
+            let raw_avail = s.room(padding);
             let cur_rate = get_playback_rate();
             let rate_active = (cur_rate - 1.0).abs() >= 0.01;
             if !rate_active && tempo_ola.active {
@@ -10584,6 +10656,11 @@ fn render_audio_source_pass(
                 clamp_wasapi_write_avail(raw_avail, tempo_ola.out_q.len(), step_src_per_out, eof)
             } else {
                 clamp_wasapi_write_avail(raw_avail, pcm_stereo.len(), step_src_per_out, eof)
+            };
+            let avail = if s.takes_whole_buffers() {
+                whole_buffer_or_nothing(avail.min(raw_avail), s.buf_frames, eof)
+            } else {
+                avail
             };
             if avail < 64 {
                 if client_running && !paused && !eof {
@@ -10690,20 +10767,14 @@ fn render_audio_source_pass(
                         // Re-check hardware padding right after opportunistic top-up; avoid sleeping
                         // if WASAPI drained while we decoded.
                         if let Ok(new_pad) = s.client.GetCurrentPadding() {
-                            if s.buf_frames.saturating_sub(new_pad) >= 64 {
+                            if s.room(new_pad) >= 64 {
                                 drain_stall_since = None;
                                 continue;
                             }
                         }
                     }
                 }
-                if s.use_event_callback {
-                    if let Some(ref eg) = s.evt_guard {
-                        let _ = WaitForSingleObject(eg.handle, 25);
-                    }
-                } else {
-                    thread::sleep(Duration::from_millis(8));
-                }
+                s.wait(25);
                 continue;
             }
             drain_stall_since = None;
@@ -10778,6 +10849,7 @@ fn render_audio_source_pass(
                 clock_start_ticks = None;
                 continue;
             }
+            s.asked = false;
             frames_written_since_start = frames_written_since_start.saturating_add(avail as u64);
             output_tries = 0;
 
@@ -10836,7 +10908,13 @@ fn render_audio_source_pass(
 
             // 5. Nearly over and another song follows: start it now, so that it is ready when the
             //    rest of this one has been heard.
-            if eof && !handover_considered && !rate_active && !awaiting_audible_onset {
+            //    Not in exclusive mode: the next song cannot open the device before this one has closed it.
+            if eof
+                && !handover_considered
+                && !rate_active
+                && !awaiting_audible_onset
+                && !s.is_exclusive
+            {
                 let queued = padding.saturating_add(avail);
                 let left_sec = pcm_stereo.len() as f64 / f64::from(src_sr.max(1))
                     + f64::from(queued) / f64::from(s.out_sr.max(1));
@@ -12819,6 +12897,14 @@ mod tests {
                 "newer session gen must abort older session's active download"
             );
         });
+    }
+
+    #[test]
+    fn an_exclusive_stream_gets_whole_buffers_only() {
+        assert_eq!(whole_buffer_or_nothing(480, 480, false), 480);
+        assert_eq!(whole_buffer_or_nothing(479, 480, false), 0, "waits for the decoder");
+        assert_eq!(whole_buffer_or_nothing(64, 480, true), 480, "silence behind the last note");
+        assert_eq!(whole_buffer_or_nothing(0, 480, true), 0, "not asked for");
     }
 
     #[test]
