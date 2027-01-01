@@ -10908,7 +10908,13 @@ fn render_audio_source_pass(
 
             // 5. Nearly over and another song follows: start it now, so that it is ready when the
             //    rest of this one has been heard.
-            if eof && !handover_considered && !rate_active && !awaiting_audible_onset {
+            //    Not in exclusive mode: the next song cannot open the device before this one has closed it.
+            if eof
+                && !handover_considered
+                && !rate_active
+                && !awaiting_audible_onset
+                && !s.is_exclusive
+            {
                 let queued = padding.saturating_add(avail);
                 let left_sec = pcm_stereo.len() as f64 / f64::from(src_sr.max(1))
                     + f64::from(queued) / f64::from(s.out_sr.max(1));
