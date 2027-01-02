@@ -60,8 +60,9 @@ const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 16;
 /// The device stopped asking for audio for this long: treat it as lost.
 const DEVICE_STALL_LIMIT: Duration = Duration::from_secs(3);
 
-/// Re-checks of the Windows default device while following it (same cadence as the shared path).
-const DEFAULT_DEVICE_PROBE: Duration = Duration::from_millis(650);
+/// Re-checks of the Windows default device while following it (`audio_viz::output_device_epoch`
+/// already signals OS default switches immediately; keep periodic COM RPC off the hot path).
+const DEFAULT_DEVICE_PROBE: Duration = Duration::from_millis(2500);
 /// Reopen attempts after the device disappears before playback gives up.
 const MAX_DEVICE_REOPENS: usize = 3;
 
@@ -311,6 +312,11 @@ pub(super) struct OutFormat {
 
 /// Exclusive formats to try for a source of `bits` bits, best first. Every candidate holds the
 /// source losslessly: the container and valid bits are never narrower than the source.
+///
+/// For 24-bit containers, prefer 4-byte aligned frames (`24-in-32`, `32-bit int` with zero LSB
+/// padding — bit-exact for 24-bit) ahead of 3-byte packed `24-in-24` (`nBlockAlign = 6`), which
+/// triggers popping/crackling on many Windows `usbaudio2.sys` USB DACs (e.g. CS43131 dongles)
+/// and is rejected by HDMI drivers.
 /// 32-bit IEEE float has 24 bits of integer precision in its mantissa, so it represents 16/24-bit
 /// PCM bit-exact on DACs that only expose float in exclusive mode.
 fn format_candidates(bits: u32) -> Vec<OutFormat> {
@@ -320,9 +326,20 @@ fn format_candidates(bits: u32) -> Vec<OutFormat> {
         is_float,
     };
     if bits <= 16 {
-        vec![f(2, 16, false), f(3, 24, false), f(4, 24, false), f(4, 32, false), f(4, 32, true)]
+        vec![
+            f(2, 16, false),
+            f(4, 24, false),
+            f(4, 32, false),
+            f(3, 24, false),
+            f(4, 32, true),
+        ]
     } else if bits <= 24 {
-        vec![f(3, 24, false), f(4, 24, false), f(4, 32, false), f(4, 32, true)]
+        vec![
+            f(4, 24, false),
+            f(4, 32, false),
+            f(3, 24, false),
+            f(4, 32, true),
+        ]
     } else {
         vec![f(4, 32, false), f(4, 32, true)]
     }
@@ -436,8 +453,10 @@ fn pack_samples_checked(
             }
         }
         _ => {
+            let valid_mask = if fmt.valid_bits <= 24 { !0xFF } else { !0 };
             for (s, d) in src.iter().zip(dst.chunks_exact_mut(4)) {
-                let b = s.to_le_bytes();
+                let v = *s & valid_mask;
+                let b = v.to_le_bytes();
                 d.copy_from_slice(&b);
                 if *s & low_mask != 0 {
                     beyond += 1;
@@ -1243,8 +1262,11 @@ unsafe fn init_exclusive_client(
     let _ = probe_client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period));
     drop(probe_client);
 
+    // Prefer a 20 ms hardware buffer (`200_000 hns`, matching AMExclusive) ahead of the driver's
+    // 10 ms `default_period` so USB Audio 2.0 endpoints have double jitter headroom against pops.
     let mut full_periods = Vec::with_capacity(3);
-    for p in [default_period.max(min_period), 200_000i64, min_period] {
+    let preferred_period = 200_000i64.max(default_period).max(min_period);
+    for p in [preferred_period, default_period.max(min_period), min_period] {
         if p > 0 && !full_periods.contains(&p) {
             full_periods.push(p);
         }
@@ -1534,6 +1556,20 @@ unsafe fn open_exclusive_sink(
         .ok()
         .filter(|&f| f > 0)
         .ok_or_else(|| "IAudioClock 频率无效".to_string())?;
+    crate::logger::info(
+        "bitperfect",
+        &format!(
+            "opened exclusive sink: {} {} Hz / {}-in-{} bit {} / {} ch / buf={} frames (event={})",
+            src.codec,
+            out_sr,
+            fmt.valid_bits,
+            fmt.container_bytes * 8,
+            if fmt.is_float { "float" } else { "pcm" },
+            out_ch,
+            buf_frames,
+            evt.is_some(),
+        ),
+    );
     Ok(ExclusiveSink {
         device_id,
         client,
@@ -2120,6 +2156,52 @@ impl CompatResampler {
     }
 }
 
+/// Per-frame linear gain ramp used ONLY when app volume is below 100 % (or gliding smoothly
+/// to/from 100 %), preventing zipper/step pops when moving the slider while leaving steady
+/// 100 % bit-perfect playback completely untouched.
+struct BitPerfectGainRamp {
+    cur: f64,
+    target: f64,
+    step: f64,
+}
+
+impl BitPerfectGainRamp {
+    const RAMP_SEC: f64 = 0.012;
+
+    fn new(initial: Option<f64>) -> Self {
+        let g = initial.unwrap_or(1.0);
+        Self {
+            cur: g,
+            target: g,
+            step: 0.0,
+        }
+    }
+
+    fn set_target(&mut self, target: Option<f64>, sr: u32) {
+        let t = target.unwrap_or(1.0);
+        if (t - self.target).abs() > 1e-9 {
+            self.target = t;
+            self.step = (t - self.cur) / (f64::from(sr.max(1)) * Self::RAMP_SEC).max(1.0);
+        }
+    }
+
+    fn is_unity_steady(&self) -> bool {
+        (self.cur - 1.0).abs() <= 1e-9 && (self.target - 1.0).abs() <= 1e-9
+    }
+
+    #[inline]
+    fn next_frame(&mut self) -> f64 {
+        if self.step != 0.0 {
+            self.cur += self.step;
+            if (self.target - self.cur) * self.step <= 0.0 {
+                self.cur = self.target;
+                self.step = 0.0;
+            }
+        }
+        self.cur
+    }
+}
+
 /// Fills `frames` device frames from the decoder queue. When `resampler` is `Some`, converts
 /// cleanly to the compatible exclusive device rate (`sink.out_sr != info.sr`).
 #[allow(clippy::too_many_arguments)]
@@ -2128,7 +2210,7 @@ unsafe fn write_frames(
     dec: &DecShared,
     info: &SrcInfo,
     frames: u32,
-    gain: Option<f64>,
+    gain_ramp: &mut BitPerfectGainRamp,
     check: &mut OutputCheck,
     scratch: &mut Vec<i32>,
     staging: &mut Vec<u8>,
@@ -2177,9 +2259,13 @@ unsafe fn write_frames(
     };
     let gap = if drained { 0 } else { frames as usize - real };
 
-    if let Some(gain) = gain {
-        for s in scratch.iter_mut() {
-            *s = scale_sample(*s, gain, sink.fmt.valid_bits);
+    let scaled_this_buf = !gain_ramp.is_unity_steady();
+    if scaled_this_buf {
+        for frame in scratch.chunks_exact_mut(ch) {
+            let g = gain_ramp.next_frame();
+            for s in frame {
+                *s = scale_sample(*s, g, sink.fmt.valid_bits);
+            }
         }
         check.scaled += scratch.len() as u64;
     }
@@ -2201,7 +2287,7 @@ unsafe fn write_frames(
     }
     // Declared-bit statistics apply only to unscaled, bit-perfect output;
     // volume-scaled samples are rounded to the device's valid bits instead.
-    let low_mask = if gain.is_some() {
+    let low_mask = if scaled_this_buf {
         0
     } else {
         low_bits_mask(info.bits)
@@ -2505,10 +2591,10 @@ enum Exit {
 
 /// Registers the render thread with the Multimedia Class Scheduler as "Pro Audio", as Windows
 /// recommends for event-driven exclusive streams, so other work cannot delay buffer refills.
-struct MmcssGuard(Option<HANDLE>);
+pub(super) struct MmcssGuard(Option<HANDLE>);
 
 impl MmcssGuard {
-    fn join_pro_audio() -> Self {
+    pub(super) fn join_pro_audio() -> Self {
         use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
         let mut task_index = 0u32;
         let handle = unsafe {
@@ -2882,6 +2968,7 @@ unsafe fn render_bitperfect_inner(
 
     let read_gain = || gain_for_volume(f64::from_bits(SAVED_VOLUME_BITS.load(Ordering::Acquire)));
     let mut gain = read_gain();
+    let mut gain_ramp = BitPerfectGainRamp::new(gain);
     publish_active_status(gen, &sink, &info, gain.is_some());
 
     let mut scratch: Vec<i32> = Vec::new();
@@ -2975,6 +3062,7 @@ unsafe fn render_bitperfect_inner(
             publish_active_status(gen, &sink, &info, new_gain.is_some());
         }
         gain = new_gain;
+        gain_ramp.set_target(gain, sink.out_sr);
 
         if let Some(target) = seek_req {
             let seq = SEEK_DISPATCH_SEQ.load(Ordering::Acquire);
@@ -3103,7 +3191,7 @@ unsafe fn render_bitperfect_inner(
                 &dec,
                 &info,
                 free,
-                gain,
+                &mut gain_ramp,
                 &mut check,
                 &mut scratch,
                 &mut staging,
@@ -3154,7 +3242,7 @@ unsafe fn render_bitperfect_inner(
                 &dec,
                 &info,
                 avail,
-                gain,
+                &mut gain_ramp,
                 &mut check,
                 &mut scratch,
                 &mut staging,
@@ -3598,6 +3686,22 @@ mod tests {
         assert_eq!(
             format_candidates(24)[0],
             OutFormat {
+                container_bytes: 4,
+                valid_bits: 24,
+                is_float: false,
+            }
+        );
+        assert_eq!(
+            format_candidates(24)[1],
+            OutFormat {
+                container_bytes: 4,
+                valid_bits: 32,
+                is_float: false,
+            }
+        );
+        assert_eq!(
+            format_candidates(24)[2],
+            OutFormat {
                 container_bytes: 3,
                 valid_bits: 24,
                 is_float: false,
@@ -4004,5 +4108,29 @@ mod tests {
         assert!(super::wait_until_exclusive_released(Duration::from_millis(500)));
         assert!(!super::has_active_exclusive_client());
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn bitperfect_gain_ramp_is_bypassed_at_unity_and_glides_smoothly() {
+        let mut ramp = BitPerfectGainRamp::new(None);
+        assert!(ramp.is_unity_steady());
+
+        ramp.set_target(Some(0.25), 48_000);
+        assert!(!ramp.is_unity_steady());
+        let mut prev = 1.0f64;
+        let mut max_step = 0.0f64;
+        for _ in 0..700 {
+            let cur = ramp.next_frame();
+            max_step = max_step.max((cur - prev).abs());
+            prev = cur;
+        }
+        assert!(max_step < 0.002, "max_step={max_step}");
+        assert!((prev - 0.25).abs() < 1e-6);
+
+        ramp.set_target(None, 48_000);
+        for _ in 0..700 {
+            let _ = ramp.next_frame();
+        }
+        assert!(ramp.is_unity_steady());
     }
 }

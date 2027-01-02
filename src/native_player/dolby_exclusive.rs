@@ -186,6 +186,9 @@ const SPATIAL_BED_7_1_4: [(usize, AudioObjectType); 12] = [
 struct SpatialAudioSink {
     device_id: String,
     stream: ISpatialAudioObjectRenderStream,
+    /// Static bed channel descriptors to activate inside `BeginUpdatingAudioObjects`
+    /// (Microsoft Spatial Audio returns `SPTLAUDCLNT_E_OUT_OF_ORDER` if activated before `Start()`).
+    bed_channels: Vec<(usize, AudioObjectType)>,
     objects: Vec<(usize, ISpatialAudioObject)>,
     event: EventHandleGuard,
     wake: EventHandleGuard,
@@ -682,33 +685,65 @@ unsafe fn open_shared_speaker_sink(
 
 /// Decides whether an `ISpatialAudioClient` endpoint exposes a usable spatial static bed.
 ///
-/// When Windows Spatial Sound is OFF on a stereo headphone endpoint, `ISpatialAudioClient` still
-/// activates with `native_mask == FrontLeft | FrontRight` and `max_dynamic == 0`. Accepting that
-/// stereo mask would silently bypass built-in KU100 binaural rendering in `HeadphoneSpatial` mode.
+/// On Windows 11, even 2-channel stereo USB DACs with Windows Spatial Sound OFF report
+/// `GetNativeStaticObjectTypeMask() == 0x000FFFFE` (all 7.1.4 bits set) with
+/// `GetMaxDynamicObjectCount() == 0`. Therefore:
+/// - `HeadphoneSpatial` (`require_spatial_engine == true`) MUST require `max_dynamic > 0`
+///   regardless of static mask bits, so headphones without Windows Spatial Sound cleanly fall
+///   back to built-in OpenJOC KU100 binaural rendering.
+/// - `Speaker` Tier 2 (`require_spatial_engine == false`) uses Spatial Audio only when a spatial
+///   sound engine is active (`max_dynamic > 0`) OR the endpoint's physical mix format actually has
+///   multichannel speakers (`physical_mix_channels >= 6`); stereo endpoints with Spatial Sound OFF
+///   proceed cleanly to Tier 3 (`open_shared_speaker_sink`).
 fn select_spatial_bed(
     native_mask_bits: i32,
     max_dynamic: u32,
+    physical_mix_channels: usize,
     require_spatial_engine: bool,
-) -> Option<(i32, &'static str, usize)> {
+) -> Option<(i32, &'static str, Vec<(usize, AudioObjectType)>)> {
+    if require_spatial_engine && max_dynamic == 0 {
+        return None;
+    }
+    if !require_spatial_engine && max_dynamic == 0 && physical_mix_channels < 6 {
+        return None;
+    }
+
     let mask_7_1_4 = SPATIAL_BED_7_1_4
         .iter()
         .fold(0i32, |acc, &(_, ty)| acc | ty.0);
     let mask_7_1 = SPATIAL_BED_7_1_4[..8]
         .iter()
         .fold(0i32, |acc, &(_, ty)| acc | ty.0);
-    let mask_5_1 = SPATIAL_BED_7_1_4[..6]
-        .iter()
-        .fold(0i32, |acc, &(_, ty)| acc | ty.0);
+    let bed_5_1_back: [(usize, AudioObjectType); 6] = [
+        SPATIAL_BED_7_1_4[0],
+        SPATIAL_BED_7_1_4[1],
+        SPATIAL_BED_7_1_4[2],
+        SPATIAL_BED_7_1_4[3],
+        SPATIAL_BED_7_1_4[4],
+        SPATIAL_BED_7_1_4[5],
+    ];
+    let bed_5_1_side: [(usize, AudioObjectType); 6] = [
+        SPATIAL_BED_7_1_4[0],
+        SPATIAL_BED_7_1_4[1],
+        SPATIAL_BED_7_1_4[2],
+        SPATIAL_BED_7_1_4[3],
+        (4, AudioObjectType_SideLeft),
+        (5, AudioObjectType_SideRight),
+    ];
+    let mask_5_1_back = bed_5_1_back.iter().fold(0i32, |acc, &(_, ty)| acc | ty.0);
+    let mask_5_1_side = bed_5_1_side.iter().fold(0i32, |acc, &(_, ty)| acc | ty.0);
     let mask_stereo = AudioObjectType_FrontLeft.0 | AudioObjectType_FrontRight.0;
 
     if (native_mask_bits & mask_7_1_4) == mask_7_1_4 {
-        Some((mask_7_1_4, "7.1.4", 12))
-    } else if (native_mask_bits & mask_7_1) == mask_7_1 && (!require_spatial_engine || max_dynamic > 0) {
-        Some((mask_7_1, "7.1", 8))
-    } else if (native_mask_bits & mask_5_1) == mask_5_1 && (!require_spatial_engine || max_dynamic > 0) {
-        Some((mask_5_1, "5.1", 6))
+        Some((mask_7_1_4, "7.1.4", SPATIAL_BED_7_1_4.to_vec()))
+    } else if (native_mask_bits & mask_7_1) == mask_7_1 {
+        Some((mask_7_1, "7.1", SPATIAL_BED_7_1_4[..8].to_vec()))
+    } else if (native_mask_bits & mask_5_1_back) == mask_5_1_back {
+        Some((mask_5_1_back, "5.1", bed_5_1_back.to_vec()))
+    } else if (native_mask_bits & mask_5_1_side) == mask_5_1_side {
+        Some((mask_5_1_side, "5.1", bed_5_1_side.to_vec()))
     } else if (native_mask_bits & mask_stereo) == mask_stereo && max_dynamic > 0 {
-        Some((mask_stereo, "立体声", 2))
+        Some((mask_stereo, "立体声", SPATIAL_BED_7_1_4[..2].to_vec()))
     } else {
         None
     }
@@ -723,6 +758,16 @@ unsafe fn try_open_spatial_sink(
     require_spatial_engine: bool,
 ) -> Result<SpatialAudioSink, String> {
     let device_id = super::read_immdevice_id(dev);
+    let physical_mix_channels = dev
+        .Activate::<IAudioClient>(CLSCTX_ALL, None)
+        .ok()
+        .and_then(|c| c.GetMixFormat().ok())
+        .map(|ptr| {
+            let ch = usize::from(std::ptr::read_unaligned(ptr).nChannels);
+            CoTaskMemFree(Some(ptr as *const _));
+            ch
+        })
+        .unwrap_or(2);
     let sa_client: ISpatialAudioClient = dev
         .Activate(CLSCTX_ALL, None)
         .map_err(|e| format!("ISpatialAudioClient 不可用: {e}"))?;
@@ -732,9 +777,12 @@ unsafe fn try_open_spatial_sink(
         .map_err(|e| format!("读取空间静态声道掩码失败: {e}"))?;
     let max_dynamic = sa_client.GetMaxDynamicObjectCount().unwrap_or(0);
 
-    let Some((bed_mask_bits, bed_label, bed_count)) =
-        select_spatial_bed(native_mask.0, max_dynamic, require_spatial_engine)
-    else {
+    let Some((bed_mask_bits, bed_label, bed_channels)) = select_spatial_bed(
+        native_mask.0,
+        max_dynamic,
+        physical_mix_channels,
+        require_spatial_engine,
+    ) else {
         return Err("当前输出设备未开启 Windows 空间音效或不支持多声道空间床".to_string());
     };
     let bed_mask = AudioObjectType(bed_mask_bits);
@@ -769,7 +817,11 @@ unsafe fn try_open_spatial_sink(
         EventHandle: event.handle,
         NotifyObject: core::mem::ManuallyDrop::new(None),
     };
-    let pv = PROPVARIANT {
+    // SAFETY: `PROPVARIANT` implements `Drop` via `PropVariantClear`, which calls
+    // `CoTaskMemFree(blob.pBlobData)` on `VT_BLOB`. Wrapping in `ManuallyDrop` ensures
+    // `PropVariantClear` NEVER frees our stack-allocated `params` (which otherwise triggers
+    // `0xC0000374` `STATUS_HEAP_CORRUPTION` in `ntdll.dll`).
+    let pv = core::mem::ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: core::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
@@ -786,23 +838,16 @@ unsafe fn try_open_spatial_sink(
                 },
             }),
         },
-    };
+    });
     let stream: ISpatialAudioObjectRenderStream = sa_client
-        .ActivateSpatialAudioStream(&pv)
+        .ActivateSpatialAudioStream(&*pv)
         .map_err(|e| format!("激活空间音频流失败: {e}"))?;
-
-    let mut objects = Vec::with_capacity(bed_count);
-    for &(ch_idx, obj_type) in &SPATIAL_BED_7_1_4[..bed_count] {
-        let obj: ISpatialAudioObject = stream
-            .ActivateSpatialAudioObject(obj_type)
-            .map_err(|e| format!("激活空间声道对象失败 ({ch_idx}): {e}"))?;
-        objects.push((ch_idx, obj));
-    }
 
     Ok(SpatialAudioSink {
         device_id,
         stream,
-        objects,
+        bed_channels,
+        objects: Vec::new(),
         event,
         wake,
         bed_label,
@@ -1301,6 +1346,7 @@ pub(super) fn render_dolby_exclusive_pass(
         }
     };
     let _prio = unsafe { super::AudioThreadPriorityGuard::boost() };
+    let _mmcss = super::bitperfect::MmcssGuard::join_pro_audio();
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     struct ComGuard(bool);
     impl Drop for ComGuard {
@@ -1498,9 +1544,10 @@ unsafe fn run_spatial_bed_inner(
         let (paused, seek_req) = read_player_transport(gen);
         if let Some(target) = seek_req {
             let target = clamp_seek(target, dur);
-            if let Some(ref s) = sink_opt {
+            if let Some(ref mut s) = sink_opt {
                 let _ = s.stream.Stop();
                 let _ = s.stream.Reset();
+                s.objects.clear();
             }
             running = false;
             eof = false;
@@ -1615,6 +1662,44 @@ unsafe fn run_spatial_bed_inner(
                 return Ok(PassEnd::FallbackToBinaural(last_pos));
             }
             return Err(device_error(super::bitperfect::msg_device_lost()));
+        }
+
+        // Static bed objects MUST be activated inside `BeginUpdatingAudioObjects`..`EndUpdatingAudioObjects`
+        // (calling `ActivateSpatialAudioObject` beforehand fails with `SPTLAUDCLNT_E_OUT_OF_ORDER`).
+        if s.objects.is_empty() {
+            let mut activated = Vec::with_capacity(s.bed_channels.len());
+            let mut activate_err: Option<String> = None;
+            for &(ch_idx, obj_type) in &s.bed_channels {
+                match s.stream.ActivateSpatialAudioObject(obj_type) {
+                    Ok(obj) => activated.push((ch_idx, obj)),
+                    Err(e) => {
+                        activate_err = Some(format!("激活空间声道对象失败 ({ch_idx}): {e}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = activate_err {
+                let _ = s.stream.EndUpdatingAudioObjects();
+                let _ = s.stream.Stop();
+                viz.set_active(false);
+                if fallback_to_binaural {
+                    super::set_dolby_status(
+                        gen,
+                        &super::bitperfect::l10n(
+                            "Windows 空间音频通道激活失败，已自动切换至内置双耳渲染",
+                            [
+                                "Windows 空間音訊通道啟用失敗，已自動切換至內建雙耳渲染",
+                                "Windows Spatial Audio activation failed; switched to built-in binaural rendering",
+                                "Windows 立体音響オブジェクトの作成に失敗したため、内蔵バイノーラルに切り替えました",
+                                "Windows 공간 음향 활성화에 실패하여 내장 바이노럴 렌더링으로 전환했습니다",
+                            ],
+                        ),
+                    );
+                    return Ok(PassEnd::FallbackToBinaural(last_pos));
+                }
+                return Err(device_error(err));
+            }
+            s.objects = activated;
         }
 
         let frames_needed = frame_count as usize;
@@ -2657,23 +2742,25 @@ mod tests {
         let mask_7_1_4 = SPATIAL_BED_7_1_4
             .iter()
             .fold(0i32, |acc, &(_, ty)| acc | ty.0);
+        // Windows 11 reports `0x000FFFFE` even on 2-channel USB DACs when Spatial Sound is OFF.
+        let win11_all_static_mask = 0x000F_FFFEi32;
 
-        // Windows Spatial Sound OFF on stereo headphones: must fail so KU100 binaural runs.
-        assert_eq!(select_spatial_bed(mask_stereo, 0, true), None);
-        assert_eq!(select_spatial_bed(mask_stereo, 0, false), None);
+        // Windows Spatial Sound OFF on stereo headphones/USB DACs: MUST return None for both
+        // HeadphoneSpatial (falls back to KU100 binaural) and Speaker Tier 2 (falls back to Tier 3 shared).
+        assert_eq!(select_spatial_bed(mask_stereo, 0, 2, true), None);
+        assert_eq!(select_spatial_bed(mask_stereo, 0, 2, false), None);
+        assert_eq!(select_spatial_bed(win11_all_static_mask, 0, 2, true), None);
+        assert_eq!(select_spatial_bed(win11_all_static_mask, 0, 2, false), None);
 
         // Windows Spatial Sound ON on headphones (Dolby Atmos for Headphones / Windows Sonic):
-        assert_eq!(
-            select_spatial_bed(mask_7_1_4, 16, true),
-            Some((mask_7_1_4, "7.1.4", 12))
-        );
-        assert_eq!(
-            select_spatial_bed(mask_stereo, 12, true),
-            Some((mask_stereo, "立体声", 2))
-        );
+        let bed_714 = select_spatial_bed(mask_7_1_4, 16, 2, true).expect("7.1.4 bed");
+        assert_eq!((bed_714.0, bed_714.1, bed_714.2.len()), (mask_7_1_4, "7.1.4", 12));
+        let bed_st = select_spatial_bed(mask_stereo, 12, 2, true).expect("stereo bed");
+        assert_eq!((bed_st.0, bed_st.1, bed_st.2.len()), (mask_stereo, "立体声", 2));
 
-        // 5.1 speaker endpoint without dynamic objects: usable in Speaker mode, not HeadphoneSpatial.
-        assert_eq!(select_spatial_bed(mask_5_1, 0, true), None);
-        assert_eq!(select_spatial_bed(mask_5_1, 0, false), Some((mask_5_1, "5.1", 6)));
+        // 5.1 physical speaker endpoint without dynamic objects: usable in Speaker mode, not HeadphoneSpatial.
+        assert_eq!(select_spatial_bed(mask_5_1, 0, 6, true), None);
+        let bed_51 = select_spatial_bed(mask_5_1, 0, 6, false).expect("5.1 bed");
+        assert_eq!((bed_51.0, bed_51.1, bed_51.2.len()), (mask_5_1, "5.1", 6));
     }
 }
