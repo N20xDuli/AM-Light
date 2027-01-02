@@ -268,7 +268,8 @@ pub(in crate::app_ui) struct BackendRuntimeContext {
     pub bili_prefer_dolby: bool,
     pub spotify_token: String,
     pub spotify_quality: SpotifyQuality,
-    pub custom_source_quality: crate::custom_sources::CustomSourceQuality,
+    pub custom_source_quality: String,
+    pub custom_source_platform_qualities: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for BackendRuntimeContext {
@@ -289,7 +290,8 @@ impl Default for BackendRuntimeContext {
             bili_prefer_dolby: false,
             spotify_token: String::new(),
             spotify_quality: SpotifyQuality::High256,
-            custom_source_quality: crate::custom_sources::CustomSourceQuality::K320,
+            custom_source_quality: "320k".to_string(),
+            custom_source_platform_qualities: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -476,9 +478,29 @@ pub(in crate::app_ui) fn kugou_stream_creds() -> (Option<String>, KuGouQuality) 
     .unwrap_or((None, KuGouQuality::Mp3_320))
 }
 
-pub(in crate::app_ui) fn custom_source_quality() -> crate::custom_sources::CustomSourceQuality {
-    with_ctx("runtime_ctx::custom_source_quality", |c| c.custom_source_quality)
-        .unwrap_or(crate::custom_sources::CustomSourceQuality::K320)
+pub(in crate::app_ui) fn custom_source_quality_for_platform(platform: &str) -> String {
+    with_ctx("runtime_ctx::custom_source_quality_for_platform", |c| {
+        let canon = crate::custom_sources::canonical_platform_key(platform);
+        if let Some((_, v)) = c
+            .custom_source_platform_qualities
+            .iter()
+            .find(|(k, v)| {
+                !v.trim().is_empty()
+                    && (k.eq_ignore_ascii_case(platform.trim())
+                        || crate::custom_sources::canonical_platform_key(k)
+                            .eq_ignore_ascii_case(&canon))
+            })
+        {
+            return v.trim().to_string();
+        }
+        let u = c.custom_source_quality.trim();
+        if u.is_empty() {
+            "320k".to_string()
+        } else {
+            u.to_string()
+        }
+    })
+    .unwrap_or_else(|| "320k".to_string())
 }
 
 pub(in crate::app_ui) fn fetch_context_for(backend: PlaybackBackend) -> BackendFetchContext {
@@ -540,7 +562,8 @@ pub(in crate::app_ui) fn sync_backend_runtime_globals(s: &AppSettings) {
         c.bili_prefer_dolby = s.bili_prefer_dolby;
         c.spotify_token = s.spotify_token.clone();
         c.spotify_quality = s.spotify_quality;
-        c.custom_source_quality = s.custom_source_quality;
+        c.custom_source_quality = s.custom_source_quality.clone();
+        c.custom_source_platform_qualities = s.custom_source_platform_qualities.clone();
     });
     let vol = if s.playback_volume.is_finite() {
         s.playback_volume.clamp(0.0, 1.0)

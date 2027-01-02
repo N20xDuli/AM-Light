@@ -108,6 +108,10 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Add official Apple Podcasts source (top charts, show and episode search, RSS feeds, local subscriptions, streaming, and episode downloads).
 - Add album art preview for the Windows taskbar thumbnail and Alt+Tab switcher with a toggle under Settings → Appearance → Material & Window (contributor: @EmoXW).
 - Add per-platform Download Quality settings matching each platform's own audio quality tiers.
+- Add per-platform quality catalog discovery and a Refresh Catalog button for custom audio sources (supporting master, Atmos, and spatial tiers).
+- Support both global and per-platform custom source quality overrides plus a Custom Request field passing raw quality codes verbatim.
+- Add Liquid Glass opacity, blur, and scatter controls with a scrollable multi-photo Apple Park live preview in Settings.
+- Add unified Blossom Liquid Glass menu morphing springs and foreground lensing across player and context menus.
 - And many more improvements.
 
 ### Bug Fixes
@@ -142,6 +146,9 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Remove forced device Dolby checks blocking Atmos speaker and passthrough output on capable devices.
 - Fix WASAPI exclusive output compatibility and resampling across non-AM-Native backends.
 - Fix WASAPI exclusive mode silence on some devices and end-of-track noise (contributor: @ShiomiMio).
+- Fix Dolby Spatial Audio heap corruption crash and USB DAC exclusive popping, and optimize OpenJOC real-time decoding.
+- Support Dolby Binaural playback and mid-track switching over WASAPI exclusive with unified status summaries.
+- Fix LyricsBlossom sweep jitter, improve synced title/artist marquee scrolling, and keep the scrubber expanded while dragging.
 
 ### Other Changes
 - Align lyrics backdrop colors and timing with Apple Music for macOS (contributor: @ShiomiMio).

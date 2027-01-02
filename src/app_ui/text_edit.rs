@@ -196,6 +196,8 @@ pub(in crate::app_ui) enum TextFieldId {
     Proxy(NetworkProxyTarget),
     Nas(u8),
     CustomSourceUrl,
+    CustomSourceCustomQuality,
+    CustomSourceDownloadCustomQuality,
     Danmaku,
     PlaylistName,
     DanmakuBlocklistInput,
@@ -211,6 +213,7 @@ impl TextFieldId {
             Self::SettingsSearch | Self::LocalFilter => 256,
             Self::Proxy(_) => 512,
             Self::Nas(_) | Self::CustomSourceUrl => 1024,
+            Self::CustomSourceCustomQuality | Self::CustomSourceDownloadCustomQuality => 64,
             Self::Danmaku => bilibili_api::BILI_DANMAKU_MAX_CHARS,
             Self::PlaylistName => local_playlists::MAX_NAME_CHARS,
             Self::DanmakuBlocklistInput => 128,
@@ -508,6 +511,12 @@ impl AppUi {
         if self.custom_source_ui.url_focused {
             return Some(TextFieldId::CustomSourceUrl);
         }
+        if self.custom_source_ui.custom_quality_focused {
+            return Some(TextFieldId::CustomSourceCustomQuality);
+        }
+        if self.custom_source_ui.dl_custom_quality_focused {
+            return Some(TextFieldId::CustomSourceDownloadCustomQuality);
+        }
         if self.has_nas_editor_focus() {
             return self.nas_editor.focused_field.map(TextFieldId::Nas);
         }
@@ -548,6 +557,10 @@ impl AppUi {
         let text = match id {
             TextFieldId::Proxy(_) => &mut self.network_proxy_editor.as_mut()?.1,
             TextFieldId::CustomSourceUrl => &mut self.custom_source_ui.url_input,
+            TextFieldId::CustomSourceCustomQuality => &mut self.custom_source_ui.custom_quality_input,
+            TextFieldId::CustomSourceDownloadCustomQuality => {
+                &mut self.custom_source_ui.dl_custom_quality_input
+            }
             TextFieldId::Nas(0) => &mut self.nas_editor.path_or_url,
             TextFieldId::Nas(1) => &mut self.nas_editor.username,
             TextFieldId::Nas(2) => &mut self.nas_editor.password,

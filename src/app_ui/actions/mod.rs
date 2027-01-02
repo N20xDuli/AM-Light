@@ -1095,6 +1095,24 @@ impl AppUi {
                 self.token_box_focused = false;
                 self.plugins_ui.focused_input = None;
                 self.custom_source_ui.url_focused = true;
+                self.custom_source_ui.custom_quality_focused = false;
+                self.custom_source_ui.dl_custom_quality_focused = false;
+            }
+            UiAction::FocusCustomSourceQualityInput => {
+                self.search_focused = false;
+                self.token_box_focused = false;
+                self.plugins_ui.focused_input = None;
+                self.custom_source_ui.url_focused = false;
+                self.custom_source_ui.custom_quality_focused = true;
+                self.custom_source_ui.dl_custom_quality_focused = false;
+            }
+            UiAction::FocusDownloadCustomSourceQualityInput => {
+                self.search_focused = false;
+                self.token_box_focused = false;
+                self.plugins_ui.focused_input = None;
+                self.custom_source_ui.url_focused = false;
+                self.custom_source_ui.custom_quality_focused = false;
+                self.custom_source_ui.dl_custom_quality_focused = true;
             }
             act @ (UiAction::PluginFocusInput(_)
             | UiAction::PluginImportUrl
@@ -1317,6 +1335,18 @@ impl AppUi {
                     });
                 }
             }
+            UiAction::CustomSourceRefreshCatalog(id) => {
+                if self.custom_source_ui.catalog_refreshing_id.is_none() {
+                    self.custom_source_ui.catalog_refreshing_id = Some(id.clone());
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let res = crate::custom_sources::refresh_source_catalog(&id).await;
+                        let _ = tx.send(AsyncMsg::CustomSourceCatalogRefreshed { id, res });
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
+            }
             UiAction::CustomSourceDelete(id) => {
                 match crate::custom_sources::delete_source(&id) {
                     Ok(reg) => {
@@ -1332,10 +1362,70 @@ impl AppUi {
                 }
             }
             UiAction::SetCustomSourceQuality(q) => {
-                self.settings.custom_source_quality = q;
+                let norm = crate::custom_sources::normalize_custom_quality_key(&q);
+                self.settings.custom_source_quality = norm.clone();
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
-                self.set_banner(format!("自定义音源音质已设为：{}", q.label()), false);
+                let lbl = self
+                    .custom_source_ui
+                    .registry
+                    .active_source()
+                    .map(|s| s.meta.quality_display_label(&norm))
+                    .unwrap_or_else(|| crate::custom_sources::custom_quality_label(&norm));
+                self.set_banner(format!("自定义音源音质已设为：{lbl}"), false);
+            }
+            UiAction::SetCustomSourcePlatformQuality(plat, opt_q) => {
+                let key = crate::custom_sources::canonical_platform_key(&plat);
+                let plat_lbl = crate::custom_sources::custom_quality_platform_label(&key);
+                match opt_q {
+                    Some(q) if !q.trim().is_empty() => {
+                        let norm = crate::custom_sources::normalize_custom_quality_key(&q);
+                        self.settings
+                            .custom_source_platform_qualities
+                            .insert(key, norm.clone());
+                        let q_lbl = self
+                            .custom_source_ui
+                            .registry
+                            .active_source()
+                            .map(|s| s.meta.quality_display_label(&norm))
+                            .unwrap_or_else(|| crate::custom_sources::custom_quality_label(&norm));
+                        self.set_banner(format!("{plat_lbl} 音质已设为：{q_lbl}"), false);
+                    }
+                    _ => {
+                        self.settings
+                            .custom_source_platform_qualities
+                            .remove(&key);
+                        self.set_banner(format!("{plat_lbl} 音质已恢复跟随统一"), false);
+                    }
+                }
+                sync_backend_runtime_globals(&self.settings);
+                self.save_settings();
+            }
+            UiAction::ToggleCustomSourcePerPlatformExpanded => {
+                self.custom_source_ui.per_platform_expanded =
+                    !self.custom_source_ui.per_platform_expanded;
+            }
+            UiAction::SelectCustomSourceQualityTargetPlatform(target) => {
+                self.custom_source_ui.custom_quality_target_platform = target;
+            }
+            UiAction::ApplyCustomSourceQualityInput => {
+                let raw = self.custom_source_ui.custom_quality_input.trim().to_string();
+                if raw.is_empty() {
+                    self.set_banner(
+                        "请输入自定义音质代码（例如 master、jymaster、atmos_plus）".to_string(),
+                        true,
+                    );
+                } else {
+                    self.custom_source_ui.custom_quality_focused = false;
+                    let target = self.custom_source_ui.custom_quality_target_platform.clone();
+                    self.custom_source_ui.custom_quality_input.clear();
+                    match target {
+                        Some(plat) => self.execute_action(
+                            UiAction::SetCustomSourcePlatformQuality(plat, Some(raw)),
+                        ),
+                        None => self.execute_action(UiAction::SetCustomSourceQuality(raw)),
+                    }
+                }
             }
             UiAction::SetDownloadQualitySettingsBackend(be) => {
                 self.download_quality_settings_backend = Some(if be.is_apple_music() {
@@ -1375,9 +1465,75 @@ impl AppUi {
                 self.set_banner(format!("下载音质已设为：{}", q.label()), false);
             }
             UiAction::SetDownloadCustomSourceQuality(q) => {
-                self.settings.download_custom_source_quality = q;
+                let norm = crate::custom_sources::normalize_custom_quality_key(&q);
+                self.settings.download_custom_source_quality = norm.clone();
                 self.save_settings();
-                self.set_banner(format!("下载音质已设为：{}", q.label()), false);
+                let lbl = self
+                    .custom_source_ui
+                    .registry
+                    .active_source()
+                    .map(|s| s.meta.quality_display_label(&norm))
+                    .unwrap_or_else(|| crate::custom_sources::custom_quality_label(&norm));
+                self.set_banner(format!("下载音质已设为：{lbl}"), false);
+            }
+            UiAction::SetDownloadCustomSourcePlatformQuality(plat, opt_q) => {
+                let key = crate::custom_sources::canonical_platform_key(&plat);
+                let plat_lbl = crate::custom_sources::custom_quality_platform_label(&key);
+                match opt_q {
+                    Some(q) if !q.trim().is_empty() => {
+                        let norm = crate::custom_sources::normalize_custom_quality_key(&q);
+                        self.settings
+                            .download_custom_source_platform_qualities
+                            .insert(key, norm.clone());
+                        let q_lbl = self
+                            .custom_source_ui
+                            .registry
+                            .active_source()
+                            .map(|s| s.meta.quality_display_label(&norm))
+                            .unwrap_or_else(|| crate::custom_sources::custom_quality_label(&norm));
+                        self.set_banner(format!("{plat_lbl} 下载音质已设为：{q_lbl}"), false);
+                    }
+                    _ => {
+                        self.settings
+                            .download_custom_source_platform_qualities
+                            .remove(&key);
+                        self.set_banner(format!("{plat_lbl} 下载音质已恢复跟随统一"), false);
+                    }
+                }
+                self.save_settings();
+            }
+            UiAction::ToggleDownloadCustomSourcePerPlatformExpanded => {
+                self.custom_source_ui.dl_per_platform_expanded =
+                    !self.custom_source_ui.dl_per_platform_expanded;
+            }
+            UiAction::SelectDownloadCustomSourceQualityTargetPlatform(target) => {
+                self.custom_source_ui.dl_custom_quality_target_platform = target;
+            }
+            UiAction::ApplyDownloadCustomSourceQualityInput => {
+                let raw = self
+                    .custom_source_ui
+                    .dl_custom_quality_input
+                    .trim()
+                    .to_string();
+                if raw.is_empty() {
+                    self.set_banner(
+                        "请输入自定义音质代码（例如 master、jymaster、atmos_plus）".to_string(),
+                        true,
+                    );
+                } else {
+                    self.custom_source_ui.dl_custom_quality_focused = false;
+                    let target = self
+                        .custom_source_ui
+                        .dl_custom_quality_target_platform
+                        .clone();
+                    self.custom_source_ui.dl_custom_quality_input.clear();
+                    match target {
+                        Some(plat) => self.execute_action(
+                            UiAction::SetDownloadCustomSourcePlatformQuality(plat, Some(raw)),
+                        ),
+                        None => self.execute_action(UiAction::SetDownloadCustomSourceQuality(raw)),
+                    }
+                }
             }
             UiAction::DownloadTrack(tr) => {
                 self.context_menu = None;

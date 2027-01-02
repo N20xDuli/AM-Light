@@ -861,8 +861,8 @@ where
             .unwrap_or("mp3");
         sanitize_audio_ext(inferred)
     };
-    let final_path = allocate_unique_download_path(target_dir, artist, title, &ext);
-    let part_path = part_path_for(&final_path);
+    let mut final_path = allocate_unique_download_path(target_dir, artist, title, &ext);
+    let mut part_path = part_path_for(&final_path);
 
     let mut candidate_urls: Vec<reqwest::Url> = Vec::with_capacity(1 + stream.fallback_urls.len());
     candidate_urls.push(parsed_url);
@@ -1003,6 +1003,33 @@ where
     }
     let (active_url, mut first_resp, total_bytes, range_supported) = resp_opt.ok_or(last_err)?;
     let start_received = if range_supported { resume_offset } else { 0 };
+    if start_received == 0 {
+        if let Some(ct) = first_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            let refined_ext = match mime.as_str() {
+                "audio/flac" | "audio/x-flac" => Some("flac"),
+                "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some("m4a"),
+                "audio/aac" => Some("aac"),
+                "audio/mpeg" | "audio/mp3" => Some("mp3"),
+                "audio/ogg" | "application/ogg" => Some("ogg"),
+                "audio/opus" => Some("opus"),
+                "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+                "audio/eac3" => Some("ec3"),
+                "audio/ac3" => Some("ac3"),
+                _ => None,
+            };
+            if let Some(new_ext) = refined_ext {
+                if !new_ext.eq_ignore_ascii_case(&ext) {
+                    final_path = allocate_unique_download_path(target_dir, artist, title, new_ext);
+                    part_path = part_path_for(&final_path);
+                }
+            }
+        }
+    }
     on_progress(start_received, total_bytes);
 
     let raw_file = if range_supported && resume_offset > 0 {

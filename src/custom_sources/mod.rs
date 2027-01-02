@@ -12,7 +12,7 @@ use crate::backends::ResolvedAudioStream;
 use crate::plugins::secret_store::atomic_write_bytes;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -64,9 +64,110 @@ pub struct CustomSourceMeta {
     pub format: CustomSourceFormat,
     pub supported_platforms: Vec<String>,
     pub supported_qualities: Vec<String>,
+    /// Per-platform quality catalog advertised by the script (e.g. LX `inited.sources[plat].qualitys`
+    /// or `listQualities()` map). Preserves platform distinctions instead of flattening them.
+    pub platform_qualities: BTreeMap<String, Vec<String>>,
+    /// Optional script-provided friendly display labels keyed by raw quality ID.
+    pub quality_labels: BTreeMap<String, String>,
     pub has_search: bool,
     pub has_media_source: bool,
     pub has_lyric: bool,
+}
+
+impl CustomSourceMeta {
+    /// Returns the ordered list of platform IDs advertised by this source's quality catalog.
+    pub fn catalog_platforms(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in &self.supported_platforms {
+            let norm = canonical_platform_key(p);
+            if !norm.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                out.push(norm);
+            }
+        }
+        for p in self.platform_qualities.keys() {
+            let norm = canonical_platform_key(p);
+            if !norm.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                out.push(norm);
+            }
+        }
+        out
+    }
+
+    /// Returns the quality keys advertised specifically for `platform`, matching common aliases
+    /// (`wy`/`netease`, `tx`/`qq`, `kg`/`kugou`, `kw`/`kuwo`, `mg`/`migu`), falling back to
+    /// `supported_qualities` when the script did not declare a per-platform catalog.
+    pub fn qualities_for_platform(&self, platform: &str) -> Vec<String> {
+        let canon = canonical_platform_key(platform);
+        for (k, qs) in &self.platform_qualities {
+            if k.eq_ignore_ascii_case(platform.trim())
+                || canonical_platform_key(k).eq_ignore_ascii_case(&canon)
+            {
+                if !qs.is_empty() {
+                    return qs.clone();
+                }
+            }
+        }
+        self.supported_qualities.clone()
+    }
+
+    /// Deduplicated union of all qualities across platforms, ordered by known tier ascending
+    /// with unknown/custom keys appended in declaration order.
+    pub fn aggregate_catalog_qualities(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |q: &str| {
+            let t = q.trim();
+            if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+        };
+        for qs in self.platform_qualities.values() {
+            for q in qs {
+                push_unique(q);
+            }
+        }
+        for q in &self.supported_qualities {
+            push_unique(q);
+        }
+        if out.is_empty() {
+            return default_catalog_qualities();
+        }
+        out.sort_by_key(|q| {
+            match custom_quality_rank(q) {
+                Some(r) => (0u8, r),
+                None => (1u8, u32::MAX),
+            }
+        });
+        out
+    }
+
+    /// Returns the friendly display name for `key` (script-supplied label first, then built-in
+    /// cross-platform dictionary, finally the raw `key` verbatim).
+    pub fn quality_display_label(&self, key: &str) -> String {
+        let trimmed = key.trim();
+        if let Some((_, lbl)) = self
+            .quality_labels
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(trimmed) && !v.trim().is_empty())
+        {
+            return lbl.trim().to_string();
+        }
+        custom_quality_label(trimmed)
+    }
+
+    /// Lists canonical platform keys that advertise `key` (case-insensitive).
+    pub fn platforms_supporting_quality(&self, key: &str) -> Vec<String> {
+        let trimmed = key.trim();
+        let mut out: Vec<String> = Vec::new();
+        for (p, qs) in &self.platform_qualities {
+            if qs.iter().any(|q| q.trim().eq_ignore_ascii_case(trimmed)) {
+                let norm = canonical_platform_key(p);
+                if !norm.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                    out.push(norm);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Persisted registry entry for one imported `.js` custom audio source.
@@ -177,6 +278,249 @@ impl CustomSourceQuality {
             Self::Flac24Bit => 1920,
         }
     }
+}
+
+/// Default fallback quality keys shown when no source is imported or a script reports none.
+pub fn default_catalog_qualities() -> Vec<String> {
+    vec![
+        "128k".to_string(),
+        "320k".to_string(),
+        "flac".to_string(),
+        "flac24bit".to_string(),
+    ]
+}
+
+/// Maps common platform aliases (`netease`/`wy`, `qq`/`tx`, `kugou`/`kg`, `kuwo`/`kw`, `migu`/`mg`)
+/// to canonical short keys used across LX Music scripts and AM-Light custom-source configs.
+pub fn canonical_platform_key(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "wy" | "netease" | "cloudmusic" | "ncm" => "wy".to_string(),
+        "tx" | "qq" | "qqmusic" => "tx".to_string(),
+        "kg" | "kugou" => "kg".to_string(),
+        "kw" | "kuwo" => "kw".to_string(),
+        "mg" | "migu" => "mg".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// User-facing localized platform label for a canonical custom-source platform key.
+pub fn custom_quality_platform_label(platform: &str) -> String {
+    match canonical_platform_key(platform).as_str() {
+        "wy" => "网易云 (wy)".to_string(),
+        "tx" => "QQ 音乐 (tx)".to_string(),
+        "kg" => "酷狗 (kg)".to_string(),
+        "kw" => "酷我 (kw)".to_string(),
+        "mg" => "咪咕 (mg)".to_string(),
+        "custom" => "默认 (custom)".to_string(),
+        "musicfree" => "MusicFree".to_string(),
+        other => {
+            if other.is_empty() {
+                "未知平台".to_string()
+            } else {
+                platform.trim().to_string()
+            }
+        }
+    }
+}
+
+/// Normalizes legacy [`CustomSourceQuality`] enum variant names (`"K128"`, `"K320"`, `"Flac"`,
+/// `"Flac24Bit"`) to API keys while preserving arbitrary/unknown raw quality strings verbatim.
+pub fn normalize_custom_quality_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed {
+        "" => "320k".to_string(),
+        "K128" | "k128" => "128k".to_string(),
+        "K320" | "k320" => "320k".to_string(),
+        "Flac" => "flac".to_string(),
+        "Flac24Bit" | "FLAC24BIT" => "flac24bit".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Serde deserializer accepting both legacy [`CustomSourceQuality`] JSON strings and raw strings.
+pub fn deserialize_custom_quality_key<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(normalize_custom_quality_key(&raw))
+}
+
+struct QualitySpec {
+    rank: u32,
+    label: &'static str,
+    kbps: u32,
+    format_hint: &'static str,
+}
+
+fn known_quality_spec(key: &str) -> Option<QualitySpec> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "128k" | "pq" | "low" => Some(QualitySpec {
+            rank: 200,
+            label: "标准 128k",
+            kbps: 128,
+            format_hint: "mp3",
+        }),
+        "192k" | "aac" | "m4a" => Some(QualitySpec {
+            rank: 300,
+            label: "高品 192k",
+            kbps: 192,
+            format_hint: "m4a",
+        }),
+        "320k" | "hq" | "exhigh" | "standard" => Some(QualitySpec {
+            rank: 400,
+            label: "极高 320k",
+            kbps: 320,
+            format_hint: "mp3",
+        }),
+        "flac" | "sq" | "lossless" | "high" => Some(QualitySpec {
+            rank: 600,
+            label: "无损 FLAC",
+            kbps: 960,
+            format_hint: "flac",
+        }),
+        "flac24bit" | "hires" | "hr" | "super" => Some(QualitySpec {
+            rank: 700,
+            label: "Hi-Res 24bit",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "flac32bit" => Some(QualitySpec {
+            rank: 720,
+            label: "无损 32bit",
+            kbps: 2800,
+            format_hint: "flac",
+        }),
+        "jyeffect" => Some(QualitySpec {
+            rank: 800,
+            label: "高清臻音",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "viper_clear" => Some(QualitySpec {
+            rank: 800,
+            label: "蝰蛇超清",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "viper_tape" => Some(QualitySpec {
+            rank: 800,
+            label: "蝰蛇黑胶",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "sky" => Some(QualitySpec {
+            rank: 900,
+            label: "沉浸环绕声",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "atmos" => Some(QualitySpec {
+            rank: 900,
+            label: "全景声",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "atmos_2" => Some(QualitySpec {
+            rank: 900,
+            label: "臻品全景声",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "atmos_51" => Some(QualitySpec {
+            rank: 910,
+            label: "臻品音质 2.0",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "atmos_plus" => Some(QualitySpec {
+            rank: 920,
+            label: "臻品全景声 2.0",
+            kbps: 2400,
+            format_hint: "flac",
+        }),
+        "dolby" => Some(QualitySpec {
+            rank: 920,
+            label: "杜比全景声",
+            kbps: 2400,
+            format_hint: "m4a",
+        }),
+        "viper_atmos" => Some(QualitySpec {
+            rank: 900,
+            label: "蝰蛇全景声",
+            kbps: 1920,
+            format_hint: "flac",
+        }),
+        "master" => Some(QualitySpec {
+            rank: 1000,
+            label: "臻品母带",
+            kbps: 2304,
+            format_hint: "flac",
+        }),
+        "jymaster" => Some(QualitySpec {
+            rank: 1000,
+            label: "超清母带",
+            kbps: 2999,
+            format_hint: "flac",
+        }),
+        "atmos_master" => Some(QualitySpec {
+            rank: 1010,
+            label: "全景母带",
+            kbps: 2400,
+            format_hint: "flac",
+        }),
+        _ => None,
+    }
+}
+
+/// Returns the known tier rank for `key`, or `None` for custom/unknown raw keys.
+pub fn custom_quality_rank(key: &str) -> Option<u32> {
+    known_quality_spec(key).map(|s| s.rank)
+}
+
+/// Returns the friendly display name for `key`, falling back to `key` verbatim if unknown.
+pub fn custom_quality_label(key: &str) -> String {
+    let norm = normalize_custom_quality_key(key);
+    known_quality_spec(&norm)
+        .map(|s| s.label.to_string())
+        .unwrap_or(norm)
+}
+
+/// Returns nominal bitrate (kbps) for UI badges and stream metadata.
+pub fn custom_quality_nominal_kbps(key: &str) -> u32 {
+    known_quality_spec(key).map(|s| s.kbps).unwrap_or(320)
+}
+
+/// Returns best-guess container extension when the stream URL carries no extension.
+pub fn custom_quality_format_hint(key: &str) -> &'static str {
+    if let Some(spec) = known_quality_spec(key) {
+        return spec.format_hint;
+    }
+    let low = key.trim().to_ascii_lowercase();
+    if low.contains("flac")
+        || low.contains("master")
+        || low.contains("hires")
+        || low.contains("super")
+        || low.contains("atmos")
+        || low.contains("sky")
+        || low.contains("viper")
+    {
+        "flac"
+    } else if low.contains("dolby") || low.contains("m4a") || low.contains("aac") {
+        "m4a"
+    } else {
+        "mp3"
+    }
+}
+
+/// Returns `true` when the extension denotes a proprietary encrypted streaming container
+/// that cannot be decoded directly during playback.
+pub fn is_encrypted_stream_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mflac" | "mgg" | "qmc0" | "qmc3" | "qmcflac" | "kgm" | "kgma" | "vpr" | "ncm"
+    )
 }
 
 /// Script-native data of the tracks shown so far; many scripts cannot resolve a song from its id
@@ -445,6 +789,28 @@ pub async fn refresh_online_source(source_id: &str) -> Result<CustomSourceRecord
         .map_err(|e| format!("验证脚本线程失败: {e}"))??;
 
     persist_validated_source(&script_code, meta, Some(url), None, Some(source_id))
+}
+
+/// Re-runs QuickJS initialization / `listQualities()` on an already-imported script (local or online)
+/// to refresh its advertised per-platform quality catalog without re-downloading the file.
+pub async fn refresh_source_catalog(source_id: &str) -> Result<CustomSourceRecord, String> {
+    let reg = load_registry();
+    let existing = reg
+        .sources
+        .iter()
+        .find(|s| s.id == source_id)
+        .cloned()
+        .ok_or_else(|| "未找到对应的自定义音源".to_string())?;
+    let script_code = read_source_script(&existing)?;
+    let script_clone = script_code.clone();
+    let mut meta =
+        tokio::task::spawn_blocking(move || js_runtime::inspect_and_validate_script(&script_clone))
+            .await
+            .map_err(|e| format!("刷新目录线程失败: {e}"))??;
+    if meta.name.starts_with("未命名") && !existing.meta.name.is_empty() {
+        meta.name = existing.meta.name.clone();
+    }
+    persist_validated_source(&script_code, meta, existing.source_url, existing.local_origin_name, Some(source_id))
 }
 
 /// Imports a local `.js` custom audio source file (capped at 2 MiB), validates it in QuickJS,
@@ -717,13 +1083,7 @@ fn resolved_custom_to_audio_stream(
             extra_headers.push((k, v));
         }
     }
-    let nominal_bitrate_kbps = match resolved.quality.to_ascii_lowercase().as_str() {
-        "128k" | "low" => 128,
-        "320k" | "standard" => 320,
-        "flac" | "high" | "sq" => 960,
-        "flac24bit" | "super" | "hires" => 1920,
-        _ => 320,
-    };
+    let nominal_bitrate_kbps = custom_quality_nominal_kbps(&resolved.quality);
     ResolvedAudioStream {
         url: resolved.url,
         referer,
@@ -826,19 +1186,40 @@ async fn resolve_track_stream(
     let script = read_source_script(&source)?;
     let fmt = source.meta.format;
     let src_name = source.meta.name.clone();
-    // Only LX sources say what they have; for the others the list is a guess.
-    let mut qualities = quality_ladder(quality, &source.meta.supported_qualities);
-    if fmt != CustomSourceFormat::LxMusic && qualities.first().is_none_or(|q| q != quality) {
-        qualities.insert(0, quality.to_string());
+    let platform_supported = source.meta.qualities_for_platform(&cs_track.platform);
+    let wanted = normalize_custom_quality_key(quality);
+    // Only LX sources (or scripts declaring a per-platform catalog) state what they truly offer;
+    // for generic MusicFree/Simple scripts, always honor the exact requested key first.
+    let mut qualities = quality_ladder_for_platform(
+        &wanted,
+        &platform_supported,
+        &cs_track.qualities,
+    );
+    if fmt != CustomSourceFormat::LxMusic
+        && source.meta.platform_qualities.is_empty()
+        && qualities
+            .first()
+            .is_none_or(|q| !q.eq_ignore_ascii_case(&wanted))
+    {
+        qualities.insert(0, wanted.clone());
     }
     if !allow_lower {
         qualities.truncate(1);
+        if let (Some(wanted_r), Some(first)) =
+            (custom_quality_rank(&wanted), qualities.first())
+        {
+            if let Some(got_r) = custom_quality_rank(first) {
+                if got_r < wanted_r {
+                    return Err(format!("当前音源平台不支持所选音质：{wanted}"));
+                }
+            }
+        }
     }
     // Songs from before a restart come without the data their script attached to them.
     let can_find_again = cs_track.raw_json.is_empty() && source.meta.has_search;
     let track_id = track.id.clone();
     let resolved = js_runtime::run_cancellable(move || {
-        resolve_in_best_quality(&script, fmt, &cs_track, &qualities).or_else(|e| {
+        resolve_in_best_quality(&script, fmt, &cs_track, &qualities, allow_lower).or_else(|e| {
             if !can_find_again || is_unreachable(&e) {
                 return Err(e);
             }
@@ -849,7 +1230,8 @@ async fn resolve_track_stream(
             let Some(again) = again else {
                 return Err(e);
             };
-            let resolved = resolve_in_best_quality(&script, fmt, &again, &qualities)?;
+            let resolved =
+                resolve_in_best_quality(&script, fmt, &again, &qualities, allow_lower)?;
             cache_custom_track(&track_id, again);
             Ok(resolved)
         })
@@ -863,18 +1245,28 @@ fn is_unreachable(err: &str) -> bool {
     err.contains(js_runtime::NETWORK_REQUEST_FAILED) || err.contains("超时")
 }
 
-/// Asks for `qualities` in turn. The error is that of the first one.
+/// Asks for `qualities` in turn. During playback (`skip_encrypted`), proprietary encrypted
+/// containers (`.mflac`, `.mgg`, `.kgm`, `.ncm`, etc.) are skipped in favor of the next tier.
 fn resolve_in_best_quality(
     script: &str,
     format: CustomSourceFormat,
     track: &CustomSourceTrack,
     qualities: &[String],
+    skip_encrypted: bool,
 ) -> Result<ResolvedCustomAudio, String> {
     let started = std::time::Instant::now();
     let mut first_error = None;
     for quality in qualities {
         match js_runtime::resolve_audio_url(script, format, track, quality) {
-            Ok(found) => return Ok(found),
+            Ok(found) => {
+                if skip_encrypted && is_encrypted_stream_ext(&found.format_hint) {
+                    first_error.get_or_insert_with(|| {
+                        format!("音频格式受加密保护（.{}），无法直接播放", found.format_hint)
+                    });
+                    continue;
+                }
+                return Ok(found);
+            }
             Err(e) => {
                 let give_up = is_unreachable(&e) || started.elapsed() > Duration::from_secs(6);
                 first_error.get_or_insert(e);
@@ -887,32 +1279,125 @@ fn resolve_in_best_quality(
     Err(first_error.unwrap_or_default())
 }
 
-/// Qualities to ask a source for, best first: the wanted one and those below it, as far as the
-/// source knows them. A source that only has better ones is asked for the nearest of these.
-fn quality_ladder(wanted: &str, supported: &[String]) -> Vec<String> {
-    const LADDER: [&str; 4] = ["flac24bit", "flac", "320k", "128k"];
-    let Some(at) = LADDER.iter().position(|q| wanted.trim().eq_ignore_ascii_case(q)) else {
-        return vec![wanted.to_string()];
+/// Qualities to ask a source for on one platform, best first:
+/// 1. Exact match in the platform catalog -> that key, then lower-ranked catalog entries.
+/// 2. Known tier missing from this platform (e.g. unified `jymaster` on QQ `tx` which offers
+///    `master`) -> same-tier or nearest lower catalog entry, then lower entries.
+/// 3. Unknown/custom raw key (no known rank) or empty catalog -> exact raw key FIRST (always
+///    sent verbatim), followed by catalog entries descending for playback fallback.
+fn quality_ladder_for_platform(
+    wanted: &str,
+    platform_supported: &[String],
+    track_qualities: &[String],
+) -> Vec<String> {
+    let wanted_trim = wanted.trim();
+    if wanted_trim.is_empty() {
+        return default_catalog_qualities();
+    }
+    let pool: Vec<String> = if !track_qualities.is_empty() && !platform_supported.is_empty() {
+        let filtered: Vec<String> = platform_supported
+            .iter()
+            .filter(|p| track_qualities.iter().any(|t| t.trim().eq_ignore_ascii_case(p.trim())))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            platform_supported.to_vec()
+        } else {
+            filtered
+        }
+    } else if !track_qualities.is_empty() {
+        track_qualities.to_vec()
+    } else {
+        platform_supported.to_vec()
     };
-    let knows = |q: &&str| supported.iter().any(|s| s.trim().eq_ignore_ascii_case(q));
-    if !LADDER.iter().any(|q| knows(&q)) {
-        return vec![wanted.to_string()];
+
+    if pool.is_empty() {
+        return vec![wanted_trim.to_string()];
     }
-    let lower: Vec<String> = LADDER[at..]
-        .iter()
-        .copied()
-        .filter(knows)
-        .map(str::to_string)
-        .collect();
-    if !lower.is_empty() {
-        return lower;
+
+    // Deduplicate while preserving script spelling.
+    let mut unique: Vec<String> = Vec::new();
+    for s in &pool {
+        let t = s.trim();
+        if !t.is_empty() && !unique.iter().any(|u| u.eq_ignore_ascii_case(t)) {
+            unique.push(t.to_string());
+        }
     }
-    LADDER[..at]
+    if unique.is_empty() {
+        return vec![wanted_trim.to_string()];
+    }
+
+    let wanted_rank = custom_quality_rank(wanted_trim);
+    let exact = unique
         .iter()
-        .copied()
-        .rfind(knows)
-        .map(|q| vec![q.to_string()])
-        .unwrap_or_default()
+        .find(|u| u.eq_ignore_ascii_case(wanted_trim))
+        .cloned();
+
+    let mut ranked_desc: Vec<String> = unique.clone();
+    ranked_desc.sort_by(|a, b| {
+        let ra = custom_quality_rank(a);
+        let rb = custom_quality_rank(b);
+        match (ra, rb) {
+            (Some(x), Some(y)) => y.cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+
+    // Case 3: Unknown/custom raw key not explicitly listed in catalog — always try verbatim first!
+    if wanted_rank.is_none() && exact.is_none() {
+        let mut out = vec![wanted_trim.to_string()];
+        out.extend(ranked_desc);
+        return out;
+    }
+
+    // If catalog has only unknown keys and no exact match, still honor wanted verbatim first.
+    if exact.is_none() && ranked_desc.iter().all(|q| custom_quality_rank(q).is_none()) {
+        return vec![wanted_trim.to_string()];
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let target_rank = wanted_rank.unwrap_or(u32::MAX);
+    if let Some(ex) = exact {
+        out.push(ex);
+        for q in &ranked_desc {
+            if out.iter().any(|x| x.eq_ignore_ascii_case(q)) {
+                continue;
+            }
+            if let Some(r) = custom_quality_rank(q) {
+                if r < target_rank {
+                    out.push(q.clone());
+                }
+            }
+        }
+        return out;
+    }
+
+    // Case 2: Known tier absent on this platform — align to same-tier or lower entries descending.
+    for q in &ranked_desc {
+        if let Some(r) = custom_quality_rank(q) {
+            if r <= target_rank {
+                out.push(q.clone());
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // Only higher tiers exist on this platform: pick the nearest one above `wanted`.
+    ranked_desc
+        .iter()
+        .rev()
+        .find(|q| custom_quality_rank(q).is_some())
+        .cloned()
+        .map(|q| vec![q])
+        .unwrap_or_else(|| vec![wanted_trim.to_string()])
+}
+
+#[cfg(test)]
+fn quality_ladder(wanted: &str, supported: &[String]) -> Vec<String> {
+    quality_ladder_for_platform(wanted, supported, &[])
 }
 
 /// Optional fallback helper allowing ANY playback backend (e.g. NetEase/QQ VIP-locked tracks)
@@ -1346,8 +1831,114 @@ module.exports = {
         assert_eq!(ladder("flac", &["128k", "320k", "flac"]), "flac 320k 128k");
         assert_eq!(ladder("flac24bit", &["128k", "320k"]), "320k 128k");
         assert_eq!(ladder("128k", &["flac", "320k"]), "320k");
-        assert_eq!(ladder("320k", &["master"]), "320k");
-        assert_eq!(ladder("best", &["320k"]), "best");
+        // `master` is a known higher tier, so 320k aligns to the nearest available tier above.
+        assert_eq!(ladder("320k", &["master"]), "master");
+        // Unified `jymaster` aligns cross-platform to `master` when `jymaster` is absent on `tx`.
+        assert_eq!(
+            ladder("jymaster", &["128k", "320k", "flac", "master"]),
+            "master flac 320k 128k"
+        );
+        // Arbitrary unknown/custom raw key is ALWAYS tried verbatim first.
+        assert_eq!(
+            ladder("my_custom_hq_99", &["128k", "320k", "flac"]),
+            "my_custom_hq_99 flac 320k 128k"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lx_per_platform_catalog_extended_passthrough_refresh_and_encrypted_skip() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("cs_dyn_catalog");
+        let script = r#"
+globalThis.lx.on('request', async ({ source, action, info }) => {
+  if (action !== 'musicUrl') throw new Error('bad action');
+  if (info.type === 'atmos_plus') {
+    return 'https://example.com/' + source + '/' + info.musicInfo.id + '.mflac';
+  }
+  return 'https://example.com/' + source + '/' + info.musicInfo.id + '_' + info.type + '.flac';
+});
+globalThis.lx.send('inited', {
+  status: true,
+  sources: {
+    wy: { qualitys: ['128k', '320k', 'flac', 'jymaster'] },
+    tx: { qualitys: ['128k', '320k', 'flac', 'atmos_plus', 'master'] }
+  }
+});
+"#;
+        let meta = js_runtime::inspect_and_validate_script(script).unwrap();
+        assert_eq!(
+            meta.qualities_for_platform("wy"),
+            vec!["128k", "320k", "flac", "jymaster"]
+        );
+        assert_eq!(
+            meta.qualities_for_platform("qq"),
+            vec!["128k", "320k", "flac", "atmos_plus", "master"]
+        );
+        let src = persist_validated_source(script, meta, None, Some("dyn.js".into()), None).unwrap();
+
+        // Refreshing catalog re-reads the saved script and keeps metadata intact.
+        let refreshed = refresh_source_catalog(&src.id).await.unwrap();
+        assert_eq!(refreshed.meta.catalog_platforms(), vec!["wy", "tx"]);
+
+        // Verbatim passthrough of extended `jymaster` on `wy`.
+        let wy_track = AgentTrackInput {
+            id: encode_custom_track_id(&src.id, "wy", "1001"),
+            ..Default::default()
+        };
+        let wy_stream = resolve_track_stream_for_playback(&wy_track, "jymaster").await.unwrap();
+        assert!(wy_stream.url.ends_with("/wy/1001_jymaster.flac"), "{}", wy_stream.url);
+        assert_eq!(wy_stream.nominal_bitrate_kbps, 2999);
+
+        // Cross-platform tier alignment: asking `jymaster` on `tx` resolves to `master`.
+        let tx_track = AgentTrackInput {
+            id: encode_custom_track_id(&src.id, "tx", "2002"),
+            ..Default::default()
+        };
+        let tx_master = resolve_track_stream_for_playback(&tx_track, "jymaster").await.unwrap();
+        assert!(tx_master.url.ends_with("/tx/2002_master.flac"), "{}", tx_master.url);
+
+        // Playback skips encrypted `.mflac` from `atmos_plus` and falls back to `flac`.
+        let tx_atmos = resolve_track_stream_for_playback(&tx_track, "atmos_plus").await.unwrap();
+        assert!(tx_atmos.url.ends_with("/tx/2002_flac.flac"), "{}", tx_atmos.url);
+
+        // Custom unknown raw key passes strictly verbatim on both playback and download.
+        let custom_dl = resolve_track_stream_for_download(&wy_track, "my_custom_hq_99").await.unwrap();
+        assert!(
+            custom_dl.url.ends_with("/wy/1001_my_custom_hq_99.flac"),
+            "{}",
+            custom_dl.url
+        );
+
+        // Strict download fails when a quality is absent from the source's platform.
+        let err = resolve_track_stream_for_download(&wy_track, "atmos_plus").await.unwrap_err();
+        assert!(err.contains("不支持所选音质"), "{err}");
+    }
+
+    #[test]
+    fn list_qualities_async_hook_extracts_labels_and_platforms() {
+        let script = r#"
+module.exports = {
+  platform: 'DemoDyn',
+  search() { return []; },
+  async getMediaSource(item, q) { return { url: 'https://example.com/' + item.id + '.flac' }; },
+  async listQualities() {
+    return {
+      wy: [{ id: 'supreme_master', label: '至尊原音' }, 'jymaster'],
+      tx: ['atmos_plus', 'master']
+    };
+  }
+};
+"#;
+        let meta = js_runtime::inspect_and_validate_script(script).unwrap();
+        assert_eq!(meta.quality_display_label("supreme_master"), "至尊原音");
+        assert_eq!(meta.quality_display_label("jymaster"), "超清母带");
+        assert_eq!(
+            meta.qualities_for_platform("wy"),
+            vec!["supreme_master", "jymaster"]
+        );
+        assert_eq!(
+            meta.qualities_for_platform("tx"),
+            vec!["atmos_plus", "master"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

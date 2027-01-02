@@ -1525,11 +1525,24 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
     if backend_tag == "custom-source"
         || track.id.starts_with(crate::custom_sources::CUSTOM_TRACK_ID_PREFIX)
     {
-        let q = runtime_ctx::custom_source_quality();
+        let plat = crate::custom_sources::parse_custom_track_id(&track.id)
+            .map(|(_, p, _)| p)
+            .unwrap_or_else(|| {
+                if track.id.starts_with("ne:") {
+                    "wy"
+                } else if track.id.starts_with("qq:") {
+                    "tx"
+                } else if track.id.starts_with("kg:") {
+                    "kg"
+                } else {
+                    "custom"
+                }
+            });
+        let q = runtime_ctx::custom_source_quality_for_platform(plat);
         let record =
             backends::TrackRecord::from_agent_track(track, backends::BackendId::CUSTOM_SOURCE);
         let req = backends::StreamResolveRequest {
-            quality_hint: q.api_str().to_string(),
+            quality_hint: q.clone(),
             cookie_or_token: None,
             allow_fallback: false,
         };
@@ -1549,7 +1562,7 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
             &stream,
             "custom-source",
             &track.id,
-            q.api_str(),
+            &q,
         );
         if let Some(local_path) =
             tokio::task::spawn_blocking(move || native_player::find_cached_stream_for_key(cache_key))
@@ -1574,7 +1587,7 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
             &stream,
             "custom-source",
             &track.id,
-            q.api_str(),
+            &q,
             expected_gen,
         )
         .await?;

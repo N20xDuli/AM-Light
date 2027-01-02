@@ -699,6 +699,28 @@ impl AppUi {
             }
             return self.text_field_char(TextFieldId::CustomSourceUrl, ch);
         }
+        if self.custom_source_ui.custom_quality_focused {
+            if ch == '\u{1b}' {
+                self.custom_source_ui.custom_quality_focused = false;
+                return true;
+            }
+            if ch == '\r' || ch == '\n' {
+                self.execute_action(UiAction::ApplyCustomSourceQualityInput);
+                return true;
+            }
+            return self.text_field_char(TextFieldId::CustomSourceCustomQuality, ch);
+        }
+        if self.custom_source_ui.dl_custom_quality_focused {
+            if ch == '\u{1b}' {
+                self.custom_source_ui.dl_custom_quality_focused = false;
+                return true;
+            }
+            if ch == '\r' || ch == '\n' {
+                self.execute_action(UiAction::ApplyDownloadCustomSourceQualityInput);
+                return true;
+            }
+            return self.text_field_char(TextFieldId::CustomSourceDownloadCustomQuality, ch);
+        }
         if self.has_nas_editor_focus() {
             if ch == '\u{1b}' {
                 self.nas_editor.focused_field = None;
@@ -1963,6 +1985,8 @@ impl AppUi {
         let was_nas = self.nas_editor.focused_field;
         let was_local_filter = self.local_filter_focused;
         let was_cs_url = self.custom_source_ui.url_focused;
+        let was_cs_q = self.custom_source_ui.custom_quality_focused;
+        let was_cs_dl_q = self.custom_source_ui.dl_custom_quality_focused;
         let was_dm = self.bili_video_stage.danmaku_focused;
         let was_dm_block = self.bili_video_stage.dm_block_focused;
         let in_search = !self.bili_video_stage.open && self.search_box_rect.contains(x, y);
@@ -1974,6 +1998,12 @@ impl AppUi {
         self.custom_source_ui.url_focused = self.custom_source_url_box_shown()
             && self.custom_source_ui.url_box_rect.w > 10.0
             && self.custom_source_ui.url_box_rect.contains(x, y);
+        self.custom_source_ui.custom_quality_focused = self.custom_source_url_box_shown()
+            && self.custom_source_ui.custom_quality_box_rect.w > 10.0
+            && self.custom_source_ui.custom_quality_box_rect.contains(x, y);
+        self.custom_source_ui.dl_custom_quality_focused =
+            self.custom_source_ui.dl_custom_quality_box_rect.w > 10.0
+                && self.custom_source_ui.dl_custom_quality_box_rect.contains(x, y);
         let plugin_focus_changed = self.update_plugin_focus_on_click(x, y);
         self.bili_video_stage.danmaku_focused = self.bili_video_stage.open
             && !self.is_window_fullscreen
@@ -1999,6 +2029,8 @@ impl AppUi {
             || was_nas != self.nas_editor.focused_field
             || was_local_filter != self.local_filter_focused
             || was_cs_url != self.custom_source_ui.url_focused
+            || was_cs_q != self.custom_source_ui.custom_quality_focused
+            || was_cs_dl_q != self.custom_source_ui.dl_custom_quality_focused
             || plugin_focus_changed
             || was_dm != self.bili_video_stage.danmaku_focused
             || was_dm_block != self.bili_video_stage.dm_block_focused

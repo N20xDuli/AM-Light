@@ -652,6 +652,8 @@ pub(crate) struct SettingsSurface {
     proxy_editor: Option<(NetworkProxyTarget, String)>,
     plugin_focus: Option<PluginFocusedInput>,
     source_focus: bool,
+    source_quality_focus: bool,
+    source_dl_quality_focus: bool,
     nas_focus: Option<u8>,
     token_focus: bool,
     focused: bool,
@@ -759,6 +761,14 @@ impl SettingsSurface {
         swap(&mut self.proxy_editor, &mut ui.network_proxy_editor);
         swap(&mut self.plugin_focus, &mut ui.plugins_ui.focused_input);
         swap(&mut self.source_focus, &mut ui.custom_source_ui.url_focused);
+        swap(
+            &mut self.source_quality_focus,
+            &mut ui.custom_source_ui.custom_quality_focused,
+        );
+        swap(
+            &mut self.source_dl_quality_focus,
+            &mut ui.custom_source_ui.dl_custom_quality_focused,
+        );
         swap(&mut self.nas_focus, &mut ui.nas_editor.focused_field);
         swap(&mut self.token_focus, &mut ui.token_box_focused);
         swap(&mut self.field_edit, &mut ui.field_edit);
@@ -789,6 +799,14 @@ impl SettingsSurface {
         swap(&mut self.proxy_editor, &mut ui.network_proxy_editor);
         swap(&mut self.plugin_focus, &mut ui.plugins_ui.focused_input);
         swap(&mut self.source_focus, &mut ui.custom_source_ui.url_focused);
+        swap(
+            &mut self.source_quality_focus,
+            &mut ui.custom_source_ui.custom_quality_focused,
+        );
+        swap(
+            &mut self.source_dl_quality_focus,
+            &mut ui.custom_source_ui.dl_custom_quality_focused,
+        );
         swap(&mut self.nas_focus, &mut ui.nas_editor.focused_field);
         swap(&mut self.token_focus, &mut ui.token_box_focused);
         swap(&mut self.field_edit, &mut ui.field_edit);
@@ -841,6 +859,8 @@ impl SettingsSurface {
         self.proxy_editor = None;
         ui.commit_plugin_input(self.plugin_focus.take());
         self.source_focus = false;
+        self.source_quality_focus = false;
+        self.source_dl_quality_focus = false;
         self.nas_focus = None;
         self.token_focus = false;
     }
@@ -947,6 +967,8 @@ impl SettingsSurface {
             || self.proxy_editor.is_some()
             || self.plugin_focus.is_some()
             || self.source_focus
+            || self.source_quality_focus
+            || self.source_dl_quality_focus
             || self.nas_focus.is_some()
             || self.token_focus
     }
@@ -999,6 +1021,10 @@ impl SettingsSurface {
             TextFieldId::Proxy(*target)
         } else if self.source_focus {
             TextFieldId::CustomSourceUrl
+        } else if self.source_quality_focus {
+            TextFieldId::CustomSourceCustomQuality
+        } else if self.source_dl_quality_focus {
+            TextFieldId::CustomSourceDownloadCustomQuality
         } else {
             TextFieldId::Nas(self.nas_focus?)
         };
@@ -1050,6 +1076,8 @@ impl SettingsSurface {
                 || self.plugin_focus.is_some()
                 || self.proxy_editor.is_some()
                 || self.source_focus
+                || self.source_quality_focus
+                || self.source_dl_quality_focus
                 || (ui.nas_editor.open && self.nas_focus.is_some());
             if has_inline_target {
                 self.scoped(ui, |_, ui| ui.on_char_input(ch));
@@ -1101,6 +1129,8 @@ impl SettingsSurface {
             return self.scoped(ui, |_, ui| ui.cancel_plugin_input());
         }
         if std::mem::take(&mut self.source_focus)
+            | std::mem::take(&mut self.source_quality_focus)
+            | std::mem::take(&mut self.source_dl_quality_focus)
             | std::mem::take(&mut self.token_focus)
             | self.nas_focus.take().is_some()
         {
@@ -1765,6 +1795,8 @@ impl SettingsSurface {
             rect.w > 0.0 && rect.h > 0.0
         });
         clip_rect_below_top(&mut ui.custom_source_ui.url_box_rect, top);
+        clip_rect_below_top(&mut ui.custom_source_ui.custom_quality_box_rect, top);
+        clip_rect_below_top(&mut ui.custom_source_ui.dl_custom_quality_box_rect, top);
         clip_rect_below_top(&mut ui.token_box_rect, top);
         clip_rect_below_top(&mut ui.apple_park_preview_rect, top);
         for rect in &mut ui.nas_editor.field_rects {

@@ -2190,6 +2190,28 @@ impl AppUi {
                         }
                     }
                 }
+                AsyncMsg::CustomSourceCatalogRefreshed { id, res } => {
+                    if self.custom_source_ui.catalog_refreshing_id.as_deref() == Some(id.as_str()) {
+                        self.custom_source_ui.catalog_refreshing_id = None;
+                    }
+                    match res {
+                        Ok(rec) => {
+                            self.reload_custom_source_registry();
+                            let q_cnt = rec.meta.aggregate_catalog_qualities().len();
+                            let p_cnt = rec.meta.catalog_platforms().len();
+                            let msg = format!(
+                                "已刷新「{}」音质目录：{} 个平台、{} 项音质",
+                                rec.meta.name, p_cnt, q_cnt
+                            );
+                            self.custom_source_ui.status_msg = Some((msg.clone(), false));
+                            self.set_banner(msg, false);
+                        }
+                        Err(e) => {
+                            self.custom_source_ui.status_msg = Some((e.clone(), true));
+                            self.set_banner(e, true);
+                        }
+                    }
+                }
                 AsyncMsg::CustomSourceDownloadDirPicked(dir) => {
                     let s = dir.to_string_lossy().to_string();
                     self.settings.download_dir = s.clone();

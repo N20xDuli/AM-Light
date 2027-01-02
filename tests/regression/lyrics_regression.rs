@@ -961,7 +961,10 @@ fn test_word_lyrics_priority_no_romaji_leak_continuous_breath_and_clock_unlock()
     let p_wd = parse_ttml_lyrics(word_ttml, "TTML").expect("word ttml");
     lv.step(Some(&p_wd), false, "id:1679278167", 3.50, false, 0.0, None, 720.0, 0.016, false, true);
     let max_before = lv.animator.line_states[0].max_word_t;
-    assert!(max_before > 3.50);
+    assert!(
+        (max_before - 3.50).abs() < 0.02,
+        "Blossom mode uses calibrated 0.0s acoustic headstart: {max_before}"
+    );
     lv.sync_offset_sec = -0.1;
     lv.step(Some(&p_wd), false, "id:1679278167", 3.50, false, 0.0, None, 720.0, 0.016, false, true);
     let max_after = lv.animator.line_states[0].max_word_t;

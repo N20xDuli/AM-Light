@@ -9,7 +9,7 @@ use super::settings_widgets::{
 };
 use super::*;
 use crate::custom_sources::downloader::{self, DownloadTaskSnapshot, DownloadTaskStatus};
-use crate::custom_sources::{CustomSourceFormat, CustomSourceQuality, CustomSourceRegistry};
+use crate::custom_sources::{CustomSourceFormat, CustomSourceRegistry};
 
 /// Self-contained UI state for the Custom Audio Sources & Track Download Manager panel.
 #[derive(Clone, Debug, Default)]
@@ -20,6 +20,17 @@ pub struct CustomSourceUiState {
     pub url_box_rect: RectF,
     pub importing: bool,
     pub refreshing_id: Option<String>,
+    pub catalog_refreshing_id: Option<String>,
+    pub custom_quality_input: String,
+    pub custom_quality_focused: bool,
+    pub custom_quality_box_rect: RectF,
+    pub custom_quality_target_platform: Option<String>,
+    pub per_platform_expanded: bool,
+    pub dl_custom_quality_input: String,
+    pub dl_custom_quality_focused: bool,
+    pub dl_custom_quality_box_rect: RectF,
+    pub dl_custom_quality_target_platform: Option<String>,
+    pub dl_per_platform_expanded: bool,
     pub status_msg: Option<(String, bool)>,
     pub last_download_rev: u64,
     pub download_tasks: Vec<DownloadTaskSnapshot>,
@@ -215,9 +226,31 @@ impl AppUi {
         let bili_q = self.settings.download_bili_quality;
         let am_q = self.settings.download_apple_music_quality;
         let sp_q = self.settings.download_spotify_quality;
-        let cs_q = self.settings.download_custom_source_quality;
 
         let tid = track.id.trim();
+        let cs_platform = crate::custom_sources::parse_custom_track_id(tid)
+            .map(|(_, p, _)| p)
+            .unwrap_or_else(|| {
+                if tid.starts_with("ne:") || track.kind.as_deref() == Some("ne-song") {
+                    "wy"
+                } else if tid.starts_with("qq:") || track.kind.as_deref() == Some("qq-song") {
+                    "tx"
+                } else if tid.starts_with("kg:") || track.kind.as_deref() == Some("kg-song") {
+                    "kg"
+                } else {
+                    "custom"
+                }
+            });
+        let cs_q = self
+            .settings
+            .effective_custom_source_download_quality(cs_platform)
+            .to_string();
+        let cs_q_label = self
+            .custom_source_ui
+            .registry
+            .active_source()
+            .map(|s| s.meta.quality_display_label(&cs_q))
+            .unwrap_or_else(|| crate::custom_sources::custom_quality_label(&cs_q));
         let (resolve_q, display_quality) = if tid.starts_with("ne:")
             || track.kind.as_deref() == Some("ne-song")
         {
@@ -236,15 +269,9 @@ impl AppUi {
                 kg_q.label().to_string(),
             )
         } else if tid.starts_with("bili:") || track.kind.as_deref() == Some("bili-audio") {
-            (
-                cs_q.api_str().to_string(),
-                bili_q.label().to_string(),
-            )
+            (cs_q.clone(), bili_q.label().to_string())
         } else if tid.starts_with("cs:") {
-            (
-                cs_q.api_str().to_string(),
-                cs_q.label().to_string(),
-            )
+            (cs_q.clone(), cs_q_label)
         } else if tid.starts_with("sp:") {
             (
                 sp_q.custom_source_fallback_str().to_string(),
@@ -256,10 +283,7 @@ impl AppUi {
                 am_q.label().to_string(),
             )
         } else {
-            (
-                cs_q.api_str().to_string(),
-                cs_q.label().to_string(),
-            )
+            (cs_q.clone(), cs_q_label)
         };
         let spec = downloader::DownloadStreamSpec::ResolveByTrack {
             quality: resolve_q,
@@ -403,15 +427,75 @@ impl AppUi {
         let is_light = Theme::is_light();
         let accent = PlaybackBackend::CustomSource.accent_color();
         self.custom_source_ui.url_box_rect = RectF::default();
+        self.custom_source_ui.custom_quality_box_rect = RectF::default();
 
         // --------------------------------------------------------------------
-        // 1. Import Card: Online URL + Local .js Picker + Quality Selector
+        // 1. Import Card: Online URL + Local .js Picker + Dynamic Quality Catalog
         // --------------------------------------------------------------------
+        let active_meta_opt = self
+            .custom_source_ui
+            .registry
+            .active_source()
+            .map(|s| (s.id.clone(), s.meta.clone()));
+        let catalog_quals: Vec<String> = active_meta_opt
+            .as_ref()
+            .map(|(_, m)| m.aggregate_catalog_qualities())
+            .unwrap_or_else(crate::custom_sources::default_catalog_qualities);
+        let cur_q = self.settings.custom_source_quality.clone();
+        let mut display_quals = catalog_quals.clone();
+        if !cur_q.trim().is_empty()
+            && !display_quals
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(cur_q.trim()))
+        {
+            display_quals.push(cur_q.trim().to_string());
+        }
+        let q_rows = ((display_quals.len() + 3) / 4).max(1);
+        let q_grid_h = (q_rows as f32) * 36.0 + 4.0;
+        let catalog_platforms: Vec<String> = active_meta_opt
+            .as_ref()
+            .map(|(_, m)| m.catalog_platforms())
+            .unwrap_or_default();
+        let show_per_plat_toggle = !catalog_platforms.is_empty();
+        let per_plat_expanded = show_per_plat_toggle && self.custom_source_ui.per_platform_expanded;
+        let per_plat_body_h = if per_plat_expanded {
+            catalog_platforms
+                .iter()
+                .map(|p| {
+                    let qs = active_meta_opt
+                        .as_ref()
+                        .map(|(_, m)| m.qualities_for_platform(p))
+                        .unwrap_or_else(crate::custom_sources::default_catalog_qualities);
+                    let mut cnt = qs.len() + 1; // +1 for "跟随统一"
+                    if let Some(ov) = self.settings.custom_source_platform_qualities.get(p) {
+                        if !ov.trim().is_empty()
+                            && !qs.iter().any(|x| x.eq_ignore_ascii_case(ov.trim()))
+                        {
+                            cnt += 1;
+                        }
+                    }
+                    let rows = ((cnt + 3) / 4).max(1);
+                    24.0 + (rows as f32) * 34.0 + 8.0
+                })
+                .sum::<f32>()
+                + 6.0
+        } else {
+            0.0
+        };
+        let per_plat_h = if show_per_plat_toggle {
+            38.0 + per_plat_body_h
+        } else {
+            0.0
+        };
         {
             let has_status = self.custom_source_ui.importing
                 || self.custom_source_ui.status_msg.is_some();
-            let card_h = if has_status { 134.0f32 } else { 108.0f32 };
-            let footer = "支持洛雪音源 (LX) 和 MusicFree。脚本无法访问本地文件和系统命令。";
+            let import_h = 58.0f32;
+            let status_h = if has_status { 28.0 } else { 0.0 };
+            let q_header_h = 34.0f32;
+            let custom_req_h = 44.0f32;
+            let card_h = import_h + q_header_h + q_grid_h + custom_req_h + per_plat_h + status_h + 6.0;
+            let footer = "支持洛雪音源 (LX) 和 MusicFree，自动读取平台音质目录并原样透传自定义音质代码。";
             let foot_h = Self::settings_footer_height(r, footer, cw);
             let sec_h = 25.0 + card_h + 6.0 + foot_h + 10.0;
             if settings_widgets::near_view(y, sec_h, view_h) {
@@ -490,34 +574,271 @@ impl AppUi {
                     can_online.then_some(UiAction::CustomSourceImportLocalFile),
                 );
 
-                Self::draw_ipad_divider(r, cx, cw, cy + 58.0);
+                Self::draw_ipad_divider(r, cx, cw, cy + import_h);
 
-                // Row 2: Preferred Quality selector
+                // Row 2: Dynamic Quality Catalog header + Refresh Catalog button
+                let mut qy = cy + import_h;
+                let catalog_summary = if active_meta_opt.is_some() {
+                    format!(
+                        "音质（{} 项 · 自动匹配平台）",
+                        catalog_quals.len()
+                    )
+                } else {
+                    "音质".to_string()
+                };
+                let refresh_btn_w = if active_meta_opt.is_some() {
+                    Self::settings_button_width(r, "刷新目录")
+                } else {
+                    0.0
+                };
                 r.draw_text(
-                    &i18n::ui_label("音质"),
-                    RectF::new(cx + 18.0, cy + 62.0, 96.0, 44.0),
-                    13.8,
+                    &catalog_summary,
+                    RectF::new(cx + 18.0, qy + 6.0, (cw - 52.0 - refresh_btn_w).max(120.0), 24.0),
+                    13.2,
                     500,
                     Theme::text_primary(),
                     TextAlign::Left,
                     true,
                     false,
                 );
-                let cur_q = self.settings.custom_source_quality;
-                let q_items: [(&str, bool, UiAction); 4] = std::array::from_fn(|i| {
-                    let q = CustomSourceQuality::ALL[i];
-                    (q.label(), cur_q == q, UiAction::SetCustomSourceQuality(q))
-                });
-                self.draw_ipad_segmented(
-                    r,
-                    RectF::new(cx + 124.0, cy + 68.0, (cw - 142.0).max(240.0), 32.0),
-                    q_items,
-                    11.8,
+                if let Some((ref act_id, _)) = active_meta_opt {
+                    let is_cat_ref = self
+                        .custom_source_ui
+                        .catalog_refreshing_id
+                        .as_deref()
+                        == Some(act_id.as_str());
+                    self.draw_ipad_pill_btn(
+                        r,
+                        RectF::new(cx + cw - 18.0 - refresh_btn_w, qy + 5.0, refresh_btn_w, 26.0),
+                        if is_cat_ref { "..." } else { "刷新目录" },
+                        None,
+                        false,
+                        (!is_cat_ref).then(|| UiAction::CustomSourceRefreshCatalog(act_id.clone())),
+                    );
+                }
+                qy += q_header_h;
+
+                // Dynamic wrapped rows of up to 4 quality chips
+                let chip_gap = 6.0f32;
+                let row_w = (cw - 36.0).max(200.0);
+                for (ri, chunk) in display_quals.chunks(4).enumerate() {
+                    let cols = chunk.len().max(1);
+                    let chip_w = (row_w - chip_gap * ((cols - 1) as f32)) / (cols as f32);
+                    for (ci, qk) in chunk.iter().enumerate() {
+                        let lbl = active_meta_opt
+                            .as_ref()
+                            .map(|(_, m)| m.quality_display_label(qk))
+                            .unwrap_or_else(|| crate::custom_sources::custom_quality_label(qk));
+                        let sel = cur_q.eq_ignore_ascii_case(qk);
+                        let br = RectF::new(
+                            cx + 18.0 + (ci as f32) * (chip_w + chip_gap),
+                            qy + (ri as f32) * 36.0,
+                            chip_w,
+                            30.0,
+                        );
+                        self.draw_custom_quality_chip(
+                            r,
+                            br,
+                            &lbl,
+                            sel,
+                            accent,
+                            UiAction::SetCustomSourceQuality(qk.clone()),
+                        );
+                    }
+                }
+                qy += q_grid_h;
+
+                // Row 3: Custom Raw Quality Request Input
+                let tgt_lbl = match self.custom_source_ui.custom_quality_target_platform.as_deref() {
+                    Some(p) => format!("自定义请求 ({})", crate::custom_sources::canonical_platform_key(p)),
+                    None => "自定义请求".to_string(),
+                };
+                let apply_w = Self::settings_button_width(r, "应用");
+                let tgt_w = 104.0f32;
+                let req_in_w = (cw - 36.0 - tgt_w - apply_w - gap * 2.0).max(120.0);
+                r.draw_text(
+                    &tgt_lbl,
+                    RectF::new(cx + 18.0, qy + 6.0, tgt_w, 30.0),
+                    12.2,
+                    500,
+                    Theme::text_secondary(),
+                    TextAlign::Left,
+                    true,
                     false,
                 );
+                let req_r = RectF::new(cx + 18.0 + tgt_w + gap, qy + 6.0, req_in_w, 30.0);
+                self.custom_source_ui.custom_quality_box_rect = req_r;
+                self.draw_settings_field_box(r, req_r, self.custom_source_ui.custom_quality_focused);
+                if self.custom_source_ui.custom_quality_focused {
+                    self.draw_focused_text_field(
+                        r,
+                        TextFieldId::CustomSourceCustomQuality,
+                        req_r.inset(10.0, 0.0),
+                        FieldTextStyle {
+                            size: 12.0,
+                            weight: 400,
+                            color: Theme::text_primary(),
+                            accent,
+                            mono: true,
+                        },
+                    );
+                } else {
+                    let empty = self.custom_source_ui.custom_quality_input.is_empty();
+                    r.draw_text(
+                        if empty {
+                            "输入音质代码，如 master / jymaster / atmos_plus"
+                        } else {
+                            &self.custom_source_ui.custom_quality_input
+                        },
+                        req_r.inset(10.0, 0.0),
+                        11.8,
+                        400,
+                        if empty { Theme::text_muted() } else { Theme::text_primary() },
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                }
+                self.hit_regions.push(HitRegion {
+                    rect: req_r,
+                    action: UiAction::FocusCustomSourceQualityInput,
+                });
+                self.draw_ipad_pill_btn(
+                    r,
+                    RectF::new(req_r.right() + gap, qy + 7.0, apply_w, 28.0),
+                    "应用",
+                    Some(accent),
+                    false,
+                    Some(UiAction::ApplyCustomSourceQualityInput),
+                );
+                qy += custom_req_h;
+
+                // Row 4: Expandable Per-Platform Quality Overrides
+                if show_per_plat_toggle {
+                    Self::draw_ipad_divider(r, cx, cw, qy);
+                    let ov_cnt = self
+                        .settings
+                        .custom_source_platform_qualities
+                        .values()
+                        .filter(|v| !v.trim().is_empty())
+                        .count();
+                    let summary = if ov_cnt == 0 {
+                        "全部跟随统一".to_string()
+                    } else {
+                        format!("已单独配置 {ov_cnt} 个平台")
+                    };
+                    let chevron = if per_plat_expanded { "▾" } else { "▸" };
+                    let hdr_r = RectF::new(cx, qy, cw, 38.0);
+                    r.draw_text(
+                        &format!("{chevron}  按平台独立音质"),
+                        RectF::new(cx + 18.0, qy, 200.0, 38.0),
+                        12.4,
+                        500,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    r.draw_text(
+                        &summary,
+                        RectF::new(cx + 220.0, qy, (cw - 238.0).max(80.0), 38.0),
+                        11.6,
+                        400,
+                        Theme::text_secondary(),
+                        TextAlign::Right,
+                        true,
+                        false,
+                    );
+                    self.hit_regions.push(HitRegion {
+                        rect: hdr_r,
+                        action: UiAction::ToggleCustomSourcePerPlatformExpanded,
+                    });
+                    qy += 38.0;
+                    if per_plat_expanded {
+                        for p in &catalog_platforms {
+                            let p_lbl = crate::custom_sources::custom_quality_platform_label(p);
+                            let is_tgt = self
+                                .custom_source_ui
+                                .custom_quality_target_platform
+                                .as_deref()
+                                == Some(p.as_str());
+                            let cur_ov = self
+                                .settings
+                                .custom_source_platform_qualities
+                                .get(p)
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            let pick_w = Self::settings_button_width(r, if is_tgt { "正在编辑" } else { "自定义" });
+                            r.draw_text(
+                                &p_lbl,
+                                RectF::new(cx + 24.0, qy + 2.0, 180.0, 20.0),
+                                11.8,
+                                600,
+                                Theme::text_primary(),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                            self.draw_ipad_pill_btn(
+                                r,
+                                RectF::new(cx + cw - 18.0 - pick_w, qy, pick_w, 22.0),
+                                if is_tgt { "正在编辑" } else { "自定义" },
+                                if is_tgt { Some(accent) } else { None },
+                                false,
+                                Some(UiAction::SelectCustomSourceQualityTargetPlatform(
+                                    if is_tgt { None } else { Some(p.clone()) },
+                                )),
+                            );
+                            qy += 24.0;
+                            let mut p_quals = active_meta_opt
+                                .as_ref()
+                                .map(|(_, m)| m.qualities_for_platform(p))
+                                .unwrap_or_else(crate::custom_sources::default_catalog_qualities);
+                            if let Some(ref ov) = cur_ov {
+                                if !p_quals.iter().any(|x| x.eq_ignore_ascii_case(ov)) {
+                                    p_quals.push(ov.clone());
+                                }
+                            }
+                            let mut items: Vec<(String, bool, UiAction)> = Vec::with_capacity(p_quals.len() + 1);
+                            items.push((
+                                "跟随统一".to_string(),
+                                cur_ov.is_none(),
+                                UiAction::SetCustomSourcePlatformQuality(p.clone(), None),
+                            ));
+                            for qk in p_quals {
+                                let lbl = active_meta_opt
+                                    .as_ref()
+                                    .map(|(_, m)| m.quality_display_label(&qk))
+                                    .unwrap_or_else(|| crate::custom_sources::custom_quality_label(&qk));
+                                let sel = cur_ov.as_deref().is_some_and(|ov| ov.eq_ignore_ascii_case(&qk));
+                                items.push((
+                                    lbl,
+                                    sel,
+                                    UiAction::SetCustomSourcePlatformQuality(p.clone(), Some(qk)),
+                                ));
+                            }
+                            for (ri, chunk) in items.chunks(4).enumerate() {
+                                let cols = chunk.len().max(1);
+                                let cw_chip = (row_w - 6.0 - chip_gap * ((cols - 1) as f32)) / (cols as f32);
+                                for (ci, (lbl, sel, act)) in chunk.iter().enumerate() {
+                                    let br = RectF::new(
+                                        cx + 24.0 + (ci as f32) * (cw_chip + chip_gap),
+                                        qy + (ri as f32) * 34.0,
+                                        cw_chip,
+                                        28.0,
+                                    );
+                                    self.draw_custom_quality_chip(r, br, lbl, *sel, accent, act.clone());
+                                }
+                            }
+                            let rows = ((items.len() + 3) / 4).max(1);
+                            qy += (rows as f32) * 34.0 + 8.0;
+                        }
+                        qy += 6.0;
+                    }
+                }
 
                 if has_status {
-                    Self::draw_ipad_divider(r, cx, cw, cy + 106.0);
+                    Self::draw_ipad_divider(r, cx, cw, qy + 2.0);
                     let (msg_text, msg_col) = if self.custom_source_ui.importing {
                         ("正在导入…", accent)
                     } else if let Some((ref txt, is_err)) = self.custom_source_ui.status_msg {
@@ -538,7 +859,7 @@ impl AppUi {
                     };
                     r.draw_text(
                         msg_text,
-                        RectF::new(cx + 18.0, cy + 109.0, cw - 36.0, 22.0),
+                        RectF::new(cx + 18.0, qy + 5.0, cw - 36.0, 22.0),
                         11.8,
                         500,
                         msg_col,
@@ -650,6 +971,7 @@ impl AppUi {
                             r,
                             if is_active { "使用中" } else { "使用" },
                         );
+                        let cat_w = Self::settings_button_width(r, "刷新目录");
                         let btn_gap = 6.0f32;
                         let mut rx = cx + cw - 16.0 - del_w;
                         let btn_y = ry + (row_h - 28.0) * 0.5;
@@ -663,6 +985,22 @@ impl AppUi {
                             Some(UiAction::AskBefore(Box::new(
                                 UiAction::CustomSourceDelete(src.id.clone()),
                             ))),
+                        );
+
+                        rx -= btn_gap + cat_w;
+                        let is_cat_ref = self
+                            .custom_source_ui
+                            .catalog_refreshing_id
+                            .as_deref()
+                            == Some(src.id.as_str());
+                        self.draw_ipad_pill_btn(
+                            r,
+                            RectF::new(rx, btn_y, cat_w, 28.0),
+                            if is_cat_ref { "..." } else { "刷新目录" },
+                            None,
+                            false,
+                            (!is_cat_ref)
+                                .then(|| UiAction::CustomSourceRefreshCatalog(src.id.clone())),
                         );
 
                         if has_url {
@@ -772,6 +1110,365 @@ impl AppUi {
         }
 
         y
+    }
+
+    /// Reusable chip button used by dynamic Custom Source playback and download quality grids.
+    pub(in crate::app_ui) fn draw_custom_quality_chip(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        label: &str,
+        selected: bool,
+        accent: Color,
+        action: UiAction,
+    ) {
+        let is_light = Theme::is_light();
+        let bg = if selected {
+            if is_light {
+                accent.with_alpha(0.16)
+            } else {
+                accent.with_alpha(0.28)
+            }
+        } else {
+            Theme::ink(if is_light { 0.045 } else { 0.065 })
+        };
+        let fg = if selected {
+            if is_light {
+                Color::rgb(109, 40, 217)
+            } else {
+                Color::rgb(233, 213, 255)
+            }
+        } else {
+            Theme::text_primary()
+        };
+        let border = if selected {
+            accent.with_alpha(0.55)
+        } else {
+            Theme::ink(0.10)
+        };
+        r.fill_rounded_rect(rect, 8.0, bg);
+        r.stroke_rounded_rect(rect, 8.0, border, if selected { 1.1 } else { 0.75 });
+        let display = crate::i18n::translate_ui_text(label);
+        r.draw_text(
+            &display,
+            rect.inset(6.0, 0.0),
+            11.4,
+            if selected { 600 } else { 500 },
+            fg,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion { rect, action });
+    }
+
+    /// Computes height needed for the dynamic Custom Source download quality body (chips + custom
+    /// raw request box + optional expandable per-platform override section).
+    pub(in crate::app_ui) fn custom_source_download_quality_height(&self) -> f32 {
+        let active_meta = self.custom_source_ui.registry.active_source().map(|s| &s.meta);
+        let mut quals = active_meta
+            .map(|m| m.aggregate_catalog_qualities())
+            .unwrap_or_else(crate::custom_sources::default_catalog_qualities);
+        let cur = self.settings.download_custom_source_quality.trim();
+        if !cur.is_empty() && !quals.iter().any(|x| x.eq_ignore_ascii_case(cur)) {
+            quals.push(cur.to_string());
+        }
+        let rows = ((quals.len() + 3) / 4).max(1);
+        let grid_h = 10.0 + (rows as f32) * 36.0 + 4.0;
+        let custom_h = 42.0;
+        let plats = active_meta.map(|m| m.catalog_platforms()).unwrap_or_default();
+        let per_plat_h = if plats.is_empty() {
+            0.0
+        } else if !self.custom_source_ui.dl_per_platform_expanded {
+            36.0
+        } else {
+            let body: f32 = plats
+                .iter()
+                .map(|p| {
+                    let p_qs = active_meta
+                        .map(|m| m.qualities_for_platform(p))
+                        .unwrap_or_else(crate::custom_sources::default_catalog_qualities);
+                    let mut cnt = p_qs.len() + 1;
+                    if let Some(ov) = self.settings.download_custom_source_platform_qualities.get(p)
+                    {
+                        if !ov.trim().is_empty()
+                            && !p_qs.iter().any(|x| x.eq_ignore_ascii_case(ov.trim()))
+                        {
+                            cnt += 1;
+                        }
+                    }
+                    let pr = ((cnt + 3) / 4).max(1);
+                    22.0 + (pr as f32) * 34.0 + 8.0
+                })
+                .sum();
+            36.0 + body + 6.0
+        };
+        grid_h + custom_h + per_plat_h + 6.0
+    }
+
+    /// Draws the dynamic Custom Source download quality picker directly inside an existing card
+    /// (without adding a nested `draw_ipad_row` so Settings row budget stays unchanged).
+    pub(in crate::app_ui) fn draw_custom_source_download_quality_body(
+        &mut self,
+        r: &mut D2DRenderer,
+        cx: f32,
+        mut y: f32,
+        cw: f32,
+    ) {
+        let accent = PlaybackBackend::CustomSource.accent_color();
+        let active_meta_opt = self
+            .custom_source_ui
+            .registry
+            .active_source()
+            .map(|s| s.meta.clone());
+        let mut quals = active_meta_opt
+            .as_ref()
+            .map(|m| m.aggregate_catalog_qualities())
+            .unwrap_or_else(crate::custom_sources::default_catalog_qualities);
+        let cur = self.settings.download_custom_source_quality.clone();
+        if !cur.trim().is_empty()
+            && !quals.iter().any(|x| x.eq_ignore_ascii_case(cur.trim()))
+        {
+            quals.push(cur.trim().to_string());
+        }
+        let chip_gap = 6.0f32;
+        let row_w = (cw - 36.0).max(200.0);
+        y += 10.0;
+        for (ri, chunk) in quals.chunks(4).enumerate() {
+            let cols = chunk.len().max(1);
+            let chip_w = (row_w - chip_gap * ((cols - 1) as f32)) / (cols as f32);
+            for (ci, qk) in chunk.iter().enumerate() {
+                let lbl = active_meta_opt
+                    .as_ref()
+                    .map(|m| m.quality_display_label(qk))
+                    .unwrap_or_else(|| crate::custom_sources::custom_quality_label(qk));
+                let sel = cur.eq_ignore_ascii_case(qk);
+                let br = RectF::new(
+                    cx + 18.0 + (ci as f32) * (chip_w + chip_gap),
+                    y + (ri as f32) * 36.0,
+                    chip_w,
+                    30.0,
+                );
+                self.draw_custom_quality_chip(
+                    r,
+                    br,
+                    &lbl,
+                    sel,
+                    accent,
+                    UiAction::SetDownloadCustomSourceQuality(qk.clone()),
+                );
+            }
+        }
+        let rows = ((quals.len() + 3) / 4).max(1);
+        y += (rows as f32) * 36.0 + 4.0;
+
+        // Custom raw quality request input row
+        let gap = 8.0f32;
+        let tgt_lbl = match self
+            .custom_source_ui
+            .dl_custom_quality_target_platform
+            .as_deref()
+        {
+            Some(p) => format!("自定义请求 ({})", crate::custom_sources::canonical_platform_key(p)),
+            None => "自定义请求".to_string(),
+        };
+        let apply_w = Self::settings_button_width(r, "应用");
+        let tgt_w = 104.0f32;
+        let req_in_w = (cw - 36.0 - tgt_w - apply_w - gap * 2.0).max(120.0);
+        r.draw_text(
+            &tgt_lbl,
+            RectF::new(cx + 18.0, y + 5.0, tgt_w, 30.0),
+            12.0,
+            500,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let req_r = RectF::new(cx + 18.0 + tgt_w + gap, y + 5.0, req_in_w, 30.0);
+        self.custom_source_ui.dl_custom_quality_box_rect = req_r;
+        self.draw_settings_field_box(r, req_r, self.custom_source_ui.dl_custom_quality_focused);
+        if self.custom_source_ui.dl_custom_quality_focused {
+            self.draw_focused_text_field(
+                r,
+                TextFieldId::CustomSourceDownloadCustomQuality,
+                req_r.inset(10.0, 0.0),
+                FieldTextStyle {
+                    size: 12.0,
+                    weight: 400,
+                    color: Theme::text_primary(),
+                    accent,
+                    mono: true,
+                },
+            );
+        } else {
+            let empty = self.custom_source_ui.dl_custom_quality_input.is_empty();
+            r.draw_text(
+                if empty {
+                    "输入音质代码，如 master / jymaster / atmos_plus"
+                } else {
+                    &self.custom_source_ui.dl_custom_quality_input
+                },
+                req_r.inset(10.0, 0.0),
+                11.6,
+                400,
+                if empty {
+                    Theme::text_muted()
+                } else {
+                    Theme::text_primary()
+                },
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        self.hit_regions.push(HitRegion {
+            rect: req_r,
+            action: UiAction::FocusDownloadCustomSourceQualityInput,
+        });
+        self.draw_ipad_pill_btn(
+            r,
+            RectF::new(req_r.right() + gap, y + 6.0, apply_w, 28.0),
+            "应用",
+            Some(accent),
+            false,
+            Some(UiAction::ApplyDownloadCustomSourceQualityInput),
+        );
+        y += 42.0;
+
+        let catalog_platforms = active_meta_opt
+            .as_ref()
+            .map(|m| m.catalog_platforms())
+            .unwrap_or_default();
+        if !catalog_platforms.is_empty() {
+            Self::draw_ipad_divider(r, cx, cw, y);
+            let ov_cnt = self
+                .settings
+                .download_custom_source_platform_qualities
+                .values()
+                .filter(|v| !v.trim().is_empty())
+                .count();
+            let summary = if ov_cnt == 0 {
+                "全部跟随统一".to_string()
+            } else {
+                format!("已单独配置 {ov_cnt} 个平台")
+            };
+            let chevron = if self.custom_source_ui.dl_per_platform_expanded {
+                "▾"
+            } else {
+                "▸"
+            };
+            r.draw_text(
+                &format!("{chevron}  按平台独立下载音质"),
+                RectF::new(cx + 18.0, y, 210.0, 36.0),
+                12.2,
+                500,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                &summary,
+                RectF::new(cx + 228.0, y, (cw - 246.0).max(80.0), 36.0),
+                11.4,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Right,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: RectF::new(cx, y, cw, 36.0),
+                action: UiAction::ToggleDownloadCustomSourcePerPlatformExpanded,
+            });
+            y += 36.0;
+            if self.custom_source_ui.dl_per_platform_expanded {
+                for p in &catalog_platforms {
+                    let p_lbl = crate::custom_sources::custom_quality_platform_label(p);
+                    let is_tgt = self
+                        .custom_source_ui
+                        .dl_custom_quality_target_platform
+                        .as_deref()
+                        == Some(p.as_str());
+                    let cur_ov = self
+                        .settings
+                        .download_custom_source_platform_qualities
+                        .get(p)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let pick_w =
+                        Self::settings_button_width(r, if is_tgt { "正在编辑" } else { "自定义" });
+                    r.draw_text(
+                        &p_lbl,
+                        RectF::new(cx + 24.0, y + 1.0, 180.0, 20.0),
+                        11.6,
+                        600,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    self.draw_ipad_pill_btn(
+                        r,
+                        RectF::new(cx + cw - 18.0 - pick_w, y, pick_w, 20.0),
+                        if is_tgt { "正在编辑" } else { "自定义" },
+                        if is_tgt { Some(accent) } else { None },
+                        false,
+                        Some(UiAction::SelectDownloadCustomSourceQualityTargetPlatform(
+                            if is_tgt { None } else { Some(p.clone()) },
+                        )),
+                    );
+                    y += 22.0;
+                    let mut p_quals = active_meta_opt
+                        .as_ref()
+                        .map(|m| m.qualities_for_platform(p))
+                        .unwrap_or_else(crate::custom_sources::default_catalog_qualities);
+                    if let Some(ref ov) = cur_ov {
+                        if !p_quals.iter().any(|x| x.eq_ignore_ascii_case(ov)) {
+                            p_quals.push(ov.clone());
+                        }
+                    }
+                    let mut items: Vec<(String, bool, UiAction)> =
+                        Vec::with_capacity(p_quals.len() + 1);
+                    items.push((
+                        "跟随统一".to_string(),
+                        cur_ov.is_none(),
+                        UiAction::SetDownloadCustomSourcePlatformQuality(p.clone(), None),
+                    ));
+                    for qk in p_quals {
+                        let lbl = active_meta_opt
+                            .as_ref()
+                            .map(|m| m.quality_display_label(&qk))
+                            .unwrap_or_else(|| crate::custom_sources::custom_quality_label(&qk));
+                        let sel = cur_ov
+                            .as_deref()
+                            .is_some_and(|ov| ov.eq_ignore_ascii_case(&qk));
+                        items.push((
+                            lbl,
+                            sel,
+                            UiAction::SetDownloadCustomSourcePlatformQuality(p.clone(), Some(qk)),
+                        ));
+                    }
+                    for (ri, chunk) in items.chunks(4).enumerate() {
+                        let cols = chunk.len().max(1);
+                        let cw_chip =
+                            (row_w - 6.0 - chip_gap * ((cols - 1) as f32)) / (cols as f32);
+                        for (ci, (lbl, sel, act)) in chunk.iter().enumerate() {
+                            let br = RectF::new(
+                                cx + 24.0 + (ci as f32) * (cw_chip + chip_gap),
+                                y + (ri as f32) * 34.0,
+                                cw_chip,
+                                28.0,
+                            );
+                            self.draw_custom_quality_chip(r, br, lbl, *sel, accent, act.clone());
+                        }
+                    }
+                    let pr = ((items.len() + 3) / 4).max(1);
+                    y += (pr as f32) * 34.0 + 8.0;
+                }
+            }
+        }
     }
 
     /// Download folder and running downloads, on the custom source home page and in the settings.
@@ -1090,6 +1787,7 @@ pub(in crate::app_ui) mod tests {
                     has_search: false,
                     has_media_source: true,
                     has_lyric: false,
+                    ..Default::default()
                 },
                 enabled: true,
                 source_url: Some("https://cdn.example.com/lx-hi-res-source-v2.js".to_string()),
@@ -1116,6 +1814,7 @@ pub(in crate::app_ui) mod tests {
                     has_search: true,
                     has_media_source: true,
                     has_lyric: true,
+                    ..Default::default()
                 },
                 enabled: true,
                 source_url: None,
@@ -1177,7 +1876,7 @@ pub(in crate::app_ui) mod tests {
         let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("cs_ui_proof");
         let mut ui = AppUi::new(0);
         ui.settings.playback_backend = PlaybackBackend::CustomSource;
-        ui.settings.custom_source_quality = CustomSourceQuality::Flac;
+        ui.settings.custom_source_quality = "flac".to_string();
         ui.settings.download_dir = r"C:\Users\Demo\Music\AM-Light Downloads".to_string();
         ui.route = PageRoute::Home;
         ui.custom_source_ui.url_input =

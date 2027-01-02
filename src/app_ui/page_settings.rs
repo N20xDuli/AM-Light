@@ -108,6 +108,7 @@ impl AppUi {
         };
         self.token_box_rect = RectF::default();
         self.nas_editor.field_rects = [RectF::default(); 3];
+        self.custom_source_ui.dl_custom_quality_box_rect = RectF::default();
         self.apple_park_preview_rect = RectF::default();
 
         if let Some(subpage) = self.settings_nav.active_subpage {
@@ -1993,10 +1994,67 @@ impl AppUi {
                 self.draw_settings_segmented_row(r, row, kind, "下载音质", 380.0, items);
             }
             PlaybackBackend::CustomSource => {
-                let cur = s.download_custom_source_quality;
-                let items = crate::custom_sources::CustomSourceQuality::ALL
-                    .map(|q| (q.label(), cur == q, UiAction::SetDownloadCustomSourceQuality(q)));
-                self.draw_settings_segmented_row(r, row, kind, "下载音质", 420.0, items);
+                let cur = s.download_custom_source_quality.clone();
+                let quals = self
+                    .custom_source_ui
+                    .registry
+                    .active_source()
+                    .map(|src| src.meta.aggregate_catalog_qualities())
+                    .unwrap_or_else(crate::custom_sources::default_catalog_qualities);
+                let mut shown = quals;
+                if !cur.trim().is_empty()
+                    && !shown.iter().any(|x| x.eq_ignore_ascii_case(cur.trim()))
+                {
+                    shown.push(cur.trim().to_string());
+                }
+                let q_labels: Vec<(String, bool, UiAction)> = shown
+                    .into_iter()
+                    .take(4)
+                    .map(|q| {
+                        let lbl = self
+                            .custom_source_ui
+                            .registry
+                            .active_source()
+                            .map(|src| src.meta.quality_display_label(&q))
+                            .unwrap_or_else(|| crate::custom_sources::custom_quality_label(&q));
+                        let sel = cur.eq_ignore_ascii_case(&q);
+                        (lbl, sel, UiAction::SetDownloadCustomSourceQuality(q))
+                    })
+                    .collect();
+                let items: Vec<(&str, bool, UiAction)> = q_labels
+                    .iter()
+                    .map(|(l, s, a)| (l.as_str(), *s, a.clone()))
+                    .collect();
+                match items.len() {
+                    1 => self.draw_settings_segmented_row(
+                        r, row, kind, "下载音质", 200.0, [items[0].clone()],
+                    ),
+                    2 => self.draw_settings_segmented_row(
+                        r, row, kind, "下载音质", 280.0, [items[0].clone(), items[1].clone()],
+                    ),
+                    3 => self.draw_settings_segmented_row(
+                        r,
+                        row,
+                        kind,
+                        "下载音质",
+                        350.0,
+                        [items[0].clone(), items[1].clone(), items[2].clone()],
+                    ),
+                    4 => self.draw_settings_segmented_row(
+                        r,
+                        row,
+                        kind,
+                        "下载音质",
+                        420.0,
+                        [
+                            items[0].clone(),
+                            items[1].clone(),
+                            items[2].clone(),
+                            items[3].clone(),
+                        ],
+                    ),
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -2043,7 +2101,13 @@ impl AppUi {
         let selected = self.effective_download_quality_settings_backend();
         let tabs_h = 86.0f32;
         let is_two_line = matches!(selected, PlaybackBackend::NetEase | PlaybackBackend::QQMusic);
-        let q_h = if is_two_line { 104.0 } else { 52.0 };
+        let q_h = if selected == PlaybackBackend::CustomSource {
+            self.custom_source_download_quality_height()
+        } else if is_two_line {
+            104.0
+        } else {
+            52.0
+        };
         let h = tabs_h + q_h;
         let total = group_height("下载音质", h, 0.0);
         if on_screen(y, total, view_h) {
@@ -2169,16 +2233,7 @@ impl AppUi {
                     );
                 }
                 PlaybackBackend::CustomSource => {
-                    let cur = s.download_custom_source_quality;
-                    let items = crate::custom_sources::CustomSourceQuality::ALL
-                        .map(|q| (q.label(), cur == q, UiAction::SetDownloadCustomSourceQuality(q)));
-                    self.draw_ipad_segmented(
-                        r,
-                        RectF::new(cx + 18.0, qy + 10.0, cw - 36.0, 32.0),
-                        items,
-                        11.6,
-                        false,
-                    );
+                    self.draw_custom_source_download_quality_body(r, cx, qy, cw);
                 }
                 _ => {
                     let cur = s.download_apple_music_quality;

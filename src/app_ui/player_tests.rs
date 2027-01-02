@@ -775,7 +775,15 @@ fn per_platform_download_quality_settings_are_independent_and_persisted() {
     ui.execute_action(UiAction::SetDownloadBiliQuality(BilibiliQuality::High192k));
     ui.execute_action(UiAction::SetDownloadSpotifyQuality(SpotifyQuality::Standard128));
     ui.execute_action(UiAction::SetDownloadCustomSourceQuality(
-        crate::custom_sources::CustomSourceQuality::Flac24Bit,
+        "flac24bit".to_string(),
+    ));
+    ui.execute_action(UiAction::SetCustomSourcePlatformQuality(
+        "wy".to_string(),
+        Some("jymaster".to_string()),
+    ));
+    ui.execute_action(UiAction::SetDownloadCustomSourcePlatformQuality(
+        "tx".to_string(),
+        Some("atmos_plus".to_string()),
     ));
 
     // Changing streaming quality must not overwrite independent download quality.
@@ -793,10 +801,31 @@ fn per_platform_download_quality_settings_are_independent_and_persisted() {
     assert_eq!(roundtrip.download_kugou_quality, KuGouQuality::HiRes);
     assert_eq!(roundtrip.download_bili_quality, BilibiliQuality::High192k);
     assert_eq!(roundtrip.download_spotify_quality, SpotifyQuality::Standard128);
+    assert_eq!(roundtrip.download_custom_source_quality, "flac24bit");
     assert_eq!(
-        roundtrip.download_custom_source_quality,
-        crate::custom_sources::CustomSourceQuality::Flac24Bit
+        roundtrip.effective_custom_source_playback_quality("netease"),
+        "jymaster"
+    );
+    assert_eq!(
+        roundtrip.effective_custom_source_playback_quality("tx"),
+        roundtrip.custom_source_quality
+    );
+    assert_eq!(
+        roundtrip.effective_custom_source_download_quality("qq"),
+        "atmos_plus"
+    );
+    assert_eq!(
+        roundtrip.effective_custom_source_download_quality("kg"),
+        "flac24bit"
     );
     assert_eq!(roundtrip.netease_quality, NetEaseQuality::Standard);
     assert_eq!(roundtrip.qq_quality, QQQuality::Mp3_128);
+
+    // Legacy closed-enum JSON migrates losslessly to dynamic string keys.
+    let legacy_json = json
+        .replace(r#""download_custom_source_quality":"flac24bit""#, r#""download_custom_source_quality":"Flac24Bit""#)
+        .replace(r#""custom_source_quality":"320k""#, r#""custom_source_quality":"K128""#);
+    let migrated: AppSettings = serde_json::from_str(&legacy_json).expect("migrate legacy json");
+    assert_eq!(migrated.download_custom_source_quality, "flac24bit");
+    assert_eq!(migrated.custom_source_quality, "128k");
 }

@@ -153,9 +153,12 @@ pub(in crate::app_ui) fn default_download_bili_quality() -> BilibiliQuality {
     BilibiliQuality::HiResFlac
 }
 
-pub(in crate::app_ui) fn default_download_custom_source_quality(
-) -> crate::custom_sources::CustomSourceQuality {
-    crate::custom_sources::CustomSourceQuality::Flac
+pub(in crate::app_ui) fn default_download_custom_source_quality() -> String {
+    "flac".to_string()
+}
+
+pub(in crate::app_ui) fn default_custom_source_quality() -> String {
+    "320k".to_string()
 }
 
 pub(in crate::app_ui) fn default_local_music_sort_mode() -> LocalMusicSortMode {
@@ -1608,11 +1611,25 @@ pub struct AppSettings {
     pub download_bili_quality: BilibiliQuality,
     #[serde(default)]
     pub download_spotify_quality: SpotifyQuality,
-    #[serde(default = "default_download_custom_source_quality")]
-    pub download_custom_source_quality: crate::custom_sources::CustomSourceQuality,
-    /// Preferred audio quality for Custom Audio Sources (`128k` / `320k` / `flac` / `flac24bit`).
+    #[serde(
+        default = "default_download_custom_source_quality",
+        deserialize_with = "crate::custom_sources::deserialize_custom_quality_key"
+    )]
+    pub download_custom_source_quality: String,
+    /// Per-platform download quality overrides for Custom Audio Sources (keyed by canonical platform
+    /// like `wy`, `tx`, `kg`, `kw`, `mg`; absent = follow `download_custom_source_quality`).
     #[serde(default)]
-    pub custom_source_quality: crate::custom_sources::CustomSourceQuality,
+    pub download_custom_source_platform_qualities: std::collections::BTreeMap<String, String>,
+    /// Preferred audio quality key for Custom Audio Sources (dynamic catalog key or custom raw ID).
+    #[serde(
+        default = "default_custom_source_quality",
+        deserialize_with = "crate::custom_sources::deserialize_custom_quality_key"
+    )]
+    pub custom_source_quality: String,
+    /// Per-platform playback quality overrides for Custom Audio Sources (keyed by canonical platform
+    /// like `wy`, `tx`, `kg`, `kw`, `mg`; absent = follow `custom_source_quality`).
+    #[serde(default)]
+    pub custom_source_platform_qualities: std::collections::BTreeMap<String, String>,
     /// Active `.amtheme.json` v2 theme pack ID (`None` when using built-in/manual 4-slot colors).
     #[serde(default)]
     pub active_theme_pack_id: Option<String>,
@@ -1972,7 +1989,9 @@ impl Default for AppSettings {
             download_bili_quality: default_download_bili_quality(),
             download_spotify_quality: SpotifyQuality::High256,
             download_custom_source_quality: default_download_custom_source_quality(),
-            custom_source_quality: crate::custom_sources::CustomSourceQuality::K320,
+            download_custom_source_platform_qualities: std::collections::BTreeMap::new(),
+            custom_source_quality: default_custom_source_quality(),
+            custom_source_platform_qualities: std::collections::BTreeMap::new(),
             active_theme_pack_id: None,
             active_theme_pack_name: None,
             custom_theme_extended_dark: crate::theme::ExtendedThemeTokens::default(),
@@ -1986,6 +2005,54 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Resolves the effective Custom Audio Source playback quality key for `platform`,
+    /// preferring any per-platform override before falling back to the unified setting.
+    pub fn effective_custom_source_playback_quality(&self, platform: &str) -> &str {
+        let canon = crate::custom_sources::canonical_platform_key(platform);
+        if let Some((_, v)) = self
+            .custom_source_platform_qualities
+            .iter()
+            .find(|(k, v)| {
+                !v.trim().is_empty()
+                    && (k.eq_ignore_ascii_case(platform.trim())
+                        || crate::custom_sources::canonical_platform_key(k)
+                            .eq_ignore_ascii_case(&canon))
+            })
+        {
+            return v.trim();
+        }
+        let unified = self.custom_source_quality.trim();
+        if unified.is_empty() {
+            "320k"
+        } else {
+            unified
+        }
+    }
+
+    /// Resolves the effective Custom Audio Source download quality key for `platform`,
+    /// preferring any per-platform override before falling back to the unified setting.
+    pub fn effective_custom_source_download_quality(&self, platform: &str) -> &str {
+        let canon = crate::custom_sources::canonical_platform_key(platform);
+        if let Some((_, v)) = self
+            .download_custom_source_platform_qualities
+            .iter()
+            .find(|(k, v)| {
+                !v.trim().is_empty()
+                    && (k.eq_ignore_ascii_case(platform.trim())
+                        || crate::custom_sources::canonical_platform_key(k)
+                            .eq_ignore_ascii_case(&canon))
+            })
+        {
+            return v.trim();
+        }
+        let unified = self.download_custom_source_quality.trim();
+        if unified.is_empty() {
+            "flac"
+        } else {
+            unified
+        }
+    }
+
     /// Projects persisted Bilibili danmaku settings into a live [`DanmakuConfig`].
     #[inline]
     pub fn to_bili_danmaku_config(&self, enabled: bool) -> crate::bili_danmaku::DanmakuConfig {

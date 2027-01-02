@@ -133,18 +133,28 @@ fn is_cargo_test_exe_path(exe: &Path) -> bool {
     if in_deps_dir {
         return true;
     }
-    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let lower = stem.to_ascii_lowercase();
-    if lower.starts_with("am_light-") || lower.starts_with("am_light_lib-") {
-        return true;
-    }
-    if lower.starts_with("am-light-") {
-        if let Some(suffix) = lower.rsplit('-').next() {
-            if suffix.len() >= 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return true;
-            }
+    if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
+        let lower = stem.to_ascii_lowercase();
+        let has_hex_hash = lower
+            .rsplit('-')
+            .next()
+            .is_some_and(|s| s.len() >= 8 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let in_cargo_build_out = exe
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|dir| dir.eq_ignore_ascii_case("out"))
+            && exe
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("build"));
+        if has_hex_hash && in_cargo_build_out {
+            return true;
+        }
+        if lower.starts_with("am_light-") || lower.starts_with("am_light_lib-") {
+            return true;
+        }
+        if lower.starts_with("am-light-") && has_hex_hash {
+            return true;
         }
     }
     false

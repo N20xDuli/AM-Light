@@ -1374,7 +1374,7 @@ pub fn inspect_and_validate_script_with_timeout(
         return Err("音源脚本内容为空".to_string());
     }
     let driver = r#"
-(function() {
+(async function() {
   const st = globalThis.__amlight_state || {};
   const exp = (globalThis.module && globalThis.module.exports) ? globalThis.module.exports : {};
   const hasLxReq = typeof (st.lxHandlers && st.lxHandlers.request) === 'function';
@@ -1395,31 +1395,98 @@ pub fn inspect_and_validate_script_with_timeout(
 
   let platforms = [];
   let qualities = [];
+  const platformQualities = {};
+  const qualityLabels = {};
+  const pushUnique = (arr, v) => {
+    const s = String(v || '').trim();
+    if (!s) return;
+    if (!arr.some((x) => x.toLowerCase() === s.toLowerCase())) arr.push(s);
+  };
+  const ingestQualityList = (plat, rawList) => {
+    if (!Array.isArray(rawList)) return;
+    const pKey = String(plat || '').trim();
+    if (pKey && !platformQualities[pKey]) platformQualities[pKey] = [];
+    for (let j = 0; j < rawList.length; j++) {
+      const entry = rawList[j];
+      let id = '';
+      if (typeof entry === 'string' || typeof entry === 'number') {
+        id = String(entry).trim();
+      } else if (entry && typeof entry === 'object') {
+        id = String(entry.id || entry.key || entry.quality || entry.type || '').trim();
+        const lbl = String(entry.label || entry.name || '').trim();
+        if (id && lbl) qualityLabels[id] = lbl;
+        const ep = String(entry.platform || '').trim();
+        if (id && ep) {
+          pushUnique(platforms, ep);
+          if (!platformQualities[ep]) platformQualities[ep] = [];
+          pushUnique(platformQualities[ep], id);
+        }
+      }
+      if (!id) continue;
+      pushUnique(qualities, id);
+      if (pKey) pushUnique(platformQualities[pKey], id);
+    }
+  };
+  const ingestQualitySource = (raw, defaultPlat) => {
+    if (!raw) return;
+    if (Array.isArray(raw)) {
+      ingestQualityList(defaultPlat, raw);
+    } else if (typeof raw === 'object') {
+      const ks = Object.keys(raw);
+      for (let i = 0; i < ks.length; i++) {
+        const pk = ks[i];
+        const v = raw[pk];
+        if (Array.isArray(v)) {
+          pushUnique(platforms, pk);
+          ingestQualityList(pk, v);
+        } else if (v && typeof v === 'object') {
+          const qs = v.qualitys || v.qualities;
+          if (Array.isArray(qs)) {
+            pushUnique(platforms, pk);
+            ingestQualityList(pk, qs);
+          }
+        }
+      }
+    }
+  };
+
   if (lxInited && lxInited.sources && typeof lxInited.sources === 'object') {
     const keys = Object.keys(lxInited.sources);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       const item = lxInited.sources[k];
       if (!item) continue;
-      platforms.push(k);
+      pushUnique(platforms, k);
       const qs = item.qualitys || item.qualities || [];
-      if (Array.isArray(qs)) {
-        for (let j = 0; j < qs.length; j++) {
-          const q = String(qs[j]);
-          if (qualities.indexOf(q) < 0) qualities.push(q);
-        }
-      }
+      ingestQualityList(k, qs);
     }
-  } else if (Array.isArray(exp.supportedQualities)) {
-    qualities = exp.supportedQualities.map(String);
-  } else if (Array.isArray(exp.qualities)) {
-    qualities = exp.qualities.map(String);
+  } else if (exp.supportedQualities != null) {
+    const defP = format === 'musicfree' ? String(exp.platform || 'musicfree') : 'custom';
+    pushUnique(platforms, defP);
+    ingestQualitySource(exp.supportedQualities, defP);
+  } else if (exp.qualities != null) {
+    const defP = format === 'musicfree' ? String(exp.platform || 'musicfree') : 'custom';
+    pushUnique(platforms, defP);
+    ingestQualitySource(exp.qualities, defP);
   } else if (format === 'musicfree') {
-    platforms = [String(exp.platform || 'musicfree')];
+    pushUnique(platforms, String(exp.platform || 'musicfree'));
     qualities = ['128k', '320k', 'flac'];
   } else if (format === 'simple') {
-    platforms = ['custom'];
+    pushUnique(platforms, 'custom');
     qualities = ['128k', '320k', 'flac'];
+  }
+
+  const catalogHook = (typeof exp.listQualities === 'function')
+    ? exp.listQualities
+    : (typeof exp.getQualities === 'function' ? exp.getQualities : null);
+  if (catalogHook) {
+    try {
+      const dyn = await catalogHook();
+      const defP = platforms[0] || (format === 'musicfree' ? String(exp.platform || 'musicfree') : 'custom');
+      ingestQualitySource(dyn, defP);
+    } catch (_e) {
+      // Dynamic catalog hook is optional; keep static metadata on hook failure.
+    }
   }
 
   const hdr = st.headerMeta || {};
@@ -1432,6 +1499,8 @@ pub fn inspect_and_validate_script_with_timeout(
     homepage: String(exp.homepage || hdr.homepage || '').trim(),
     supported_platforms: platforms,
     supported_qualities: qualities,
+    platform_qualities: platformQualities,
+    quality_labels: qualityLabels,
     has_search: hasMfSearch,
     has_media_source: hasLxReq || hasMfMedia || hasSimpleAudio,
     has_lyric: hasLyric
@@ -1489,6 +1558,42 @@ pub fn inspect_and_validate_script_with_timeout(
         supported_qualities = vec!["128k".to_string(), "320k".to_string(), "flac".to_string()];
     }
 
+    let mut platform_qualities = std::collections::BTreeMap::new();
+    if let Some(obj) = val.get("platform_qualities").and_then(JsonValue::as_object) {
+        for (plat, arr_val) in obj {
+            let p_trim = plat.trim();
+            if p_trim.is_empty() {
+                continue;
+            }
+            let qs: Vec<String> = arr_val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !qs.is_empty() {
+                platform_qualities.insert(p_trim.to_string(), qs);
+            }
+        }
+    }
+
+    let mut quality_labels = std::collections::BTreeMap::new();
+    if let Some(obj) = val.get("quality_labels").and_then(JsonValue::as_object) {
+        for (k, v) in obj {
+            if let Some(lbl) = v.as_str() {
+                let kt = k.trim();
+                let lt = lbl.trim();
+                if !kt.is_empty() && !lt.is_empty() {
+                    quality_labels.insert(kt.to_string(), lt.to_string());
+                }
+            }
+        }
+    }
+
     Ok(CustomSourceMeta {
         name,
         description: str_field("description"),
@@ -1498,6 +1603,8 @@ pub fn inspect_and_validate_script_with_timeout(
         format,
         supported_platforms: str_vec("supported_platforms"),
         supported_qualities,
+        platform_qualities,
+        quality_labels,
         has_search: val
             .get("has_search")
             .and_then(JsonValue::as_bool)
@@ -1592,40 +1699,55 @@ pub fn search_tracks(
     serde_json::from_value(items_val).map_err(|e| format!("解析搜索结果失败: {e}"))
 }
 
-fn map_quality_for_musicfree(quality: &str) -> &'static str {
-    match quality.trim().to_ascii_lowercase().as_str() {
-        "128k" | "low" => "low",
-        "320k" | "standard" => "standard",
-        "flac" | "high" | "sq" => "high",
-        "flac24bit" | "hires" | "super" | "hr" => "super",
-        _ => "standard",
+fn map_quality_for_musicfree(quality: &str, supported: &[String]) -> String {
+    let trimmed = quality.trim();
+    if trimmed.is_empty() {
+        return "standard".to_string();
+    }
+    if let Some(ex) = supported.iter().find(|s| s.trim().eq_ignore_ascii_case(trimmed)) {
+        return ex.trim().to_string();
+    }
+    let Some(rank) = super::custom_quality_rank(trimmed) else {
+        // Unknown/custom raw key: pass verbatim so custom MusicFree extensions work untouched.
+        return trimmed.to_string();
+    };
+    if rank <= 200 {
+        "low".to_string()
+    } else if rank <= 400 {
+        "standard".to_string()
+    } else if rank <= 600 {
+        "high".to_string()
+    } else {
+        "super".to_string()
     }
 }
 
-fn map_quality_for_lx(quality: &str) -> &'static str {
-    match quality.trim().to_ascii_lowercase().as_str() {
-        "128k" | "low" => "128k",
-        "320k" | "standard" => "320k",
-        "flac" | "high" | "sq" => "flac",
-        "flac24bit" | "hires" | "super" | "hr" => "flac24bit",
-        _ => "320k",
+fn map_quality_for_lx(quality: &str) -> String {
+    let trimmed = quality.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" => "320k".to_string(),
+        "low" => "128k".to_string(),
+        "standard" => "320k".to_string(),
+        "high" => "flac".to_string(),
+        "super" => "flac24bit".to_string(),
+        // Pass standard, extended (`master`, `jymaster`, `atmos`, `atmos_plus`, `sky`,
+        // `jyeffect`, `viper_*`), and arbitrary custom quality keys strictly verbatim!
+        _ => trimmed.to_string(),
     }
 }
 
 fn infer_format_hint_from_url_or_quality(url: &str, quality: &str) -> String {
     let low = url.to_ascii_lowercase();
     let path_part = low.split('?').next().unwrap_or(&low);
-    for ext in ["flac", "mp3", "m4a", "aac", "ogg", "opus", "wav"] {
+    for ext in [
+        "flac", "alac", "mp3", "m4a", "aac", "ogg", "opus", "wav", "ec3", "ac3", "mflac", "mgg",
+        "qmc0", "qmc3", "qmcflac", "kgm", "kgma", "vpr", "ncm",
+    ] {
         if path_part.ends_with(&format!(".{ext}")) {
             return ext.to_string();
         }
     }
-    let q_low = quality.to_ascii_lowercase();
-    if q_low.contains("flac") || q_low.contains("super") || q_low.contains("hires") {
-        "flac".to_string()
-    } else {
-        "mp3".to_string()
-    }
+    super::custom_quality_format_hint(quality).to_string()
 }
 
 /// Resolves a playable/downloadable audio URL + optional headers for `track` through the JS source.
@@ -1636,7 +1758,7 @@ pub fn resolve_audio_url(
     quality: &str,
 ) -> Result<ResolvedCustomAudio, String> {
     let lx_q = map_quality_for_lx(quality);
-    let mf_q = map_quality_for_musicfree(quality);
+    let mf_q = map_quality_for_musicfree(quality, &track.qualities);
     let raw_item: JsonValue = serde_json::from_str(&track.raw_json).unwrap_or_else(|_| {
         serde_json::json!({
             "id": track.id,
@@ -1756,7 +1878,7 @@ pub fn resolve_audio_url(
         .get("quality")
         .and_then(JsonValue::as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(lx_q)
+        .unwrap_or(lx_q.as_str())
         .to_string();
 
     let mut format_hint = val
