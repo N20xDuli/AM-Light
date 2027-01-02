@@ -569,6 +569,9 @@ impl D2DRenderer {
                     style: crate::liquid_glass_gpu::LiquidGlassStyle::Clear,
                     refraction_strength: refr,
                     dispersion_strength: disp,
+                    opacity: self.glass_tuning.opacity,
+                    blur_strength: self.glass_tuning.blur_strength,
+                    scatter_enabled: self.glass_tuning.scatter_enabled,
                     user_tint: None,
                 },
                 light_mode: self.light_mode,
@@ -1221,7 +1224,6 @@ impl D2DRenderer {
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, 1.0) {
                     if !is_prominent {
-                        self.draw_lgd_directional_bezel(r, rad, 1.0, true);
                         self.record_live_glass_rect(r);
                     }
                     return;
@@ -3893,10 +3895,11 @@ impl D2DRenderer {
         }
 
         let s = self.dpi_scale.max(1.0);
-        let rx_px = params.rect_px.x;
-        let ry_px = params.rect_px.y;
+        let mut rx_px = params.rect_px.x;
+        let mut ry_px = params.rect_px.y;
         let rw_px = params.rect_px.w;
         let rh_px = params.rect_px.h;
+        let mut local_xf_shift_px = (0.0f32, 0.0f32);
 
         // 1. Solid top-bar fast path (zero snapshot copy, zero mip pyramid blur, zero texture reads!)
         let slot: GlassBackdropSlot = if self.glass_snapshot_active
@@ -3962,14 +3965,38 @@ impl D2DRenderer {
         };
 
         // 2. Local capture fallback for popovers / context menus / floating sidebar / modals
-        if slot == GlassBackdropSlot::LocalRegion {
+        //    (reuses the pre-captured `LocalRegion` pyramid with 0 flushes when `glass_local_shared_ready` is true).
+        if slot == GlassBackdropSlot::LocalRegion && !self.glass_local_shared_ready {
             if !allow_local_capture {
                 return false;
             }
             let Some(active_tgt) = self.active_draw_target().cloned() else {
                 return false;
             };
-            let pad_px = (28.0 * s).ceil();
+            // Account for pure D2D parent translations (e.g. embedded Settings overlay) so
+            // `CopySubresourceRegion` reads the actual screen pixels behind this surface!
+            let mut active_xf = Matrix3x2::identity();
+            unsafe {
+                self.dc.GetTransform(&mut active_xf);
+            }
+            if (active_xf.M11 - 1.0).abs() < 1e-4
+                && (active_xf.M22 - 1.0).abs() < 1e-4
+                && active_xf.M12.abs() < 1e-4
+                && active_xf.M21.abs() < 1e-4
+                && (active_xf.M31.abs() > 0.01 || active_xf.M32.abs() > 0.01)
+            {
+                let tx = active_xf.M31 * s;
+                let ty = active_xf.M32 * s;
+                local_xf_shift_px = (tx, ty);
+                rx_px += tx;
+                ry_px += ty;
+                params.rect_px.x += tx;
+                params.rect_px.y += ty;
+                params.caustic_px.0 += tx;
+                params.caustic_px.1 += ty;
+            }
+            let use_blossom = !params.frosted_only && !params.is_prominent_light;
+            let pad_px = (if use_blossom { 40.0 } else { 28.0 } * s).ceil();
             let px_l = ((rx_px - pad_px).floor() as i32).clamp(0, self.width_px as i32 - 1) as u32;
             let px_t = ((ry_px - pad_px).floor() as i32).clamp(0, self.height_px as i32 - 1) as u32;
             let px_r =
@@ -4007,9 +4034,13 @@ impl D2DRenderer {
         }
 
         // 3. Render HLSL Liquid Glass into a disjoint tile of the shared DXGI/D2D atlas
+        let use_blossom = !params.frosted_only && !params.is_prominent_light;
         let tile = {
             let cur_seq = self.dc_flush_seq.get();
             let first = match self.liquid_glass_gpu.as_mut() {
+                Some(gpu) if use_blossom => {
+                    gpu.render_blossom_surface(&self.dc, slot, &params, cur_seq)
+                }
                 Some(gpu) => gpu.render_surface(&self.dc, slot, &params, cur_seq),
                 None => return false,
             };
@@ -4019,10 +4050,17 @@ impl D2DRenderer {
                     self.flush_dc();
                     let next_seq = self.dc_flush_seq.get();
                     match self.liquid_glass_gpu.as_mut() {
-                        Some(gpu) => match gpu.render_surface(&self.dc, slot, &params, next_seq) {
-                            Ok(t) => t,
-                            Err(_) => return false,
-                        },
+                        Some(gpu) => {
+                            let res = if use_blossom {
+                                gpu.render_blossom_surface(&self.dc, slot, &params, next_seq)
+                            } else {
+                                gpu.render_surface(&self.dc, slot, &params, next_seq)
+                            };
+                            match res {
+                                Ok(t) => t,
+                                Err(_) => return false,
+                            }
+                        }
                         None => return false,
                     }
                 }
@@ -4052,7 +4090,12 @@ impl D2DRenderer {
             };
             self.dc.SetDpi(96.0, 96.0);
             self.dc.SetTransform(&xf_px);
-            let dst_rc = to_d2d_rect(tile.dst_px);
+            let dst_rc = to_d2d_rect(RectF::new(
+                tile.dst_px.x - local_xf_shift_px.0,
+                tile.dst_px.y - local_xf_shift_px.1,
+                tile.dst_px.w,
+                tile.dst_px.h,
+            ));
             let src_rc = to_d2d_rect(tile.src_px);
             self.dc.DrawBitmap(
                 &atlas_bmp,
@@ -4198,6 +4241,144 @@ impl D2DRenderer {
         self.pop_clip();
     }
 
+    /// Renders the 1:1 `LyricsBlossom.exe` `CASDFGlass` Regular v2 popover + smooth-union droplet
+    /// via the dedicated 9-level sRGB mip pyramid and `TileAtlas`. Returns `false` if Liquid Glass
+    /// is disabled or the GPU backend is unavailable.
+    pub fn draw_blossom_menu_glass(
+        &mut self,
+        snap: &BlossomMenuSnapshot,
+        opacity_mul: f32,
+        shadow_scale: f32,
+        reduce_transparency: bool,
+    ) -> bool {
+        if self.resolve_surface_style(reduce_transparency) != UiSurfaceStyle::LiquidGlass
+            || self.liquid_glass_gpu.is_none()
+            || self.in_lyrics_transition_sheet
+            || self.width_px < 4
+            || self.height_px < 4
+            || !snap.is_active()
+            || (snap.platter.w <= 1.0 && snap.aux.size <= 1.0)
+        {
+            return false;
+        }
+        let s = self.dpi_scale.max(1.0);
+        let min_dim_raw = snap.platter.w.min(snap.platter.h).max(0.0);
+        let size_u = ((min_dim_raw - 64.0) / 96.0).clamp(0.0, 1.0);
+        let shadow_rad = 40.0 * size_u + 8.0;
+        let cap_pad_dip = (2.0 * shadow_rad + 32.0).ceil();
+        let Some((cap_xf, cap_yf, cap_w, cap_h)) = LiquidGlassGpu::compute_blossom_tile_rect_px(
+            snap,
+            s,
+            cap_pad_dip,
+            self.width_px,
+            self.height_px,
+        ) else {
+            return false;
+        };
+        let Some(active_tgt) = self.active_draw_target().cloned() else {
+            return false;
+        };
+        let cap_x = (cap_xf as u32).min(self.width_px.saturating_sub(2));
+        let cap_y = (cap_yf as u32).min(self.height_px.saturating_sub(2));
+        let cap_w = cap_w.min(self.width_px.saturating_sub(cap_x));
+        let cap_h = cap_h.min(self.height_px.saturating_sub(cap_y));
+        if cap_w < 2 || cap_h < 2 {
+            return false;
+        }
+
+        self.flush_dc();
+        self.glass_local_fallback_pending_flush.set(false);
+        self.bump_stat(|st| st.glass_snapshot_flushes += 1);
+
+        let ok = if let Some(ref mut gpu) = self.liquid_glass_gpu {
+            gpu.set_dpi_scale(s);
+            gpu.capture_blossom_pyramid(&active_tgt, cap_x, cap_y, cap_w, cap_h)
+        } else {
+            false
+        };
+        if !ok {
+            return false;
+        }
+        self.bump_stat(|st| st.glass_snapshot_blurs += 1);
+
+        let params = BlossomMenuGlassParams {
+            snap: *snap,
+            dpr: s,
+            opacity_mul: opacity_mul.clamp(0.0, 1.0),
+            shadow_scale: shadow_scale.clamp(0.0, 1.5),
+            light_mode: self.light_mode,
+            tuning: self.liquid_glass_tuning(),
+            window_w_px: self.width_px,
+            window_h_px: self.height_px,
+        };
+        let tile = {
+            let cur_seq = self.dc_flush_seq.get();
+            let first = match self.liquid_glass_gpu.as_mut() {
+                Some(gpu) => gpu.render_blossom_menu_glass(&self.dc, &params, cur_seq),
+                None => return false,
+            };
+            match first {
+                Ok(t) => t,
+                Err(GlassRenderError::AtlasFull) => {
+                    self.flush_dc();
+                    let next_seq = self.dc_flush_seq.get();
+                    match self.liquid_glass_gpu.as_mut() {
+                        Some(gpu) => match gpu.render_blossom_menu_glass(&self.dc, &params, next_seq) {
+                            Ok(t) => t,
+                            Err(_) => return false,
+                        },
+                        None => return false,
+                    }
+                }
+                Err(GlassRenderError::Unavailable) => return false,
+            }
+        };
+        self.composite_gpu_atlas_tile(tile, 1.0)
+    }
+
+    pub(in crate::d2d_renderer) fn composite_gpu_atlas_tile(
+        &self,
+        tile: crate::liquid_glass_gpu::RenderedGlassTile,
+        composite_opacity: f32,
+    ) -> bool {
+        let Some(atlas_bmp) = self
+            .liquid_glass_gpu
+            .as_ref()
+            .and_then(|g| g.atlas_bitmap().cloned())
+        else {
+            return false;
+        };
+        let s = self.dpi_scale.max(1.0);
+        unsafe {
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let xf_px = Matrix3x2 {
+                M11: saved_xf.M11,
+                M12: saved_xf.M12,
+                M21: saved_xf.M21,
+                M22: saved_xf.M22,
+                M31: saved_xf.M31 * s,
+                M32: saved_xf.M32 * s,
+            };
+            self.dc.SetDpi(96.0, 96.0);
+            self.dc.SetTransform(&xf_px);
+            let dst_rc = to_d2d_rect(tile.dst_px);
+            let src_rc = to_d2d_rect(tile.src_px);
+            self.dc.DrawBitmap(
+                &atlas_bmp,
+                Some(&dst_rc),
+                composite_opacity.clamp(0.0, 1.0),
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&src_rc),
+                None,
+            );
+            let main_dpi = 96.0 * s;
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&saved_xf);
+        }
+        true
+    }
+
     /// Draws a LiquidGlassDeliverable-styled floating popover capsule using the unified Liquid Glass pipeline.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_glass_more_popover(
@@ -4218,6 +4399,13 @@ impl D2DRenderer {
             return;
         }
         let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+        let style = self.resolve_surface_style(reduce_transparency);
+        if style == UiSurfaceStyle::LiquidGlass {
+            let snap = BlossomMenuSnapshot::settled(rect, rad);
+            if self.draw_blossom_menu_glass(&snap, op, shadow_scale, reduce_transparency) {
+                return;
+            }
+        }
         let fill_tint = if self.light_mode {
             Color::rgba(246, 247, 252, 0.72)
         } else {
@@ -4228,7 +4416,6 @@ impl D2DRenderer {
         } else {
             Color::rgba(255, 255, 255, 0.22)
         };
-        let style = self.resolve_surface_style(reduce_transparency);
         self.draw_glass_panel(
             rect,
             rad,
@@ -4558,7 +4745,6 @@ impl D2DRenderer {
                 menu,
             };
             if self.try_draw_gpu_liquid_glass_surface(params, fade_op) {
-                self.draw_lgd_directional_bezel(rect, rad, fade_op, false);
                 self.record_live_glass_rect(rect);
                 return;
             }

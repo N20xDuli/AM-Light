@@ -28,6 +28,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     AppearancePlayerBarToggleGlow = 215,
     AppearanceUseStarLikeIcon = 216,
     AppearanceTaskbarAlbumArtPreview = 217,
+    AppearanceLiquidGlassScatter = 218,
     AppearanceSearchBarGlass = 208,
     AppearanceSearchBarRecessed = 209,
     AppearanceLiquidGlassButtonHover = 210,
@@ -183,6 +184,16 @@ fn slider_default(action: &UiAction) -> Option<f32> {
             UiAction::ScrubAnimationSpeed(_) => span(d.animation_speed, 0.5, 2.0),
             UiAction::ScrubLiquidGlassRefraction(_) => span(d.liquid_glass_refraction, 0.0, 1.8),
             UiAction::ScrubLiquidGlassDispersion(_) => span(d.liquid_glass_dispersion, 0.0, 2.0),
+            UiAction::ScrubLiquidGlassOpacity(_) => span(
+                d.liquid_glass_opacity,
+                crate::liquid_glass_gpu::MIN_LIQUID_GLASS_OPACITY,
+                crate::liquid_glass_gpu::MAX_LIQUID_GLASS_OPACITY,
+            ),
+            UiAction::ScrubLiquidGlassBlur(_) => span(
+                d.liquid_glass_blur,
+                crate::liquid_glass_gpu::MIN_LIQUID_GLASS_BLUR,
+                crate::liquid_glass_gpu::MAX_LIQUID_GLASS_BLUR,
+            ),
             UiAction::ScrubFrostedGlassOpacity(_) => span(
                 d.frosted_glass_opacity,
                 d2d_renderer::MIN_FROSTED_GLASS_OPACITY,

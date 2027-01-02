@@ -297,6 +297,25 @@ impl AppUi {
             surface.pointer = (-9999.0, -9999.0);
             surface.pressed = false;
         }
+        // Pre-bake the scrollable Apple Park preview strictly at clip/layer depth == 0
+        // (before `push_opacity_layer` / `push_rounded_clip` / `panel` translation!).
+        r.set_light_mode(Theme::is_light());
+        r.set_surface_style(self.surface_style());
+        r.set_liquid_glass_tuning(self.liquid_glass_tuning());
+        r.set_visual_render_tier(self.settings.visual_render_tier);
+        r.set_glass_shadow_enabled(self.settings.liquid_glass_shadow_enabled);
+        r.set_glass_button_hover_enabled(self.settings.liquid_glass_button_hover_enabled);
+        let overlay_searching = !surface.query.trim().is_empty();
+        if !overlay_searching
+            && self.settings_nav.active_detail == Some(Detail::Material)
+            && self.surface_style() == UiSurfaceStyle::LiquidGlass
+        {
+            let sb_w = (base_panel.w * 0.24).clamp(184., 234.);
+            let cw = (base_panel.w - sb_w - 48.).min(700.);
+            self.prebake_apple_park_preview_if_needed(r, cw, surface.pointer, dt);
+        } else {
+            r.release_apple_park_preview_rt();
+        }
         let pushed_fade = ease < 0.995 && r.push_opacity_layer(panel.inset(-2.0, -2.0), ease);
         let pushed_clip = r.push_rounded_clip(panel, 18.0);
         let prev_output_anchor = self.output_device_popover_anchor;
@@ -594,6 +613,8 @@ fn is_stepper(action: &UiAction) -> bool {
     matches!(
         action,
         UiAction::SetAnimationSpeed(_)
+            | UiAction::SetLiquidGlassOpacity(_)
+            | UiAction::SetLiquidGlassBlur(_)
             | UiAction::SetFrostedGlassOpacity(_)
             | UiAction::SetFrostedGlassResolution(_)
             | UiAction::SetLyricsFontScale(_)
@@ -844,6 +865,16 @@ impl SettingsSurface {
     #[cfg(test)]
     pub(in crate::app_ui) fn select_detail_for_test(&mut self, ui: &mut AppUi, page: Detail) {
         self.select(ui, page.parent(), Some(page), None);
+    }
+    #[cfg(test)]
+    pub(in crate::app_ui) fn scroll_target_for_test(&self) -> f32 {
+        self.scroll_target
+    }
+    #[cfg(test)]
+    pub(in crate::app_ui) fn set_scroll_for_test(&mut self, y: f32) {
+        self.scroll = y;
+        self.scroll_target = y;
+        self.scroll_vel = 0.0;
     }
     fn select(
         &mut self,
@@ -1137,6 +1168,28 @@ impl SettingsSurface {
             // Over the player, `on_wheel` has seen the message already.
             if self.detached {
                 ui.wheel.note(delta, Instant::now());
+            }
+            if self.query.trim().is_empty()
+                && ui.apple_park_preview_max_scroll_y > 1.0
+                && ui.apple_park_preview_rect.w > 0.0
+                && ui
+                    .apple_park_preview_rect
+                    .contains(self.pointer.0, self.pointer.1)
+            {
+                let step = ui.wheel.travel(delta, 360., 1.0);
+                let cur = ui.apple_park_preview_scroll_target_y;
+                let next = (cur - step).clamp(0., ui.apple_park_preview_max_scroll_y);
+                if (next - cur).abs() > 0.01 {
+                    ui.apple_park_preview_scroll_target_y = next;
+                    if ui.settings.reduce_motion {
+                        ui.apple_park_preview_scroll_y = next;
+                        ui.apple_park_preview_scroll_vel_y = 0.;
+                    } else if !self.animating {
+                        self.last_frame_at = Some(Instant::now());
+                    }
+                    self.animating = true;
+                    return;
+                }
             }
             let step = ui.wheel.travel(delta, 560., 108. / 84.);
             self.scroll_target = (self.scroll_target - step).clamp(0., self.max_scroll);
@@ -1451,6 +1504,23 @@ impl SettingsSurface {
         } else {
             r.begin_draw(bg);
         }
+        // Pre-bake the scrollable Apple Park preview RT strictly at clip/layer depth == 0.
+        r.set_light_mode(Theme::is_light());
+        r.set_surface_style(ui.surface_style());
+        r.set_liquid_glass_tuning(ui.liquid_glass_tuning());
+        r.set_visual_render_tier(ui.settings.visual_render_tier);
+        r.set_glass_shadow_enabled(ui.settings.liquid_glass_shadow_enabled);
+        r.set_glass_button_hover_enabled(ui.settings.liquid_glass_button_hover_enabled);
+        if self.query.trim().is_empty()
+            && ui.settings_nav.active_detail == Some(Detail::Material)
+            && ui.surface_style() == UiSurfaceStyle::LiquidGlass
+        {
+            let sb_w = (w * 0.24).clamp(184., 234.);
+            let cw = (w - sb_w - 48.).min(700.);
+            ui.prebake_apple_park_preview_if_needed(r, cw, ui.mouse_pos, dt);
+        } else {
+            r.release_apple_park_preview_rt();
+        }
         let pushed_open_fade = use_premul_fade && r.push_opacity_layer(frame, open_alpha);
         if use_premul_fade {
             r.fill_rect(frame, bg);
@@ -1509,6 +1579,8 @@ impl SettingsSurface {
         r.set_surface_style(ui.surface_style());
         r.set_frosted_glass_opacity(ui.settings.frosted_glass_opacity);
         r.set_frosted_glass_resolution(ui.settings.frosted_glass_resolution);
+        r.set_liquid_glass_tuning(ui.liquid_glass_tuning());
+        r.set_visual_render_tier(ui.settings.visual_render_tier);
         r.set_glass_shadow_enabled(ui.settings.liquid_glass_shadow_enabled);
         r.set_glass_button_hover_enabled(ui.settings.liquid_glass_button_hover_enabled);
 
@@ -1536,6 +1608,7 @@ impl SettingsSurface {
         self.links.clear();
         self.body_h = body.h;
         ui.hit_regions.clear();
+        ui.apple_park_preview_rect = RectF::default();
         ui.settings_controls.drawn.clear();
         self.animating = false;
         let old_settling = ui.has_settling_toggle;
@@ -1693,8 +1766,16 @@ impl SettingsSurface {
         });
         clip_rect_below_top(&mut ui.custom_source_ui.url_box_rect, top);
         clip_rect_below_top(&mut ui.token_box_rect, top);
+        clip_rect_below_top(&mut ui.apple_park_preview_rect, top);
         for rect in &mut ui.nas_editor.field_rects {
             clip_rect_below_top(rect, top);
+        }
+        if scroll_is_moving(
+            ui.apple_park_preview_scroll_y,
+            ui.apple_park_preview_scroll_vel_y,
+            ui.apple_park_preview_scroll_target_y,
+        ) {
+            self.animating = true;
         }
         if let Some(back) = &back {
             let right =

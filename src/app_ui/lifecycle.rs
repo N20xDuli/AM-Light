@@ -447,6 +447,11 @@ impl AppUi {
             settings_overlay_vel: 0.0,
             settings_overlay_rect: RectF::default(),
             settings_overlay_surface: Some(Box::new(SettingsSurface::default())),
+            apple_park_preview_rect: RectF::default(),
+            apple_park_preview_scroll_y: 0.0,
+            apple_park_preview_scroll_target_y: 0.0,
+            apple_park_preview_scroll_vel_y: 0.0,
+            apple_park_preview_max_scroll_y: 0.0,
             cache_overview: CacheOverviewSnapshot::default(),
             cache_scan_in_flight: false,
             supporters: SupportersState {
@@ -872,6 +877,7 @@ impl AppUi {
             output_device_popover_anim_t: 0.0,
             context_menu_anim_t: 0.0,
             menu_turns: MenuTurns::default(),
+            blossom_menus: BlossomMenus::default(),
             lt_modal_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
             transfer_modal_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
             update_modal_open_spring: lyrics::Spring1D::paced(0.0, pace::DIALOG_IN),
@@ -3520,6 +3526,9 @@ impl AppUi {
         self.settings.liquid_glass_style.as_u8().hash(&mut h);
         (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut h);
         (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut h);
+        (self.settings.liquid_glass_opacity * 100.0).round().to_bits().hash(&mut h);
+        (self.settings.liquid_glass_blur * 100.0).round().to_bits().hash(&mut h);
+        self.settings.liquid_glass_scatter.hash(&mut h);
         self.settings.custom_accent_rgb.hash(&mut h);
         self.settings.custom_theme_dark.hash(&mut h);
         self.settings.custom_theme_light.hash(&mut h);
@@ -3990,6 +3999,9 @@ impl AppUi {
                 self.settings.liquid_glass_style.as_u8().hash(&mut ch);
                 (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut ch);
                 (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut ch);
+                (self.settings.liquid_glass_opacity * 100.0).round().to_bits().hash(&mut ch);
+                (self.settings.liquid_glass_blur * 100.0).round().to_bits().hash(&mut ch);
+                self.settings.liquid_glass_scatter.hash(&mut ch);
                 self.settings.custom_accent_rgb.hash(&mut ch);
                 self.settings.custom_theme_dark.hash(&mut ch);
                 self.settings.bili_video_hw_accel.hash(&mut ch);
@@ -4530,6 +4542,9 @@ impl AppUi {
         if !rm && self.menu_turns.is_blending() {
             return true;
         }
+        if !rm && !self.glass_off() && self.blossom_menus.any_animating() {
+            return true;
+        }
         let want_out_pop = self.output_device_popover_visible_in_main();
         // A menu rests at exactly 0 or 1.
         let menu_moves = !rm
@@ -4817,6 +4832,71 @@ impl AppUi {
         MenuContent::Moving { layer }
     }
 
+    /// Unified Liquid Glass popover entry point:
+    /// - In Liquid Glass mode, drives the 16-spring `BlossomMenuSlot` + D3D11 `CASDFGlass`
+    ///   smooth-union shader + zero-copy `shader_02.sksl` foreground lensing.
+    /// - In FrostedGlass/Solid mode (or if GPU rendering is unavailable), preserves the existing
+    ///   `compute_turned_menu_pose` + `draw_liquid_glass_more_popover` + `begin_liquid_glass_more_content` path.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app_ui) fn begin_unified_menu_popover(
+        &mut self,
+        r: &mut D2DRenderer,
+        id: BlossomMenuId,
+        want_open: bool,
+        target: RectF,
+        anchor: RectF,
+        target_radius: f32,
+        open_t: f32,
+        is_closing: bool,
+        turn: motion::MenuTurn,
+        anchor_icon: Option<(SfIcon, Color)>,
+    ) -> Option<(MenuContent, bool)> {
+        if !self.glass_off() {
+            let reduce_motion = self.settings.reduce_motion;
+            let snap = {
+                let slot = self.blossom_menus.slot_mut(id);
+                let instant_settled =
+                    reduce_motion || (!slot.was_open_at_draw() && want_open && open_t >= 0.999);
+                slot.sync_draw(want_open, instant_settled, anchor, target, target_radius)
+            };
+            if !snap.is_active() {
+                return None;
+            }
+            let drawn = r.draw_blossom_menu_glass(&snap, 1.0, 1.0, false);
+            if drawn {
+                if snap.is_open && snap.settled_open {
+                    return Some((MenuContent::Settled, true));
+                }
+                if let Some(guard) = r.begin_blossom_menu_content(target, &snap) {
+                    return Some((MenuContent::Blossom { guard, anchor_icon }, false));
+                }
+                let pose = compute_turned_menu_pose(
+                    target,
+                    anchor,
+                    target_radius,
+                    open_t,
+                    is_closing,
+                    &turn,
+                );
+                return Some((self.begin_liquid_glass_more_content(r, target, &pose), false));
+            }
+        }
+        let pose =
+            compute_turned_menu_pose(target, anchor, target_radius, open_t, is_closing, &turn);
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
+            self.glass_off(),
+        );
+        if pose.alpha <= 0.015 {
+            return None;
+        }
+        Some((self.begin_liquid_glass_more_content(r, target, &pose), pose.is_settled))
+    }
+
     pub(in crate::app_ui) fn end_popover_morph_content(r: &mut D2DRenderer, content: MenuContent) {
         match content {
             MenuContent::Settled => {}
@@ -4828,6 +4908,9 @@ impl AppUi {
             }
             MenuContent::Soft { rect, radius, blur, alpha } => {
                 r.end_soft_content(rect, radius, blur, alpha);
+            }
+            MenuContent::Blossom { guard, anchor_icon } => {
+                r.end_blossom_menu_content(guard, anchor_icon);
             }
         }
     }
@@ -5773,6 +5856,11 @@ impl AppUi {
         }
         if self.route == PageRoute::Settings
             && (self.settings_nav.is_animating()
+                || scroll_is_moving(
+                    self.apple_park_preview_scroll_y,
+                    self.apple_park_preview_scroll_vel_y,
+                    self.apple_park_preview_scroll_target_y,
+                )
                 || (self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Plugins)
                     && self.plugins_ui.has_settling_anims()))
         {
@@ -6130,6 +6218,11 @@ impl AppUi {
         }
         if self.route == PageRoute::Settings
             && (self.settings_nav.is_animating()
+                || scroll_is_moving(
+                    self.apple_park_preview_scroll_y,
+                    self.apple_park_preview_scroll_vel_y,
+                    self.apple_park_preview_scroll_target_y,
+                )
                 || (self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Plugins)
                     && self.plugins_ui.has_settling_anims()))
         {

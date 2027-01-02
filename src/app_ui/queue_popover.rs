@@ -155,7 +155,9 @@ impl AppUi {
         } else {
             self.queue_popover_anim_t
         };
-        if open_t <= 0.012 {
+        if open_t <= 0.012
+            && (self.glass_off() || (is_closing && !self.blossom_menus.queue.is_active()))
+        {
             return;
         }
         let q = self.active_queue_tracks_cached();
@@ -184,60 +186,62 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
         };
-        let pose = compute_turned_menu_pose(
+        let Some((morph_guard, settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::Queue,
+            !is_closing,
             pop,
             anchor,
             r.menu_radius(26.0),
             open_t,
             is_closing,
-            &self.menu_turns.queue,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.menu_turns.queue,
+            None,
+        ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
             }
             return;
-        }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
-        self.draw_queue_header(r, pop, &q);
-        if q.is_empty() {
-            self.queue_max_scroll_y = 0.0;
-            self.queue_scroll_y = 0.0;
-            self.queue_scroll_target_y = 0.0;
-            self.queue_scroll_vel_y = 0.0;
-            let cy = pop.center_y();
-            r.draw_icon(
-                SfIcon::QueueList,
-                RectF::new(pop.center_x() - 16.0, cy - 42.0, 32.0, 32.0),
-                Theme::text_muted(),
-            );
-            for (text, y, size, weight, color) in [
-                ("待播清单为空", cy, 14.0, 600, Theme::text_primary()),
-                ("播放的歌曲会显示在这里", cy + 22.0, 12.0, 400, Theme::text_secondary()),
-            ] {
-                r.draw_text(
-                    text,
-                    RectF::new(pop.x + 20.0, y, pop.w - 40.0, 20.0),
-                    size,
-                    weight,
-                    color,
-                    TextAlign::Center,
-                    true,
-                    false,
+        };
+        if !morph_guard.skip_items() {
+            self.draw_queue_header(r, pop, &q);
+            if q.is_empty() {
+                self.queue_max_scroll_y = 0.0;
+                self.queue_scroll_y = 0.0;
+                self.queue_scroll_target_y = 0.0;
+                self.queue_scroll_vel_y = 0.0;
+                let cy = pop.center_y();
+                r.draw_icon(
+                    SfIcon::QueueList,
+                    RectF::new(pop.center_x() - 16.0, cy - 42.0, 32.0, 32.0),
+                    Theme::text_muted(),
                 );
+                for (text, y, size, weight, color) in [
+                    ("待播清单为空", cy, 14.0, 600, Theme::text_primary()),
+                    ("播放的歌曲会显示在这里", cy + 22.0, 12.0, 400, Theme::text_secondary()),
+                ] {
+                    r.draw_text(
+                        text,
+                        RectF::new(pop.x + 20.0, y, pop.w - 40.0, 20.0),
+                        size,
+                        weight,
+                        color,
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                }
+            } else {
+                self.draw_queue_rows(r, pop, &q);
             }
-        } else {
-            self.draw_queue_rows(r, pop, &q);
         }
         Self::end_popover_morph_content(r, morph_guard);
+        if !is_closing && !settled_open {
+            self.hit_regions.push(HitRegion {
+                rect: normalize_anchor_32(anchor, pop),
+                action: UiAction::ToggleQueuePopover,
+            });
+        }
         if is_closing {
             self.hit_regions.truncate(hit_mark);
         }

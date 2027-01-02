@@ -161,15 +161,7 @@ impl AppUi {
             UiSurfaceStyle::FrostedGlass => 1.0,
             UiSurfaceStyle::Solid => 0.0,
         });
-        r.set_liquid_glass_tuning(LiquidGlassTuning {
-            style: self.settings.liquid_glass_style,
-            refraction_strength: self.settings.liquid_glass_refraction,
-            dispersion_strength: self.settings.liquid_glass_dispersion,
-            user_tint: self.settings.liquid_glass_tint_rgb.map(|rgb| GlassUserTint {
-                rgb,
-                alpha: self.settings.liquid_glass_tint_alpha,
-            }),
-        });
+        r.set_liquid_glass_tuning(self.liquid_glass_tuning());
         self.last_glass_refraction_blend = r.glass_refraction_blend();
         r.set_glass_shadow_enabled(self.settings.liquid_glass_shadow_enabled);
         r.set_glass_button_hover_enabled(self.settings.liquid_glass_button_hover_enabled);
@@ -522,10 +514,22 @@ impl AppUi {
         let rm = self.settings.reduce_motion;
         self.maybe_poll_netease_unread_counts();
         self.menu_turns.set_plain(self.glass_off());
+        let mut ctx_cm_target: Option<(bool, bool)> = None;
         if let Some(ref cm) = self.context_menu {
             self.closing_context_menu = Some(cm.clone());
+            ctx_cm_target = Some((
+                cm.from_lyrics && matches!(cm.target, ContextMenuTarget::NowPlaying),
+                cm.from_lyrics && matches!(cm.target, ContextMenuTarget::LyricsTranslate),
+            ));
+        } else if let Some(ref cm) = self.closing_context_menu {
+            ctx_cm_target = Some((
+                cm.from_lyrics && matches!(cm.target, ContextMenuTarget::NowPlaying),
+                cm.from_lyrics && matches!(cm.target, ContextMenuTarget::LyricsTranslate),
+            ));
         }
+        let plain_menus = self.glass_off();
         let ctx_open = self.context_menu.is_some();
+        self.blossom_menus.context.step_tick(ctx_open, anim_dt, rm, plain_menus);
         Self::step_menu_clock(
             &mut self.menu_turns.context,
             &mut self.context_menu_anim_t,
@@ -540,17 +544,29 @@ impl AppUi {
             anim_dt,
             rm,
         );
-        if !ctx_spring_alive && self.context_menu_anim_t <= 0.006 {
+        let ctx_blossom_active = !plain_menus && self.blossom_menus.context.is_active();
+        if !ctx_spring_alive && self.context_menu_anim_t <= 0.006 && !ctx_blossom_active {
             self.closing_context_menu = None;
             // The menu of the sources uses the same highlight.
             if !self.show_sidebar_footer_popover {
                 self.menu_nav.hot = None;
             }
         }
+        let ctx_owns_icon = !plain_menus && (ctx_open || ctx_blossom_active);
+        let hide_dots = if ctx_owns_icon {
+            ctx_cm_target.is_some_and(|(is_dots, _)| is_dots)
+        } else {
+            false
+        };
+        self.lyrics_view.hide_more_dots_for_menu = hide_dots;
+        self.lyrics_view.hide_translate_for_menu = false;
         let want_ctx_sub = self
             .context_menu
             .as_ref()
             .is_some_and(ContextMenuState::has_floating_submenu);
+        self.blossom_menus
+            .context_submenu
+            .step_tick(want_ctx_sub, anim_dt, rm, plain_menus);
         self.menu_turns.context_submenu.follow_spring(
             &mut self.context_submenu_open_spring,
             !want_ctx_sub,
@@ -561,12 +577,16 @@ impl AppUi {
             want_ctx_sub,
             anim_dt,
             rm,
-        ) {
+        ) && (plain_menus || !self.blossom_menus.context_submenu.is_active())
+        {
             if let Some(ref mut cm) = self.context_menu {
                 cm.last_floating_submenu = 0;
                 cm.submenu_rect = RectF::default();
             }
         }
+        self.blossom_menus
+            .queue
+            .step_tick(self.show_queue_popover, anim_dt, rm, plain_menus);
         Self::step_menu_clock(
             &mut self.menu_turns.queue,
             &mut self.queue_popover_anim_t,
@@ -584,6 +604,9 @@ impl AppUi {
         if !self.show_more_popover {
             self.more_popover_artist_submenu_open = false;
         }
+        self.blossom_menus
+            .more
+            .step_tick(self.show_more_popover, anim_dt, rm, plain_menus);
         Self::step_menu_clock(
             &mut self.menu_turns.more,
             &mut self.more_popover_anim_t,
@@ -601,20 +624,26 @@ impl AppUi {
         if !self.show_more_popover
             && self.more_popover_open_spring.value <= 0.012
             && self.more_popover_anim_t <= 0.008
+            && (plain_menus || !self.blossom_menus.more.is_active())
         {
             self.more_popover_artists_only.clear();
         }
+        let want_more_sub = self.show_more_popover && self.more_popover_artist_submenu_open;
+        self.blossom_menus
+            .more_submenu
+            .step_tick(want_more_sub, anim_dt, rm, plain_menus);
         self.menu_turns.more_submenu.follow_spring(
             &mut self.more_popover_submenu_open_spring,
-            !(self.show_more_popover && self.more_popover_artist_submenu_open),
+            !want_more_sub,
             anim_dt,
         );
         if !Self::step_menu_spring(
             &mut self.more_popover_submenu_open_spring,
-            self.show_more_popover && self.more_popover_artist_submenu_open,
+            want_more_sub,
             anim_dt,
             rm,
-        ) {
+        ) && (plain_menus || !self.blossom_menus.more_submenu.is_active())
+        {
             self.more_popover_submenu_rect = RectF::default();
         }
         if !self.show_settings_overlay
@@ -642,6 +671,9 @@ impl AppUi {
             );
         }
         let want_out_pop = self.output_device_popover_visible_in_main();
+        self.blossom_menus
+            .output
+            .step_tick(want_out_pop, anim_dt, rm, plain_menus);
         Self::step_menu_clock(
             &mut self.menu_turns.output,
             &mut self.output_device_popover_anim_t,
@@ -659,6 +691,9 @@ impl AppUi {
         self.update_volume_popover_hover(self.mouse_pos, dt);
         self.step_tooltip(anim_dt);
         self.step_menu_aim();
+        self.blossom_menus
+            .volume
+            .step_tick(self.show_volume_popover, anim_dt, rm, plain_menus);
         if rm {
             self.menu_turns.volume.follow(
                 &mut self.volume_popover_anim_t,
@@ -684,6 +719,9 @@ impl AppUi {
         if !sb_visible || self.show_lyrics_overlay || self.minimal_mode {
             self.show_sidebar_footer_popover = false;
         }
+        self.blossom_menus
+            .footer
+            .step_tick(self.show_sidebar_footer_popover, anim_dt, rm, plain_menus);
         if rm {
             let open = self.show_sidebar_footer_popover;
             self.menu_turns.footer.jump(&mut self.sidebar_footer_popover_t, open);
@@ -1892,7 +1930,8 @@ impl AppUi {
             if self.context_menu.is_some()
                 || (self.closing_context_menu.is_some()
                     && (self.context_menu_open_spring.value > 0.012
-                        || self.context_menu_anim_t > 0.008))
+                        || self.context_menu_anim_t > 0.008
+                        || (!self.glass_off() && self.blossom_menus.context.is_active())))
             {
                 self.draw_context_menu(r, win_rect);
             }
@@ -2102,7 +2141,8 @@ impl AppUi {
             if self.context_menu.is_some()
                 || (self.closing_context_menu.is_some()
                     && (self.context_menu_open_spring.value > 0.012
-                        || self.context_menu_anim_t > 0.008))
+                        || self.context_menu_anim_t > 0.008
+                        || (!self.glass_off() && self.blossom_menus.context.is_active())))
             {
                 let snap_ctx = !backdrop_off && !self.effective_lyrics_view_engine().is_builtin();
                 if snap_ctx {
@@ -2364,6 +2404,24 @@ impl AppUi {
         }
         if diff_finished {
             r.release_row_fx_surfaces();
+        }
+
+        // Pre-bake the scrollable Apple Park preview RT strictly at clip/layer depth == 0
+        // (avoids `PushLayer` / `SetTarget` conflicts and shares 1 pyramid capture across all controls).
+        if !self.show_settings_overlay
+            && self.settings_overlay_open_t <= 0.008
+            && self.route == PageRoute::Settings
+            && self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Material)
+            && self.surface_style() == UiSurfaceStyle::LiquidGlass
+        {
+            let cw = if compact {
+                (win_w - 28.0).max(200.0).min(700.0)
+            } else {
+                (content_area.w - 64.0).max(200.0).min(700.0)
+            };
+            self.prebake_apple_park_preview_if_needed(r, cw, self.mouse_pos, dt);
+        } else if !self.show_settings_overlay && self.settings_overlay_open_t <= 0.008 {
+            r.release_apple_park_preview_rt();
         }
 
         // Smoothly animated sidebar width (`0.0 .. Theme::SIDEBAR_WIDTH`) + floating drawer on narrow windows!
@@ -2778,13 +2836,17 @@ impl AppUi {
             self.drawing_sidebar = false;
         }
 
-        if self.show_sidebar_footer_popover || self.sidebar_footer_popover_t > 0.008 {
+        if self.show_sidebar_footer_popover
+            || self.sidebar_footer_popover_t > 0.008
+            || (!self.glass_off() && self.blossom_menus.footer.is_active())
+        {
             self.draw_sidebar_footer_popover(r, win_rect);
         }
 
         if self.show_queue_popover
             || self.queue_popover_open_spring.value > 0.012
             || self.queue_popover_anim_t > 0.008
+            || (!self.glass_off() && self.blossom_menus.queue.is_active())
         {
             self.draw_queue_popover(r, content_area);
         }
@@ -2817,13 +2879,17 @@ impl AppUi {
                     .snap(self.volume_popover_anim_t.clamp(0.0, 1.0));
             }
         }
-        if self.show_volume_popover || self.volume_popover_anim_t > 0.008 {
+        if self.show_volume_popover
+            || self.volume_popover_anim_t > 0.008
+            || (!self.glass_off() && self.blossom_menus.volume.is_active())
+        {
             self.draw_volume_popover(r, content_area);
         }
         self.draw_plugin_status_pills(r, content_area);
         if self.show_more_popover
             || self.more_popover_open_spring.value > 0.012
             || self.more_popover_anim_t > 0.008
+            || (!self.glass_off() && self.blossom_menus.more.is_active())
         {
             self.draw_more_popover(r, content_area);
         }
@@ -2846,19 +2912,24 @@ impl AppUi {
 
         if (self.show_output_device_popover
             || self.output_device_popover_open_spring.value > 0.012
-            || self.output_device_popover_anim_t > 0.008)
+            || self.output_device_popover_anim_t > 0.008
+            || (!self.glass_off() && self.blossom_menus.output.is_active()))
             && (self.route == PageRoute::Settings || self.show_settings_overlay)
         {
             self.draw_output_device_popover(r, win_rect);
         }
-        if (self.local_more_menu_open || self.local_anim.more_popover_t > 0.012)
+        if (self.local_more_menu_open
+            || self.local_anim.more_popover_t > 0.012
+            || (!self.glass_off() && self.blossom_menus.local_more.is_active()))
             && self.route == PageRoute::LocalMusic
         {
             self.draw_local_more_menu_popover(r, win_rect);
         } else {
             self.local_more_menu_rect = RectF::default();
         }
-        if (self.local_batch.playlist_menu_open || self.local_anim.playlist_popover_t > 0.012)
+        if (self.local_batch.playlist_menu_open
+            || self.local_anim.playlist_popover_t > 0.012
+            || (!self.glass_off() && self.blossom_menus.local_playlist.is_active()))
             && self.route == PageRoute::LocalMusic
         {
             self.draw_local_batch_playlist_popover(r, win_rect);
@@ -2868,7 +2939,8 @@ impl AppUi {
         if self.context_menu.is_some()
             || (self.closing_context_menu.is_some()
                 && (self.context_menu_open_spring.value > 0.012
-                    || self.context_menu_anim_t > 0.008))
+                    || self.context_menu_anim_t > 0.008
+                    || (!self.glass_off() && self.blossom_menus.context.is_active())))
         {
             self.draw_context_menu(r, win_rect);
         }

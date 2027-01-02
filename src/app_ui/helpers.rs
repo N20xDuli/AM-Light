@@ -2553,6 +2553,14 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::SetFrostedGlassOpacity(_) | UiAction::ScrubFrostedGlassOpacity(_) => {
             "SetFrostedGlassOpacity"
         }
+        UiAction::SetLiquidGlassOpacity(_) | UiAction::ScrubLiquidGlassOpacity(_) => {
+            "SetLiquidGlassOpacity"
+        }
+        UiAction::SetLiquidGlassBlur(_) | UiAction::ScrubLiquidGlassBlur(_) => {
+            "SetLiquidGlassBlur"
+        }
+        UiAction::ToggleLiquidGlassScatter => "ToggleLiquidGlassScatter",
+        UiAction::DragAppleParkPreview(_) => "DragAppleParkPreview",
         UiAction::SetFrostedGlassResolution(_) | UiAction::ScrubFrostedGlassResolution(_) => {
             "SetFrostedGlassResolution"
         }

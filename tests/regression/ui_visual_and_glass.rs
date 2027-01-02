@@ -2878,6 +2878,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: 0.0,
             dispersion_strength: 0.0,
             user_tint: None,
+            ..Default::default()
         },
         false,
     );
@@ -2888,6 +2889,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: 1.4,
             dispersion_strength: 0.0,
             user_tint: None,
+            ..Default::default()
         },
         false,
     );
@@ -2898,6 +2900,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: 1.4,
             dispersion_strength: 1.8,
             user_tint: None,
+            ..Default::default()
         },
         false,
     );
@@ -2908,6 +2911,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: 1.4,
             dispersion_strength: 1.2,
             user_tint: None,
+            ..Default::default()
         },
         true,
     );
@@ -2961,6 +2965,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: *refr,
             dispersion_strength: *disp,
             user_tint: None,
+            ..Default::default()
         });
         let pill = RectF::new(110.0, y, 680.0, 74.0);
         r.draw_liquid_glass(pill, 37.0, 18.0, Theme::GLASS_REGULAR_FILL, Theme::GLASS_RIM_LIGHT, false);
@@ -3417,7 +3422,6 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
         r.end_window_draw_and_present(0.0, true, 0);
 
         let (w_b, _, buf) = r.readback_backbuffer_bgra().expect("readback spec");
-        // Measure peak rim luminance along Card's Top, Bottom, Left, Right mid-edges + TL/TR symmetry
         let max_luma_box = |x0: u32, y0: u32, x1: u32, y1: u32| -> f32 {
             let mut m = 0.0f32;
             for py in y0..y1 {
@@ -4861,6 +4865,473 @@ fn test_dev_lyrics_backdrops_and_about_channel_proof() {
     set_active_language(AppLanguage::ZhCn);
     Theme::set_light_mode(false);
     drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn test_blossom_liquid_glass_menus_visual_qa() {
+    use am_light_lib::am_agent::AgentTrackInput;
+    use am_light_lib::app_ui::{
+        AppThemeMode, AppUi, ContextMenuTarget, MediaCardItem, PageRoute, UiAction,
+    };
+    use am_light_lib::d2d_renderer::D2DRenderer;
+    use am_light_lib::i18n::{set_active_language, AppLanguage};
+    use am_light_lib::lyrics::parse_lrc_lyrics;
+    use am_light_lib::lyrics_view::LyricsHitAction;
+    use am_light_lib::smtc::SmtcState;
+    use am_light_lib::theme::Theme;
+    use std::path::PathBuf;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+        WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+
+    unsafe extern "system" fn blossom_qa_wnd_proc(
+        h: HWND,
+        m: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+
+    let (w_px, h_px) = (1280u32, 800u32);
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cls = w!("AMLightBlossomMenuQaHost");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(blossom_qa_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            cls,
+            PCWSTR(w!("AM Light Blossom Menu QA").as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            w_px as i32,
+            h_px as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let qa_dir = std::env::var_os("AM_BLOSSOM_QA_DIR").map(PathBuf::from);
+    if let Some(ref dir) = qa_dir {
+        std::fs::create_dir_all(dir).expect("create AM_BLOSSOM_QA_DIR");
+    }
+
+    let mut r = D2DRenderer::new(hwnd, w_px, h_px, 1.0).expect("D2DRenderer::new");
+    let make_bmp = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> (u8, u8, u8)| -> Vec<u8> {
+        let row_stride = (w * 3).div_ceil(4) * 4;
+        let data_size = row_stride * h;
+        let file_size = 54 + data_size;
+        let mut out = vec![0u8; file_size as usize];
+        out[0..2].copy_from_slice(b"BM");
+        out[2..6].copy_from_slice(&file_size.to_le_bytes());
+        out[10..14].copy_from_slice(&54u32.to_le_bytes());
+        out[14..18].copy_from_slice(&40u32.to_le_bytes());
+        out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        out[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+        out[26..28].copy_from_slice(&1u16.to_le_bytes());
+        out[28..30].copy_from_slice(&24u16.to_le_bytes());
+        for y in 0..h {
+            let src_y = h - 1 - y;
+            for x in 0..w {
+                let (cr, cg, cb) = f(x, src_y);
+                let idx = (54 + y * row_stride + x * 3) as usize;
+                out[idx] = cb;
+                out[idx + 1] = cg;
+                out[idx + 2] = cr;
+            }
+        }
+        out
+    };
+    let art_url = "blossom://art/vivid".to_string();
+    let art_bmp = make_bmp(256, 256, &|x, y| {
+        let u = x as f32 / 255.0;
+        let v = y as f32 / 255.0;
+        let cr = (232.0 * (1.0 - u * 0.45) + 28.0 * v).clamp(0.0, 255.0) as u8;
+        let cg = (54.0 + 162.0 * u * (1.0 - v * 0.35)).clamp(0.0, 255.0) as u8;
+        let cb = (148.0 + 104.0 * v).clamp(0.0, 255.0) as u8;
+        (cr, cg, cb)
+    });
+    assert!(r.insert_artwork_bytes(art_url.clone(), &art_bmp, true));
+    assert!(r.insert_artwork_bytes(art_url.clone(), &art_bmp, false));
+
+    let mut ui = AppUi::new(0);
+    set_active_language(AppLanguage::ZhCn);
+    ui.settings.language = AppLanguage::ZhCn;
+    ui.settings.reduce_motion = false;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    r.set_light_mode(false);
+    ui.route = PageRoute::Home;
+    ui.smtc = SmtcState {
+        active: true,
+        title: "光影漫过棱镜的边缘".to_string(),
+        artist: "Studio Ensemble".to_string(),
+        album: "Liquid Glass Sessions".to_string(),
+        status: "Playing".to_string(),
+        position_sec: 48.0,
+        duration_sec: 224.0,
+        artwork_url: Some(art_url.clone()),
+        audio_quality: Some("高解析度无损 · 24-bit / 96kHz".to_string()),
+        volume: Some(0.75),
+        ..Default::default()
+    };
+    ui.hybrid_queue = (0..6)
+        .map(|i| AgentTrackInput {
+            id: format!("bq_{i}"),
+            name: format!("Crystal Track {}", i + 1),
+            artist_name: "Studio Ensemble".to_string(),
+            album_name: "Liquid Glass Sessions".to_string(),
+            artwork_url: Some(art_url.clone()),
+            duration_sec: 215.0,
+            ..Default::default()
+        })
+        .collect();
+    ui.hybrid_queue_active = true;
+    ui.home_albums = (0..4)
+        .map(|i| MediaCardItem {
+            id: format!("ba_{i}"),
+            kind: "albums".to_string(),
+            title: format!("Prism Album {}", i + 1),
+            subtitle: "Studio Ensemble".to_string(),
+            artwork_url: Some(art_url.clone()),
+            ..Default::default()
+        })
+        .collect();
+    ui.home_playlists = ui.home_albums.clone();
+    ui.current_lyrics_key = "blossom_qa_track".to_string();
+    ui.current_lyrics = parse_lrc_lyrics(
+        "[00:36.00]光影漫过棱镜的边缘\n\
+         [00:44.00]每一滴声音都在缓缓旋转\n\
+         [00:48.00]模糊之外是最清澈的折射\n\
+         [00:54.00]玻璃留住暮色与海风的重量\n\
+         [01:02.00]星光穿过曲率连续的弧面\n",
+        None,
+        "LRC",
+    );
+    ui.lyrics_loading = false;
+
+    let save = |ui: &mut AppUi, r: &mut D2DRenderer, name: &str| {
+        if let Some(ref dir) = qa_dir {
+            r.pending_capture_path = Some(dir.join(name));
+        }
+        ui.step_and_render_ex(r, 0.001, false);
+    };
+
+    // 1. Lyrics View resting (clean borderless "..." button)
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.mouse_pos = (64.0, 30.0);
+    for _ in 0..16 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let dots = ui.lyrics_view.last_draw_dots_btn_rect;
+    assert!(dots.w >= 20.0 && dots.h >= 20.0, "dots button must be laid out: {dots:?}");
+    assert!(!ui.lyrics_view.hide_more_dots_for_menu);
+    save(&mut ui, &mut r, "01_lyrics_resting.png");
+
+    // 2. Open Lyrics "..." menu -> verify frame-0 single-icon handoff + t=45ms
+    ui.handle_lyrics_action(LyricsHitAction::OpenMoreMenu(dots));
+    assert!(
+        matches!(ui.context_menu.as_ref().map(|m| &m.target), Some(ContextMenuTarget::NowPlaying))
+    );
+    ui.step_and_render_ex(&mut r, 0.005, false);
+    assert!(
+        ui.lyrics_view.hide_more_dots_for_menu,
+        "resting dots icon MUST be hidden from frame 0 of opening"
+    );
+    ui.step_and_render_ex(&mut r, 0.015, false);
+    ui.step_and_render_ex(&mut r, 0.015, false);
+    ui.step_and_render_ex(&mut r, 0.015, false);
+    save(&mut ui, &mut r, "02_lyrics_open_t45ms.png");
+
+    // 3. Mid-open t ~ 110ms
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(ui.lyrics_view.hide_more_dots_for_menu);
+    // Mid-open click on original dots anchor must hit CloseContextMenu (never a row action!)
+    let top_hit = ui
+        .hit_regions
+        .iter()
+        .rev()
+        .find(|hr| hr.rect.contains(dots.center_x(), dots.center_y()))
+        .map(|hr| &hr.action);
+    assert!(
+        matches!(top_hit, Some(UiAction::CloseContextMenu)),
+        "mid-open click on dots button must interrupt via CloseContextMenu, got {top_hit:?}"
+    );
+    save(&mut ui, &mut r, "03_lyrics_open_t110ms.png");
+
+    // 4. Mid-open double-click interruption reversal capture
+    ui.execute_action(UiAction::CloseContextMenu);
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(ui.lyrics_view.hide_more_dots_for_menu, "resting dots stay hidden during mid-open reversal");
+    save(&mut ui, &mut r, "05_lyrics_mid_open_reverse.png");
+    for _ in 0..55 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(!ui.lyrics_view.hide_more_dots_for_menu, "dots icon returns once reversal settles closed");
+
+    // 5. Full open -> settled Dark Mode top-left placement
+    ui.handle_lyrics_action(LyricsHitAction::OpenMoreMenu(dots));
+    for _ in 0..60 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let menu_r = ui.context_menu.as_ref().expect("open NowPlaying menu").menu_rect;
+    let dots_cx = dots.center_x();
+    let dots_cy = dots.center_y();
+    let anc_r = (dots_cx + 16.0).min(w_px as f32 - 8.0);
+    let anc_b = dots_cy + 16.0;
+    assert!(
+        (menu_r.right() - anc_r).abs() < 4.0,
+        "top-left placement right edge should align with 32x32 anchor: menu={menu_r:?}, dots={dots:?}"
+    );
+    if anc_b - menu_r.h >= 8.0 {
+        assert!(
+            (menu_r.bottom() - anc_b).abs() < 4.0,
+            "top-left placement bottom edge should align with 32x32 anchor: menu={menu_r:?}, dots={dots:?}"
+        );
+    }
+    save(&mut ui, &mut r, "04_lyrics_settled_open_dark.png");
+
+    // 6. Full close -> mid-close t=240ms + settled closed
+    ui.execute_action(UiAction::CloseContextMenu);
+    for _ in 0..14 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        ui.lyrics_view.hide_more_dots_for_menu,
+        "resting dots icon MUST remain hidden during mid-close droplet retraction"
+    );
+    save(&mut ui, &mut r, "06_lyrics_mid_close_t240ms.png");
+    for _ in 0..60 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        !ui.lyrics_view.hide_more_dots_for_menu,
+        "resting dots icon MUST reappear cleanly once settled_closed"
+    );
+    save(&mut ui, &mut r, "07_lyrics_settled_closed.png");
+
+    // 7. Main window More popover (Dark Mode, visible player bar button)
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+    for _ in 0..10 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    ui.execute_action(UiAction::ToggleMorePopover);
+    for _ in 0..55 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    save(&mut ui, &mut r, "08_main_more_popover_dark.png");
+
+    // 8. Main window More popover (Light Mode)
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    r.set_light_mode(true);
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    save(&mut ui, &mut r, "09_main_more_popover_light.png");
+
+    // 9. Queue popover mid-open liquid morph
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    r.set_light_mode(false);
+    ui.execute_action(UiAction::ToggleMorePopover);
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    ui.execute_action(UiAction::ToggleQueuePopover);
+    for _ in 0..6 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    save(&mut ui, &mut r, "10_queue_popover_mid_open.png");
+
+    // 10. Auto-darken brightness ramp (0.08, 0.35, 0.48, 0.65, 0.85, 0.98) on MiniPlayer-sized bars
+    if let Some(ref dir) = qa_dir {
+        use am_light_lib::d2d_renderer::{TextAlign, BACKDROP_DIRTY_ALL};
+        use am_light_lib::theme::{Color, RectF};
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        r.set_glass_refraction_blend(1.0);
+        r.pending_capture_path = Some(dir.join("11_auto_darken_brightness_ramp.png"));
+        r.begin_draw(Color::rgb(20, 22, 26));
+        let lumas: [f32; 6] = [0.08, 0.35, 0.48, 0.65, 0.85, 0.98];
+        let band_h = h_px as f32 / lumas.len() as f32;
+        for (idx, &lv) in lumas.iter().enumerate() {
+            let v = (lv * 255.0).round() as u8;
+            let by = idx as f32 * band_h;
+            r.fill_rect(RectF::new(0.0, by, w_px as f32, band_h + 1.0), Color::rgb(v, v, v));
+            // Subtle high-contrast stripe underneath to reveal refraction & blur
+            let s_v = if lv > 0.5 { v.saturating_sub(36) } else { v.saturating_add(36) };
+            for stripe in 0..16 {
+                let sx = 120.0 + stripe as f32 * 64.0;
+                r.fill_rect(RectF::new(sx, by + 16.0, 20.0, band_h - 32.0), Color::rgb(s_v, s_v, s_v));
+            }
+        }
+        r.begin_glass_backdrop_snapshot_strips_ex(false, h_px as f32, 0.0, None, BACKDROP_DIRTY_ALL);
+        for (idx, &lv) in lumas.iter().enumerate() {
+            let by = idx as f32 * band_h;
+            let pill = RectF::new(260.0, by + (band_h - 62.0) * 0.5, 760.0, 62.0);
+            r.draw_liquid_glass(
+                pill,
+                31.0,
+                20.0,
+                Theme::GLASS_REGULAR_FILL,
+                Theme::GLASS_RIM_LIGHT,
+                false,
+            );
+            let lbl = format!("Backdrop luma = {lv:.2}  ·  Unified Blossom Auto-Darken (pivot = 0.40)");
+            r.draw_text(
+                &lbl,
+                pill.inset(24.0, 0.0),
+                15.0,
+                600,
+                Color::rgb(255, 255, 255),
+                TextAlign::Center,
+                true,
+                false,
+            );
+        }
+        r.end_glass_backdrop_snapshot();
+        r.end_window_draw_and_present(0.0, true, 0);
+    }
+
+    // 11. Real AppUi Home over bright backdrop showing unified Blossom auto-darken on all chrome
+    {
+        use am_light_lib::custom_bg::CustomBgMode;
+        ui.execute_action(UiAction::ToggleQueuePopover);
+        ui.show_queue_popover = false;
+        ui.show_more_popover = false;
+        ui.route = PageRoute::Home;
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        ui.settings.custom_bg_mode = CustomBgMode::SolidColor;
+        ui.settings.custom_bg_color = [232, 236, 244];
+        ui.settings.custom_bg_dim = 0.0;
+        ui.settings.custom_bg_blur = 0.0;
+        for _ in 0..16 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        ui.execute_action(UiAction::ToggleMorePopover);
+        for _ in 0..55 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        save(&mut ui, &mut r, "12_home_bright_backdrop_unified_glass.png");
+
+        // 12. Real AppUi Home Dark Mode unified Blossom glass (default backdrop)
+        ui.settings.custom_bg_mode = CustomBgMode::Default;
+        ui.settings.custom_bg_dim = 0.25;
+        for _ in 0..16 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        save(&mut ui, &mut r, "13_home_dark_unified_glass.png");
+
+        // 13. Real AppUi Home Light Mode unified Blossom glass
+        ui.settings.theme_mode = AppThemeMode::Light;
+        Theme::set_light_mode(true);
+        r.set_light_mode(true);
+        for _ in 0..16 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        save(&mut ui, &mut r, "14_home_light_unified_glass.png");
+    }
+
+    // 14. Settings Material page: Apple Park live Liquid Glass preview + opacity slider (0% / 20% / 85%)
+    {
+        use am_light_lib::app_ui::settings_nav::SettingsDetailPage;
+        ui.show_more_popover = false;
+        ui.show_queue_popover = false;
+        ui.route = PageRoute::Settings;
+        ui.execute_action(UiAction::OpenSettingsDetail(SettingsDetailPage::Material));
+        ui.scroll_y = 0.0;
+        ui.scroll_target_y = 0.0;
+
+        for (name, light, op) in [
+            ("15_settings_apple_park_opacity_00_dark.png", false, 0.0f32),
+            ("16_settings_apple_park_opacity_20_dark.png", false, 0.20),
+            ("17_settings_apple_park_opacity_85_dark.png", false, 0.85),
+            ("18_settings_apple_park_opacity_20_light.png", true, 0.20),
+            ("19_settings_apple_park_opacity_85_light.png", true, 0.85),
+        ] {
+            ui.settings.theme_mode = if light { AppThemeMode::Light } else { AppThemeMode::Dark };
+            Theme::set_light_mode(light);
+            r.set_light_mode(light);
+            ui.settings.liquid_glass_opacity = op;
+            for _ in 0..6 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            save(&mut ui, &mut r, name);
+        }
+        ui.settings.liquid_glass_opacity = 0.20;
+    }
+
+    // 15. Player-bar "..." button floating upward morph (t=45ms, t=110ms, mid-close t=240ms)
+    {
+        ui.route = PageRoute::Home;
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        ui.show_more_popover = false;
+        ui.show_queue_popover = false;
+        for _ in 0..20 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        ui.execute_action(UiAction::ToggleMorePopover);
+        ui.step_and_render_ex(&mut r, 0.005, false);
+        ui.step_and_render_ex(&mut r, 0.015, false);
+        ui.step_and_render_ex(&mut r, 0.015, false);
+        ui.step_and_render_ex(&mut r, 0.010, false);
+        save(&mut ui, &mut r, "20_playerbar_more_open_t45ms.png");
+
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        save(&mut ui, &mut r, "21_playerbar_more_open_t110ms.png");
+
+        for _ in 0..45 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        ui.execute_action(UiAction::ToggleMorePopover);
+        for _ in 0..14 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        save(&mut ui, &mut r, "22_playerbar_more_close_t240ms.png");
+    }
+
+    assert_eq!(
+        r.total_d2d_end_draw_errors(),
+        0,
+        "ZERO Direct2D EndDraw errors allowed across Blossom menu QA"
+    );
+
+    set_active_language(AppLanguage::ZhCn);
+    Theme::set_light_mode(false);
+    drop(r);
     unsafe {
         let _ = DestroyWindow(hwnd);
     }

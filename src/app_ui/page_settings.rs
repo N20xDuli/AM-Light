@@ -108,6 +108,7 @@ impl AppUi {
         };
         self.token_box_rect = RectF::default();
         self.nas_editor.field_rects = [RectF::default(); 3];
+        self.apple_park_preview_rect = RectF::default();
 
         if let Some(subpage) = self.settings_nav.active_subpage {
             self.draw_settings_subpage(r, subpage, cx, y, cw, view_h)
@@ -4748,6 +4749,544 @@ impl AppUi {
         y + group_height("", h, 0.0)
     }
 
+    pub(in crate::app_ui) fn liquid_glass_tuning(&self) -> LiquidGlassTuning {
+        LiquidGlassTuning {
+            style: self.settings.liquid_glass_style,
+            refraction_strength: self.settings.liquid_glass_refraction,
+            dispersion_strength: self.settings.liquid_glass_dispersion,
+            opacity: self.settings.liquid_glass_opacity,
+            blur_strength: self.settings.liquid_glass_blur,
+            scatter_enabled: self.settings.liquid_glass_scatter,
+            user_tint: self.settings.liquid_glass_tint_rgb.map(|rgb| GlassUserTint {
+                rgb,
+                alpha: self.settings.liquid_glass_tint_alpha,
+            }),
+        }
+    }
+
+    pub(in crate::app_ui) const APPLE_PARK_PREVIEW_CARD_H: f32 = 296.0;
+    const APPLE_PARK_PREVIEW_CONTENT_H: f32 = 900.0;
+
+    #[inline]
+    pub(in crate::app_ui) fn apple_park_preview_card_size(cw: f32) -> (f32, f32) {
+        ((cw - 32.0).max(200.0), Self::APPLE_PARK_PREVIEW_CARD_H)
+    }
+
+    fn apple_park_preview_fingerprint(
+        &self,
+        r: &D2DRenderer,
+        card_w: f32,
+        card_h: f32,
+        local_mouse: (f32, f32),
+    ) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let s = r.dpi_scale.max(1.0);
+        let mut h = DefaultHasher::new();
+        (card_w * s).round().to_bits().hash(&mut h);
+        (card_h * s).round().to_bits().hash(&mut h);
+        (s * 100.0).round().to_bits().hash(&mut h);
+        Theme::is_light().hash(&mut h);
+        self.surface_style().as_u8().hash(&mut h);
+        self.settings.liquid_glass_style.as_u8().hash(&mut h);
+        (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut h);
+        (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut h);
+        (self.settings.liquid_glass_opacity * 100.0).round().to_bits().hash(&mut h);
+        (self.settings.liquid_glass_blur * 100.0).round().to_bits().hash(&mut h);
+        self.settings.liquid_glass_scatter.hash(&mut h);
+        self.settings.liquid_glass_tint_rgb.hash(&mut h);
+        (self.settings.liquid_glass_tint_alpha * 100.0).round().to_bits().hash(&mut h);
+        self.settings.visual_render_tier.as_u8().hash(&mut h);
+        self.settings.liquid_glass_shadow_enabled.hash(&mut h);
+        self.settings.liquid_glass_button_hover_enabled.hash(&mut h);
+        ((self.apple_park_preview_scroll_y * s).round() as i32).hash(&mut h);
+        crate::i18n::active_language().hash(&mut h);
+        if self.settings.liquid_glass_button_hover_enabled {
+            (local_mouse.0.round() as i32).hash(&mut h);
+            (local_mouse.1.round() as i32).hash(&mut h);
+        }
+        r.has_active_glass_motion().hash(&mut h);
+        h.finish()
+    }
+
+    fn paint_apple_park_preview_contents(
+        &self,
+        r: &mut D2DRenderer,
+        card_w: f32,
+        card_h: f32,
+        scroll_y: f32,
+        local_mouse: (f32, f32),
+    ) {
+        use crate::d2d_renderer::AppleParkPreviewPhoto;
+        let is_light = Theme::is_light();
+        let body_bg = if is_light {
+            Color::rgb(255, 255, 255)
+        } else {
+            Color::rgb(24, 25, 30)
+        };
+        let sub_card_bg = if is_light {
+            Color::rgba(15, 23, 42, 0.045)
+        } else {
+            Color::rgba(255, 255, 255, 0.065)
+        };
+        let sub_card_border = if is_light {
+            Color::rgba(0, 0, 0, 0.06)
+        } else {
+            Color::rgba(255, 255, 255, 0.09)
+        };
+        let glass_ink = if is_light {
+            Color::rgb(29, 29, 31)
+        } else {
+            Color::rgb(255, 255, 255)
+        };
+
+        let full_rt = RectF::new(0.0, 0.0, card_w, card_h);
+        r.fill_rect(full_rt, body_bg);
+
+        let tx = 16.0;
+        let tw = (card_w - 32.0).max(120.0);
+        let oy = -scroll_y;
+
+        // Section 1: Sunlit Apple Park Hero (y = 0..290)
+        let hero_h = 200.0;
+        let hero_rect = RectF::new(0.0, oy, card_w, hero_h);
+        if hero_rect.bottom() > -20.0 && hero_rect.y < card_h + 20.0 {
+            if !r.draw_apple_park_preview_photo_kind(AppleParkPreviewPhoto::Hero, hero_rect) {
+                r.fill_linear_gradient_rect(
+                    hero_rect,
+                    0.0,
+                    hero_rect.x,
+                    hero_rect.y,
+                    hero_rect.x,
+                    hero_rect.bottom(),
+                    Color::rgb(68, 148, 228),
+                    Color::rgb(46, 98, 72),
+                );
+            }
+            r.fill_linear_gradient_rect(
+                RectF::new(0.0, hero_rect.bottom() - 34.0, card_w, 35.0),
+                0.0,
+                0.0,
+                hero_rect.bottom() - 34.0,
+                0.0,
+                hero_rect.bottom(),
+                body_bg.with_alpha(0.0),
+                body_bg,
+            );
+        }
+        let s1_y = oy + 208.0;
+        if s1_y + 84.0 > -20.0 && s1_y < card_h + 20.0 {
+            r.draw_text(
+                "Apple Park",
+                RectF::new(tx, s1_y, tw - 110.0, 24.0),
+                18.0,
+                700,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                "Cupertino, CA",
+                RectF::new(tx + tw - 110.0, s1_y + 3.0, 110.0, 18.0),
+                11.2,
+                500,
+                Theme::text_secondary(),
+                TextAlign::Right,
+                true,
+                false,
+            );
+            r.draw_text(
+                "加利福尼亚州库比蒂诺 · 环形生态园区",
+                RectF::new(tx, s1_y + 24.0, tw, 18.0),
+                11.8,
+                600,
+                Theme::accent(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                "环形曲面玻璃与大片原生橡树林融为一体，自然日光穿透通透立面，展现层次丰富的折射与模糊质感。",
+                RectF::new(tx, s1_y + 44.0, tw, 36.0),
+                11.2,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Left,
+                false,
+                true,
+            );
+        }
+
+        // Section 2: Key Architectural Metrics (y = 296..376)
+        let s2_y = oy + 296.0;
+        if s2_y + 80.0 > -20.0 && s2_y < card_h + 20.0 {
+            let gap = 10.0;
+            let pill_w = ((tw - gap * 2.0) / 3.0).max(60.0);
+            for (idx, (val, lbl)) in [
+                ("260,000 m²", "环形主楼"),
+                ("9,000+", "原生橡树"),
+                ("100%", "清洁能源"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let pr = RectF::new(tx + idx as f32 * (pill_w + gap), s2_y, pill_w, 66.0);
+                r.fill_rounded_rect(pr, 12.0, sub_card_bg);
+                r.stroke_rounded_rect_inset(pr, 12.0, sub_card_border, 1.0);
+                r.draw_text(
+                    val,
+                    RectF::new(pr.x + 8.0, pr.y + 12.0, pr.w - 16.0, 24.0),
+                    15.0,
+                    700,
+                    Theme::text_primary(),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    lbl,
+                    RectF::new(pr.x + 8.0, pr.y + 38.0, pr.w - 16.0, 18.0),
+                    11.0,
+                    500,
+                    Theme::text_secondary(),
+                    TextAlign::Center,
+                    true,
+                    false,
+                );
+            }
+        }
+
+        // Section 3: Curved Glass Pavilion (y = 384..608)
+        let s3_y = oy + 384.0;
+        if s3_y + 224.0 > -20.0 && s3_y < card_h + 20.0 {
+            let arch_rect = RectF::new(tx, s3_y, tw, 162.0);
+            let arch_rad = 14.0;
+            let clipped_arch = r.push_rounded_clip(arch_rect, arch_rad);
+            if !r.draw_apple_park_preview_photo_kind(AppleParkPreviewPhoto::Architecture, arch_rect) {
+                r.fill_linear_gradient_rect(
+                    arch_rect,
+                    0.0,
+                    arch_rect.x,
+                    arch_rect.y,
+                    arch_rect.right(),
+                    arch_rect.bottom(),
+                    Color::rgb(138, 188, 232),
+                    Color::rgb(42, 62, 54),
+                );
+            }
+            if clipped_arch {
+                r.pop_layer();
+            }
+            r.stroke_rounded_rect_inset(arch_rect, arch_rad, sub_card_border, 1.0);
+            r.draw_text(
+                "曲面玻璃与自然采光",
+                RectF::new(tx, s3_y + 170.0, tw, 20.0),
+                13.8,
+                700,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                "悬挑白色屋檐与深色竖框映照晴空与草坪，为液态玻璃提供丰富明暗边界折射。",
+                RectF::new(tx, s3_y + 191.0, tw, 32.0),
+                11.0,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Left,
+                false,
+                true,
+            );
+        }
+
+        // Section 4: Rainbow Arch Courtyard & Pond (y = 620..846)
+        let s4_y = oy + 620.0;
+        if s4_y + 226.0 > -20.0 && s4_y < card_h + 20.0 {
+            let rb_rect = RectF::new(tx, s4_y, tw, 168.0);
+            let rb_rad = 14.0;
+            let clipped_rb = r.push_rounded_clip(rb_rect, rb_rad);
+            if !r.draw_apple_park_preview_photo_kind(AppleParkPreviewPhoto::Rainbow, rb_rect) {
+                r.fill_linear_gradient_rect(
+                    rb_rect,
+                    0.0,
+                    rb_rect.x,
+                    rb_rect.y,
+                    rb_rect.right(),
+                    rb_rect.bottom(),
+                    Color::rgb(245, 118, 66),
+                    Color::rgb(62, 128, 224),
+                );
+            }
+            if clipped_rb {
+                r.pop_layer();
+            }
+            r.stroke_rounded_rect_inset(rb_rect, rb_rad, sub_card_border, 1.0);
+            r.draw_text(
+                "彩虹拱门与中央林地",
+                RectF::new(tx, s4_y + 176.0, tw, 20.0),
+                13.8,
+                700,
+                Theme::text_primary(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+            r.draw_text(
+                "高饱和彩虹光谱与水面倒影穿行于浮层玻璃背后，直观呈现模糊半径与散光效果。",
+                RectF::new(tx, s4_y + 197.0, tw, 32.0),
+                11.0,
+                400,
+                Theme::text_secondary(),
+                TextAlign::Left,
+                false,
+                true,
+            );
+        }
+
+        // Section 5: Bottom breathing room so Section 4 clears the bottom floating bar
+        let s5_y = oy + 854.0;
+        if s5_y + 36.0 > -20.0 && s5_y < card_h + 20.0 {
+            r.draw_text(
+                "滑动对比亮部、暗部与高饱和色彩下的折射、模糊与散光表现",
+                RectF::new(tx, s5_y, tw, 20.0),
+                10.8,
+                400,
+                Theme::text_muted(),
+                TextAlign::Center,
+                true,
+                false,
+            );
+        }
+
+        // Single shared backdrop pyramid capture for ALL 5 pinned floating glass controls!
+        let _ = r.snapshot_apple_park_preview_backdrop();
+
+        // Pinned top floating Liquid Glass controls (refract actual scrolled preview pixels!)
+        let back_r = RectF::new(14.0, 12.0, 34.0, 34.0);
+        let search_top_r = RectF::new(card_w - 88.0, 12.0, 34.0, 34.0);
+        let more_top_r = RectF::new(card_w - 48.0, 12.0, 34.0, 34.0);
+        for (btn_r, ic, inset) in [
+            (back_r, SfIcon::ChevronLeft, 9.0),
+            (search_top_r, SfIcon::Search, 9.0),
+            (more_top_r, SfIcon::MoreDots, 8.5),
+        ] {
+            r.draw_liquid_glass_floating_button(
+                btn_r,
+                btn_r.h * 0.5,
+                GlassBtnVariant::Regular,
+                false,
+                false,
+                local_mouse,
+                false,
+            );
+            r.draw_icon(ic, btn_r.inset(inset, inset), glass_ink);
+        }
+
+        // Pinned bottom floating Liquid Glass pill bar + companion search orb
+        let bar_h = 42.0;
+        let bar_w = (card_w * 0.62).clamp(220.0, 340.0);
+        let group_w = bar_w + 10.0 + bar_h;
+        let bar_x = card_w * 0.5 - group_w * 0.5;
+        let bar_y = card_h - 54.0;
+        let bar_r = RectF::new(bar_x, bar_y, bar_w, bar_h);
+        let orb_r = RectF::new(bar_r.right() + 10.0, bar_y, bar_h, bar_h);
+
+        r.draw_liquid_glass(
+            bar_r,
+            bar_h * 0.5,
+            18.0,
+            Theme::glass_bar_fill(),
+            Theme::glass_rim_light(),
+            false,
+        );
+        let live_lbl = format!(
+            "{} · {:.0}%",
+            crate::i18n::translate_ui_text("液态玻璃"),
+            clamp_liquid_glass_opacity(self.settings.liquid_glass_opacity) * 100.0
+        );
+        r.draw_icon(
+            SfIcon::House,
+            RectF::new(bar_r.x + 18.0, bar_r.center_y() - 8.5, 17.0, 17.0),
+            glass_ink.with_alpha(0.86),
+        );
+        r.draw_text(
+            &live_lbl,
+            RectF::new(bar_r.x + 42.0, bar_r.y, (bar_r.w - 84.0).max(80.0), bar_r.h),
+            12.2,
+            600,
+            glass_ink,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        r.draw_icon(
+            SfIcon::Albums,
+            RectF::new(bar_r.right() - 35.0, bar_r.center_y() - 8.5, 17.0, 17.0),
+            glass_ink.with_alpha(0.86),
+        );
+
+        r.draw_liquid_glass_floating_button(
+            orb_r,
+            bar_h * 0.5,
+            GlassBtnVariant::Regular,
+            false,
+            false,
+            local_mouse,
+            false,
+        );
+        r.draw_icon(SfIcon::Search, orb_r.inset(12.5, 12.5), glass_ink);
+
+        // Subtle floating mini-scrollbar indicator on the right edge of the scrollable preview
+        let max_s = (Self::APPLE_PARK_PREVIEW_CONTENT_H - card_h).max(0.0);
+        if max_s > 1.0 {
+            let track_y = 56.0;
+            let track_h = (card_h - 118.0).max(40.0);
+            let ratio = (card_h / Self::APPLE_PARK_PREVIEW_CONTENT_H).clamp(0.14, 0.90);
+            let thumb_h = (track_h * ratio).max(26.0);
+            let t = (scroll_y / max_s).clamp(0.0, 1.0);
+            let thumb_r = RectF::new(card_w - 7.5, track_y + (track_h - thumb_h) * t, 3.5, thumb_h);
+            r.fill_rounded_rect(
+                thumb_r,
+                1.75,
+                if is_light {
+                    Color::rgba(0, 0, 0, 0.28)
+                } else {
+                    Color::rgba(255, 255, 255, 0.36)
+                },
+            );
+        }
+    }
+
+    /// Pre-bakes the scrollable Apple Park preview card offscreen strictly at clip/layer depth == 0.
+    /// When inputs & scroll position are unchanged, returns immediately with 0 GPU work.
+    pub(in crate::app_ui) fn prebake_apple_park_preview_if_needed(
+        &mut self,
+        r: &mut D2DRenderer,
+        cw: f32,
+        pointer_in_settings: (f32, f32),
+        dt: f32,
+    ) {
+        let (card_w, card_h) = Self::apple_park_preview_card_size(cw);
+        self.apple_park_preview_max_scroll_y = (Self::APPLE_PARK_PREVIEW_CONTENT_H - card_h).max(0.0);
+        self.apple_park_preview_scroll_target_y = self
+            .apple_park_preview_scroll_target_y
+            .clamp(0.0, self.apple_park_preview_max_scroll_y);
+        if self.settings.reduce_motion {
+            self.apple_park_preview_scroll_y = self.apple_park_preview_scroll_target_y;
+            self.apple_park_preview_scroll_vel_y = 0.0;
+        } else {
+            let omega = self.wheel.omega();
+            step_scroll(
+                &mut self.apple_park_preview_scroll_y,
+                &mut self.apple_park_preview_scroll_vel_y,
+                self.apple_park_preview_scroll_target_y,
+                dt,
+                omega,
+            );
+            self.apple_park_preview_scroll_y = self
+                .apple_park_preview_scroll_y
+                .clamp(0.0, self.apple_park_preview_max_scroll_y);
+        }
+        let local_mouse = if self.apple_park_preview_rect.w > 0.0
+            && self
+                .apple_park_preview_rect
+                .contains(pointer_in_settings.0, pointer_in_settings.1)
+        {
+            (
+                pointer_in_settings.0 - self.apple_park_preview_rect.x,
+                pointer_in_settings.1 - self.apple_park_preview_rect.y,
+            )
+        } else {
+            (-9999.0, -9999.0)
+        };
+        let fp = self.apple_park_preview_fingerprint(r, card_w, card_h, local_mouse);
+        if r.has_cached_apple_park_preview(card_w, card_h, fp) {
+            return;
+        }
+        if r.begin_apple_park_preview_bake(card_w, card_h) {
+            self.paint_apple_park_preview_contents(
+                r,
+                card_w,
+                card_h,
+                self.apple_park_preview_scroll_y,
+                local_mouse,
+            );
+            r.end_apple_park_preview_bake(fp);
+        }
+    }
+
+    fn draw_liquid_glass_apple_park_preview(&mut self, r: &mut D2DRenderer, row: RectF) {
+        let card = RectF::new(
+            row.x + 16.0,
+            row.y + 14.0,
+            (row.w - 32.0).max(200.0),
+            Self::APPLE_PARK_PREVIEW_CARD_H,
+        );
+        let card_rad = 18.0;
+        let is_light = Theme::is_light();
+        self.apple_park_preview_rect = card;
+        self.apple_park_preview_max_scroll_y = (Self::APPLE_PARK_PREVIEW_CONTENT_H - card.h).max(0.0);
+        self.hit_regions.push(HitRegion {
+            rect: card,
+            action: UiAction::DragAppleParkPreview(card),
+        });
+
+        if !r.draw_cached_apple_park_preview(card, card_rad) {
+            // Fallback outline if rendered without a depth-0 prebake pass.
+            let body_bg = if is_light {
+                Color::rgb(255, 255, 255)
+            } else {
+                Color::rgb(24, 25, 30)
+            };
+            r.fill_rounded_rect(card, card_rad, body_bg);
+        }
+        r.stroke_rounded_rect_inset(
+            card,
+            card_rad,
+            if is_light {
+                Color::rgba(0, 0, 0, 0.08)
+            } else {
+                Color::rgba(255, 255, 255, 0.14)
+            },
+            1.0,
+        );
+
+        // Endpoint caption strip sitting cleanly between the preview card and the opacity slider.
+        let cap_y = card.bottom() + 6.0;
+        r.draw_text(
+            "清透",
+            RectF::new(card.x + 2.0, cap_y, 56.0, 16.0),
+            10.8,
+            500,
+            Theme::text_muted(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text(
+            "滚轮或拖动预览页 · 实时对比折射、模糊与散光",
+            RectF::new(card.x + 60.0, cap_y, (card.w - 120.0).max(100.0), 16.0),
+            10.8,
+            400,
+            Theme::text_muted(),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        r.draw_text(
+            "厚实",
+            RectF::new(card.right() - 58.0, cap_y, 56.0, 16.0),
+            10.8,
+            500,
+            Theme::text_muted(),
+            TextAlign::Right,
+            true,
+            false,
+        );
+    }
+
     fn draw_settings_material(
         &mut self,
         r: &mut D2DRenderer,
@@ -4759,13 +5298,60 @@ impl AppUi {
         let surface = self.surface_style();
         let percent = |v: f32| format!("{:.0}%", v * 100.0);
         if surface == UiSurfaceStyle::LiquidGlass {
+            const PREVIEW_H: f32 = AppUi::APPLE_PARK_PREVIEW_CARD_H + 42.0;
             let header = UiSurfaceStyle::LiquidGlass.label();
             let tint_alpha = self.settings.liquid_glass_tint_rgb.is_some();
             let tint_h = Self::theme_color_block_height(tint_alpha, self.glass_tint_rgb_expanded);
-            let h = NOTE_H + 54.0 + ROW_H * 4.0 + tint_h;
+            let h = PREVIEW_H + ROW_H * 2.0 + NOTE_H * 2.0 + 54.0 + ROW_H * 4.0 + tint_h;
             if on_screen(y, group_height(header, h, 0.0), view_h) {
                 let mut next =
                     row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
+                let prev_row = next(PREVIEW_H);
+                self.draw_liquid_glass_apple_park_preview(r, prev_row);
+                let opacity = clamp_liquid_glass_opacity(self.settings.liquid_glass_opacity);
+                let op_step = |d: f32| {
+                    UiAction::SetLiquidGlassOpacity(clamp_liquid_glass_opacity(
+                        ((opacity * 20.0).round() + d) / 20.0,
+                    ))
+                };
+                self.draw_settings_slider_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    "液态玻璃不透明度",
+                    &percent(opacity),
+                    opacity,
+                    matches!(self.active_drag, Some(ActiveDrag::LiquidGlassOpacity(_))),
+                    Some((op_step(-1.0), op_step(1.0))),
+                    UiAction::ScrubLiquidGlassOpacity,
+                );
+                let blur = clamp_liquid_glass_blur(self.settings.liquid_glass_blur);
+                let blur_step = |d: f32| {
+                    UiAction::SetLiquidGlassBlur(clamp_liquid_glass_blur(
+                        ((blur * 20.0).round() + d) / 20.0,
+                    ))
+                };
+                self.draw_settings_slider_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    "背景模糊",
+                    &percent(blur),
+                    blur / crate::liquid_glass_gpu::MAX_LIQUID_GLASS_BLUR,
+                    matches!(self.active_drag, Some(ActiveDrag::LiquidGlassBlur(_))),
+                    Some((blur_step(-1.0), blur_step(1.0))),
+                    UiAction::ScrubLiquidGlassBlur,
+                );
+                self.draw_settings_toggle_row(
+                    r,
+                    next(NOTE_H),
+                    RowKind::Next,
+                    SettingsToggleId::AppearanceLiquidGlassScatter,
+                    "背景模糊散光",
+                    "开启宽范围环境模糊散光，关闭后画面更通透锐利",
+                    self.settings.liquid_glass_scatter,
+                    UiAction::ToggleLiquidGlassScatter,
+                );
                 let tier = self.settings.visual_render_tier;
                 let row = next(NOTE_H);
                 let seg_w = 240.0f32.min(cw * 0.42);

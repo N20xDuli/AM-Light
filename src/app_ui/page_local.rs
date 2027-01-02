@@ -1043,6 +1043,13 @@ impl AppUi {
         }
         let dt_c = dt.clamp(0.001, 0.05);
         let plain = self.glass_off();
+        let rm = self.settings.reduce_motion;
+        self.blossom_menus
+            .local_more
+            .step_tick(more_target > 0.5, dt_c, rm, plain);
+        self.blossom_menus
+            .local_playlist
+            .step_tick(playlist_target > 0.5, dt_c, rm, plain);
         let anim = &mut self.local_anim;
         for (turn, t, open) in [
             (&mut anim.more_turn, &mut anim.more_popover_t, more_target > 0.5),
@@ -1093,6 +1100,9 @@ impl AppUi {
             || self.local_anim.more_popover_t != more_target
             || self.local_anim.more_turn.is_blending()
             || self.local_anim.playlist_turn.is_blending()
+            || (!self.glass_off()
+                && (self.blossom_menus.local_more.is_animating()
+                    || self.blossom_menus.local_playlist.is_animating()))
             || self.local_anim.playlist_popover_t != playlist_target
             || self.local_anim.sort_reveal_t < 0.996
             || (self.local_anim.search_focus_t - search_focus_target).abs() > 0.004
@@ -3356,7 +3366,10 @@ impl AppUi {
         } else {
             self.local_anim.more_popover_t
         };
-        if open_t <= 0.012 || self.route != PageRoute::LocalMusic {
+        if (open_t <= 0.012
+            && (self.glass_off() || (is_closing && !self.blossom_menus.local_more.is_active())))
+            || self.route != PageRoute::LocalMusic
+        {
             self.local_more_menu_rect = RectF::default();
             return;
         }
@@ -3462,26 +3475,30 @@ impl AppUi {
             });
         }
 
-        let pose = compute_turned_menu_pose(
+        let Some((morph_guard, settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::LocalMore,
+            !is_closing,
             menu_r,
             anchor,
             r.menu_radius(22.0),
             open_t,
             is_closing,
-            &self.local_anim.more_turn,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.local_anim.more_turn,
+            None,
+        ) else {
+            return;
+        };
+        if morph_guard.skip_items() {
+            Self::end_popover_morph_content(r, morph_guard);
+            if !is_closing {
+                self.hit_regions.push(HitRegion {
+                    rect: normalize_anchor_32(anchor, menu_r),
+                    action: UiAction::ToggleLocalMoreMenu,
+                });
+            }
             return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, menu_r, &pose);
 
         let mut iy = menu_r.y + pad;
         for (icon, lbl, act) in primary_items {
@@ -3568,6 +3585,12 @@ impl AppUi {
         }
 
         Self::end_popover_morph_content(r, morph_guard);
+        if !is_closing && !settled_open {
+            self.hit_regions.push(HitRegion {
+                rect: normalize_anchor_32(anchor, menu_r),
+                action: UiAction::ToggleLocalMoreMenu,
+            });
+        }
     }
 
     /// Renders the `[加入歌单]` Liquid Glass dropdown popover during Batch Operations mode.
@@ -3578,7 +3601,10 @@ impl AppUi {
     ) {
         let is_closing = !self.local_batch.playlist_menu_open;
         let open_t = self.local_anim.playlist_popover_t;
-        if open_t <= 0.012 || self.route != PageRoute::LocalMusic {
+        if (open_t <= 0.012
+            && (self.glass_off() || (is_closing && !self.blossom_menus.local_playlist.is_active())))
+            || self.route != PageRoute::LocalMusic
+        {
             self.local_batch.playlist_menu_rect = RectF::default();
             return;
         }
@@ -3649,26 +3675,30 @@ impl AppUi {
             });
         }
 
-        let pose = compute_turned_menu_pose(
+        let Some((morph_guard, settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::LocalPlaylist,
+            !is_closing,
             menu_r,
             anchor,
             r.menu_radius(22.0),
             open_t,
             is_closing,
-            &self.local_anim.playlist_turn,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.local_anim.playlist_turn,
+            None,
+        ) else {
+            return;
+        };
+        if morph_guard.skip_items() {
+            Self::end_popover_morph_content(r, morph_guard);
+            if !is_closing {
+                self.hit_regions.push(HitRegion {
+                    rect: normalize_anchor_32(anchor, menu_r),
+                    action: UiAction::LocalBatchTogglePlaylistMenu,
+                });
+            }
             return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, menu_r, &pose);
 
         for (i, (icon, label, action)) in rows.into_iter().enumerate() {
             let ir = RectF::new(
@@ -3707,6 +3737,12 @@ impl AppUi {
             }
         }
         Self::end_popover_morph_content(r, morph_guard);
+        if !is_closing && !settled_open {
+            self.hit_regions.push(HitRegion {
+                rect: normalize_anchor_32(anchor, menu_r),
+                action: UiAction::LocalBatchTogglePlaylistMenu,
+            });
+        }
     }
 
     pub(in crate::app_ui) fn draw_local_nas_empty_prompt(

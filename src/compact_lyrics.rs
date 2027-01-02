@@ -642,8 +642,11 @@ impl LyricsViewState {
                 } else {
                     let set_aside = !lyrics_ready
                         && matches!(ctl, LyricsControl::Lyrics | LyricsControl::Translate);
-                    let alpha = if set_aside { 0.36 } else { 1.0 };
-                    r.draw_icon(icon, centered_square(rect, size), white.with_alpha(alpha * sa));
+                    let hide_dots = ctl == LyricsControl::More && self.hide_more_dots_for_menu;
+                    if !hide_dots {
+                        let alpha = if set_aside { 0.36 } else { 1.0 };
+                        r.draw_icon(icon, centered_square(rect, size), white.with_alpha(alpha * sa));
+                    }
                 }
                 hit_zones.push(LyricsHitZone {
                     rect,
@@ -656,7 +659,7 @@ impl LyricsViewState {
             SfIcon::MoreDots,
             21.0,
             LyricsHitAction::OpenMoreMenu(layout.dots_btn),
-            true,
+            false,
         );
         button(
             RectF::new(win.x + 14.0, win.y + corner, 36.0, 36.0),
@@ -808,9 +811,10 @@ impl LyricsViewState {
             0.76 * sa,
             reduce_motion,
         );
-        r.fill_rounded_rect(dots_r, dots_r.h * 0.5, white.with_alpha(0.16 * pt * sa));
-        let dots_sz = lerp_f32(wide.dots_btn.w * 0.54, 21.0, pt);
-        r.draw_icon(SfIcon::MoreDots, centered_square(dots_r, dots_sz), white.with_alpha(sa));
+        if !self.hide_more_dots_for_menu {
+            let dots_sz = lerp_f32(wide.dots_btn.w * 0.54, 21.0, pt);
+            r.draw_icon(SfIcon::MoreDots, centered_square(dots_r, dots_sz), white.with_alpha(sa));
+        }
         self.hit_zones.push(LyricsHitZone {
             rect: dots_r,
             action: LyricsHitAction::OpenMoreMenu(dots_r),

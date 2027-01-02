@@ -4,6 +4,16 @@ use super::*;
 const KUGOU_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/kugou_logo.png");
 #[cfg(feature = "full-app")]
 const NETEASE_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/netease_logo.png");
+const APPLE_PARK_PREVIEW_JPG: &[u8] = include_bytes!("../../assets/ui/apple_park_preview.jpg");
+const APPLE_PARK_ARCH_JPG: &[u8] = include_bytes!("../../assets/ui/apple_park_arch.jpg");
+const APPLE_PARK_RAINBOW_JPG: &[u8] = include_bytes!("../../assets/ui/apple_park_rainbow.jpg");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppleParkPreviewPhoto {
+    Hero = 0,
+    Architecture = 1,
+    Rainbow = 2,
+}
 
 /// Cover that colours the lyrics background.
 #[derive(Clone)]
@@ -5079,6 +5089,333 @@ impl D2DRenderer {
         self.stroke_circle(cx, cy, (r - ring_sw * 0.5).max(1.0), fg, ring_sw);
         self.fill_circle(cx, cy, r_in, fg);
         self.pop_clip();
+    }
+
+    /// Lazily decodes and draws the embedded sunlit Apple Park hero photograph center-cropped
+    /// (`object-fit: cover`) into `dest` for the live Liquid Glass opacity preview card.
+    pub fn draw_apple_park_preview_photo(&self, dest: RectF) -> bool {
+        self.draw_apple_park_preview_photo_kind(AppleParkPreviewPhoto::Hero, dest)
+    }
+
+    pub fn draw_apple_park_preview_photo_kind(
+        &self,
+        kind: AppleParkPreviewPhoto,
+        dest: RectF,
+    ) -> bool {
+        if dest.w <= 1.0 || dest.h <= 1.0 {
+            return false;
+        }
+        let idx = kind as usize;
+        let cached = self.apple_park_preview_bmps.borrow()[idx].clone();
+        let (bmp, bw, bh) = if let Some(hit) = cached {
+            hit
+        } else {
+            let (bytes, max_dim) = match kind {
+                AppleParkPreviewPhoto::Hero => (APPLE_PARK_PREVIEW_JPG, 960),
+                AppleParkPreviewPhoto::Architecture => (APPLE_PARK_ARCH_JPG, 800),
+                AppleParkPreviewPhoto::Rainbow => (APPLE_PARK_RAINBOW_JPG, 800),
+            };
+            let Some(mut decoded) = Self::decode_artwork_pixels_cpu(bytes, max_dim) else {
+                return false;
+            };
+            for px in decoded.pixels.chunks_exact_mut(4) {
+                let a = px[3] as u32;
+                if a < 255 {
+                    px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+                    px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+                    px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+                }
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(bmp) = (unsafe {
+                self.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: decoded.width,
+                        height: decoded.height,
+                    },
+                    Some(decoded.pixels.as_ptr() as *const c_void),
+                    decoded.width * 4,
+                    &props,
+                )
+            }) else {
+                return false;
+            };
+            let entry = (bmp, decoded.width, decoded.height);
+            self.apple_park_preview_bmps.borrow_mut()[idx] = Some(entry.clone());
+            entry
+        };
+        let src_aspect = bw.max(1) as f32 / bh.max(1) as f32;
+        let dst_aspect = dest.w / dest.h.max(1.0);
+        let (sx, sy, sw, sh) = if src_aspect > dst_aspect {
+            let sw = bh as f32 * dst_aspect;
+            ((bw as f32 - sw) * 0.5, 0.0, sw, bh as f32)
+        } else {
+            let sh = bw as f32 / dst_aspect.max(0.01);
+            (0.0, (bh as f32 - sh) * 0.5, bw as f32, sh)
+        };
+        let src_rc = RectF::new(sx, sy, sw, sh);
+        unsafe {
+            self.dc.DrawBitmap(
+                &bmp,
+                Some(&to_d2d_rect(dest)),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                Some(&to_d2d_rect(src_rc)),
+                None,
+            );
+        }
+        true
+    }
+
+    pub fn release_apple_park_preview_rt(&mut self) {
+        self.apple_park_preview_rt = None;
+        self.apple_park_preview_rt_size = (0, 0);
+        self.apple_park_preview_rt_fp = 0;
+        self.apple_park_preview_rt_valid = false;
+        self.apple_park_preview_target_active = false;
+        self.glass_local_shared_ready = false;
+    }
+
+    pub fn has_cached_apple_park_preview(&self, dip_w: f32, dip_h: f32, fp: u64) -> bool {
+        let s = self.dpi_scale.max(1.0);
+        let w_px = (dip_w * s).round().clamp(64.0, 2048.0) as u32;
+        let h_px = (dip_h * s).round().clamp(64.0, 1024.0) as u32;
+        self.apple_park_preview_rt_valid
+            && self.apple_park_preview_rt.is_some()
+            && self.apple_park_preview_rt_size == (w_px, h_px)
+            && self.apple_park_preview_rt_fp == fp
+    }
+
+    /// Begins baking the scrollable Apple Park preview card into a dedicated DXGI-backed
+    /// offscreen render target. **Must only be called at clip/layer depth == 0.**
+    pub fn begin_apple_park_preview_bake(&mut self, dip_w: f32, dip_h: f32) -> bool {
+        if self.target_bitmap.is_none() || self.in_lyrics_transition_sheet {
+            return false;
+        }
+        let s = self.dpi_scale.max(1.0);
+        let w_px = (dip_w * s).round().clamp(64.0, 2048.0) as u32;
+        let h_px = (dip_h * s).round().clamp(64.0, 1024.0) as u32;
+        if self.apple_park_preview_rt.is_none() || self.apple_park_preview_rt_size != (w_px, h_px) {
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT,
+            };
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w_px,
+                Height: h_px,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            let Ok(()) = (unsafe { self.d3d_device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) })
+            else {
+                return false;
+            };
+            let Some(tex) = tex_opt else {
+                return false;
+            };
+            let Ok(surface) = tex.cast::<IDXGISurface>() else {
+                return false;
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(bmp) = (unsafe { self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) })
+            else {
+                return false;
+            };
+            self.apple_park_preview_rt = Some(bmp);
+            self.apple_park_preview_rt_size = (w_px, h_px);
+            self.apple_park_preview_rt_valid = false;
+            self.gpu_staging_dirty = true;
+        }
+        let Some(rt) = self.apple_park_preview_rt.clone() else {
+            return false;
+        };
+        self.apple_park_preview_saved_snap = (
+            self.glass_snapshot_active,
+            self.glass_snapshot_strip_mode,
+            self.glass_gpu_snapshot_ready,
+        );
+        self.glass_snapshot_active = false;
+        self.glass_snapshot_strip_mode = false;
+        self.glass_gpu_snapshot_ready = false;
+        self.glass_local_shared_ready = false;
+        self.apple_park_preview_target_active = true;
+        unsafe {
+            self.suspend_dirty_clip();
+            self.dc.SetTarget(&rt);
+            self.dc.SetDpi(96.0 * s, 96.0 * s);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+        self.restore_default_dc_aa_state();
+        true
+    }
+
+    /// Captures the baked Apple Park preview background ONCE into `GlassBackdropSlot::LocalRegion`
+    /// so every pinned floating Liquid Glass control inside the preview shares 1 pyramid capture.
+    pub fn snapshot_apple_park_preview_backdrop(&mut self) -> bool {
+        if !self.apple_park_preview_target_active {
+            return false;
+        }
+        let Some(rt) = self.apple_park_preview_rt.clone() else {
+            return false;
+        };
+        let (w_px, h_px) = self.apple_park_preview_rt_size;
+        if w_px < 2 || h_px < 2 {
+            return false;
+        }
+        let s = self.dpi_scale.max(1.0);
+        self.flush_dc();
+        self.glass_local_fallback_pending_flush.set(false);
+        self.bump_stat(|st| st.glass_snapshot_flushes += 1);
+        let ok = if let Some(ref mut gpu) = self.liquid_glass_gpu {
+            gpu.set_dpi_scale(s);
+            gpu.capture_and_build_pyramid_ex(
+                GlassBackdropSlot::LocalRegion,
+                &rt,
+                0,
+                0,
+                w_px,
+                h_px,
+                self.surface_style == UiSurfaceStyle::FrostedGlass,
+            )
+        } else {
+            false
+        };
+        if ok {
+            self.glass_local_shared_ready = true;
+            self.bump_stat(|st| st.glass_snapshot_blurs += 1);
+        }
+        ok
+    }
+
+    pub fn end_apple_park_preview_bake(&mut self, fp: u64) {
+        self.glass_local_shared_ready = false;
+        self.apple_park_preview_target_active = false;
+        let (sa, sm, gr) = self.apple_park_preview_saved_snap;
+        self.glass_snapshot_active = sa;
+        self.glass_snapshot_strip_mode = sm;
+        self.glass_gpu_snapshot_ready = gr;
+        self.flush_dc();
+        self.apple_park_preview_rt_fp = fp;
+        self.apple_park_preview_rt_valid = true;
+        self.apple_park_preview_bake_count = self.apple_park_preview_bake_count.wrapping_add(1);
+        self.restore_active_target_with_aa(false);
+    }
+
+    #[cfg(test)]
+    pub fn apple_park_preview_bake_count(&self) -> u64 {
+        self.apple_park_preview_bake_count
+    }
+
+    /// Composites the cached Apple Park preview texture with Apple continuous squircle corners
+    /// via `ID2D1ImageBrush` (0 `PushLayer`s, preserving active D2D parent translation).
+    pub fn draw_cached_apple_park_preview(&mut self, card: RectF, radius: f32) -> bool {
+        if !self.apple_park_preview_rt_valid || card.w <= 2.0 || card.h <= 2.0 {
+            return false;
+        }
+        let Some(rt_bmp) = self.apple_park_preview_rt.clone() else {
+            return false;
+        };
+        let (bw, bh) = self.apple_park_preview_rt_size;
+        if bw < 2 || bh < 2 {
+            return false;
+        }
+        let s = self.dpi_scale.max(1.0);
+        let rx_px = card.x * s;
+        let ry_px = card.y * s;
+        let rw_px = card.w * s;
+        let rh_px = card.h * s;
+        let rad_px = radius.min(card.w * 0.5).min(card.h * 0.5).max(0.0) * s;
+        let src_rc = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: bw as f32,
+            bottom: bh as f32,
+        };
+        unsafe {
+            if self.glass_image_brush.is_none() {
+                let ib_props = D2D1_IMAGE_BRUSH_PROPERTIES {
+                    sourceRectangle: src_rc,
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                };
+                if let Ok(ib) = self.dc.CreateImageBrush(&rt_bmp, &ib_props, None) {
+                    self.glass_image_brush = Some(ib);
+                }
+            }
+            let Some(img_brush) = self.glass_image_brush.clone() else {
+                return false;
+            };
+            let mut saved_xf = Matrix3x2::identity();
+            self.dc.GetTransform(&mut saved_xf);
+            let xf_px = Matrix3x2 {
+                M11: saved_xf.M11,
+                M12: saved_xf.M12,
+                M21: saved_xf.M21,
+                M22: saved_xf.M22,
+                M31: saved_xf.M31 * s,
+                M32: saved_xf.M32 * s,
+            };
+            self.dc.SetDpi(96.0, 96.0);
+            self.dc.SetTransform(&xf_px);
+            img_brush.SetImage(&rt_bmp);
+            img_brush.SetSourceRectangle(&src_rc);
+            img_brush.SetExtendModeX(D2D1_EXTEND_MODE_CLAMP);
+            img_brush.SetExtendModeY(D2D1_EXTEND_MODE_CLAMP);
+            img_brush.SetInterpolationMode(D2D1_INTERPOLATION_MODE_LINEAR);
+            img_brush.SetOpacity(1.0);
+            img_brush.SetTransform(&Matrix3x2 {
+                M11: rw_px / (bw as f32),
+                M12: 0.0,
+                M21: 0.0,
+                M22: rh_px / (bh as f32),
+                M31: rx_px,
+                M32: ry_px,
+            });
+            self.fill_continuous_rounded_rect_with_brush(
+                RectF::new(rx_px, ry_px, rw_px, rh_px),
+                rad_px,
+                &img_brush,
+            );
+            let main_dpi = 96.0 * s;
+            self.dc.SetDpi(main_dpi, main_dpi);
+            self.dc.SetTransform(&saved_xf);
+        }
+        true
     }
 
     #[cfg(feature = "full-app")]

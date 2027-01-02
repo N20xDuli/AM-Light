@@ -3571,6 +3571,8 @@ impl D2DRenderer {
         self.modal_blur_cap_bmp = None;
         self.modal_blur_half_bmp = None;
         self.modal_blur_cap_size = (0, 0);
+        self.release_apple_park_preview_rt();
+        *self.apple_park_preview_bmps.borrow_mut() = [None, None, None];
         #[cfg(feature = "full-app")]
         self.release_danmaku_sprite_cache();
         if let Some(ref mut gpu) = self.viz_shaders_gpu {
@@ -4167,7 +4169,7 @@ impl D2DRenderer {
         1.0
     }
 
-    fn restore_active_target_with_aa(&mut self, use_lyrics_aa: bool) {
+    pub(in crate::d2d_renderer) fn restore_active_target_with_aa(&mut self, use_lyrics_aa: bool) {
         self.offscreen_base_scale = 1.0;
         unsafe {
             let restored = if let Some(main_tgt) = self.active_draw_target() {
@@ -4468,7 +4470,11 @@ impl D2DRenderer {
 
     #[inline]
     pub(in crate::d2d_renderer) fn active_draw_target(&self) -> Option<&ID2D1Bitmap1> {
-        if self.lyrics_plus_active {
+        if self.apple_park_preview_target_active {
+            self.apple_park_preview_rt
+                .as_ref()
+                .or(self.target_bitmap.as_ref())
+        } else if self.lyrics_plus_active {
             self.lyrics_plus_bmp
                 .as_ref()
                 .or(self.target_bitmap.as_ref())
@@ -4999,6 +5005,23 @@ impl D2DRenderer {
         begun
     }
 
+    /// Guard returned by [`Self::begin_blossom_menu_content`] and consumed by
+    /// [`Self::end_blossom_menu_content`].
+    fn begin_offscreen_d2d_target(&mut self, bmp: &ID2D1Bitmap1, dpi: f32) {
+        unsafe {
+            self.suspend_dirty_clip();
+            self.dc.SetTarget(bmp);
+            self.dc.SetDpi(dpi, dpi);
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+    }
+
     /// Clears the bitmap of `s`, large enough for `dip_w` x `dip_h` and a margin, and draws into it
     /// from now on. Returns the margin.
     fn bake_into(&mut self, s: &mut RowFxSlot, dip_w: f32, dip_h: f32, max_px_h: u32) -> Option<f32> {
@@ -5046,17 +5069,8 @@ impl D2DRenderer {
             s.pad_dip = pad_dip;
             s.written_at_flush_seq = self.dc_flush_seq.get();
 
-            let bmp_ref = s.bitmap.as_ref()?;
-            self.suspend_dirty_clip();
-            self.dc.SetTarget(bmp_ref);
-            self.dc.SetDpi(dpi, dpi);
-            self.dc.SetTransform(&Matrix3x2::identity());
-            self.dc.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
+            let bmp_ref = s.bitmap.as_ref()?.clone();
+            self.begin_offscreen_d2d_target(&bmp_ref, dpi);
         }
         Some(pad_dip)
     }
@@ -5095,6 +5109,154 @@ impl D2DRenderer {
         }
     }
 
+    /// Begins rendering menu foreground content (and floating anchor glyph at `end`) into the
+    /// zero-copy DXGI-backed surface for `shader_02.sksl` spherical foreground lensing.
+    pub fn begin_blossom_menu_content(
+        &mut self,
+        target: RectF,
+        snap: &BlossomMenuSnapshot,
+    ) -> Option<BlossomFgGuard> {
+        if self.target_bitmap.is_none() || self.in_lyrics_transition_sheet || !snap.is_active() {
+            return None;
+        }
+        if self.liquid_glass_gpu.is_none() || target.w <= 1.0 || target.h <= 1.0 {
+            return None;
+        }
+        let s = self.dpi_scale.max(1.0);
+        let p_half_w = snap.platter.w * 0.5;
+        let p_half_h = snap.platter.h * 0.5;
+        let mut min_x = snap.platter.cx - p_half_w - 32.0;
+        let mut min_y = snap.platter.cy - p_half_h - 32.0;
+        let mut max_x = snap.platter.cx + p_half_w + 32.0;
+        let mut max_y = snap.platter.cy + p_half_h + 32.0;
+        if snap.aux_weight > 0.001 && snap.aux.size > 0.2 {
+            let ar = snap.aux.size * 0.5 + 32.0;
+            min_x = min_x.min(snap.aux.cx - ar);
+            min_y = min_y.min(snap.aux.cy - ar);
+            max_x = max_x.max(snap.aux.cx + ar);
+            max_y = max_y.max(snap.aux.cy + ar);
+        }
+        let tw = target.w * snap.content_scale * 0.5 + 16.0;
+        let th = target.h * snap.content_scale * 0.5 + 16.0;
+        min_x = min_x.min(snap.platter.cx - tw);
+        min_y = min_y.min(snap.platter.cy - th);
+        max_x = max_x.max(snap.platter.cx + tw);
+        max_y = max_y.max(snap.platter.cy + th);
+
+        let fg_w_dip = (max_x - min_x).clamp(64.0, 2048.0);
+        let fg_h_dip = (max_y - min_y).clamp(64.0, 2048.0);
+        let req_w_px = ((fg_w_dip * s).ceil() as u32).clamp(64, 4096);
+        let req_h_px = ((fg_h_dip * s).ceil() as u32).clamp(64, 4096);
+        let fg_rect_dip = RectF::new(min_x, min_y, req_w_px as f32 / s, req_h_px as f32 / s);
+
+        let fg_bmp = self
+            .liquid_glass_gpu
+            .as_mut()?
+            .ensure_blossom_fg_surface(&self.dc, req_w_px, req_h_px, s)?;
+        let dpi = 96.0 * s;
+        self.begin_offscreen_d2d_target(&fg_bmp, dpi);
+
+        let skip_items = snap.progress <= 0.002;
+        let mut pushed_items_opacity = false;
+        if !skip_items {
+            if snap.progress < 0.995 {
+                pushed_items_opacity = self.push_opacity_layer(
+                    RectF::new(0.0, 0.0, fg_rect_dip.w, fg_rect_dip.h),
+                    snap.progress,
+                );
+            }
+            let sc = snap.content_scale;
+            self.set_transform(&Matrix3x2 {
+                M11: sc,
+                M12: 0.0,
+                M21: 0.0,
+                M22: sc,
+                M31: (snap.platter.cx - fg_rect_dip.x) - target.center_x() * sc,
+                M32: (snap.platter.cy - fg_rect_dip.y) - target.center_y() * sc,
+            });
+        }
+
+        Some(BlossomFgGuard {
+            fg_rect_dip,
+            fg_valid_w_px: req_w_px,
+            fg_valid_h_px: req_h_px,
+            snap: *snap,
+            pushed_items_opacity,
+            skip_items,
+        })
+    }
+
+    /// Finishes foreground drawing, stamps the optional floating anchor glyph on the same canvas,
+    /// runs `shader_02.sksl` spherical foreground lensing clipped to the SDF, and composites onto
+    /// the main render target.
+    pub fn end_blossom_menu_content(
+        &mut self,
+        guard: BlossomFgGuard,
+        anchor_icon: Option<(SfIcon, Color)>,
+    ) {
+        self.reset_transform();
+        if guard.pushed_items_opacity {
+            self.pop_layer();
+        }
+        if let Some((icon, color)) = anchor_icon {
+            if guard.snap.glyph_alpha > 0.002 {
+                let sz = 16.0 * guard.snap.content_scale;
+                let cx = guard.snap.aux.cx - guard.fg_rect_dip.x;
+                let cy = guard.snap.aux.cy - guard.fg_rect_dip.y;
+                self.draw_icon(
+                    icon,
+                    RectF::new(cx - sz * 0.5, cy - sz * 0.5, sz, sz),
+                    color.with_alpha(color.a * guard.snap.glyph_alpha),
+                );
+            }
+        }
+        self.restore_active_target_with_aa(false);
+        self.flush_dc();
+
+        let s = self.dpi_scale.max(1.0);
+        let ovalization = if matches!(
+            self.liquid_glass_tuning().style,
+            crate::liquid_glass_gpu::LiquidGlassStyle::Clear
+        ) {
+            0.30
+        } else {
+            0.25
+        };
+        let params = BlossomFgParams {
+            snap: guard.snap,
+            fg_rect_dip: guard.fg_rect_dip,
+            fg_valid_w_px: guard.fg_valid_w_px,
+            fg_valid_h_px: guard.fg_valid_h_px,
+            dpr: s,
+            ovalization,
+            window_w_px: self.width_px,
+            window_h_px: self.height_px,
+        };
+        let tile = {
+            let cur_seq = self.dc_flush_seq.get();
+            let first = match self.liquid_glass_gpu.as_mut() {
+                Some(gpu) => gpu.render_blossom_fg_lens(&self.dc, &params, cur_seq),
+                None => return,
+            };
+            match first {
+                Ok(t) => t,
+                Err(GlassRenderError::AtlasFull) => {
+                    self.flush_dc();
+                    let next_seq = self.dc_flush_seq.get();
+                    match self.liquid_glass_gpu.as_mut() {
+                        Some(gpu) => match gpu.render_blossom_fg_lens(&self.dc, &params, next_seq) {
+                            Ok(t) => t,
+                            Err(_) => return,
+                        },
+                        None => return,
+                    }
+                }
+                Err(GlassRenderError::Unavailable) => return,
+            }
+        };
+        let _ = self.composite_gpu_atlas_tile(tile, 1.0);
+    }
+
     pub fn release_soft_content(&mut self) {
         if self.soft_content_slot.bitmap.is_some() {
             if let Some(ref blur) = self.blur_effect {
@@ -5103,6 +5265,9 @@ impl D2DRenderer {
             }
             self.soft_content_slot = RowFxSlot::default();
             self.gpu_staging_dirty = true;
+        }
+        if let Some(ref mut gpu) = self.liquid_glass_gpu {
+            gpu.release_blossom_fg_surface();
         }
     }
 

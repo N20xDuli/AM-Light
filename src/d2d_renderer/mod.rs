@@ -1,10 +1,12 @@
 #![cfg(target_os = "windows")]
 
+use crate::blossom_menu_morph::BlossomMenuSnapshot;
 #[cfg(feature = "full-app")]
 use crate::custom_bg::{CustomBgConfig, CustomBgEngine, CustomBgMediaKind, CustomBgMode};
 use crate::liquid_glass_gpu::{
-    DitherAmbientParams, DitherSurfaceSlot, GlassBackdropSlot, GlassRenderError,
-    GlassSurfaceParams, LiquidGlassGpu, LiquidGlassTuning, SidebarCompositeParams,
+    BlossomFgParams, BlossomMenuGlassParams, DitherAmbientParams, DitherSurfaceSlot,
+    GlassBackdropSlot, GlassRenderError, GlassSurfaceParams, LiquidGlassGpu, LiquidGlassTuning,
+    SidebarCompositeParams,
 };
 use crate::theme::{Color, RectF, Theme};
 use std::cell::Cell;
@@ -396,6 +398,25 @@ pub(crate) use types::{
     build_merged_custom_font_collection, probe_custom_font_file, register_gdi_private_font,
 };
 
+/// Guard returned by [`D2DRenderer::begin_blossom_menu_content`] and consumed by
+/// [`D2DRenderer::end_blossom_menu_content`].
+#[derive(Clone, Copy, Debug)]
+pub struct BlossomFgGuard {
+    pub(in crate::d2d_renderer) fg_rect_dip: RectF,
+    pub(in crate::d2d_renderer) fg_valid_w_px: u32,
+    pub(in crate::d2d_renderer) fg_valid_h_px: u32,
+    pub(in crate::d2d_renderer) snap: BlossomMenuSnapshot,
+    pub(in crate::d2d_renderer) pushed_items_opacity: bool,
+    skip_items: bool,
+}
+
+impl BlossomFgGuard {
+    #[inline]
+    pub fn skip_items(&self) -> bool {
+        self.skip_items
+    }
+}
+
 pub struct D2DRenderer {
     pub d2d_factory: ID2D1Factory1,
     d3d_device: ID3D11Device,
@@ -455,6 +476,15 @@ pub struct D2DRenderer {
     platform_icon_kugou_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
     #[cfg(feature = "full-app")]
     platform_icon_netease_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
+    apple_park_preview_bmps: std::cell::RefCell<[Option<(ID2D1Bitmap1, u32, u32)>; 3]>,
+    apple_park_preview_rt: Option<ID2D1Bitmap1>,
+    apple_park_preview_rt_size: (u32, u32),
+    apple_park_preview_rt_fp: u64,
+    apple_park_preview_rt_valid: bool,
+    apple_park_preview_target_active: bool,
+    apple_park_preview_saved_snap: (bool, bool, bool),
+    apple_park_preview_bake_count: u64,
+    glass_local_shared_ready: bool,
     pub wic: IWICImagingFactory,
     pub solid_brush: ID2D1SolidColorBrush,
     pub round_stroke: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
@@ -1104,3 +1134,5 @@ impl Drop for D2DRenderer {
 
 #[cfg(test)]
 mod tests;
+
+pub use aurora_and_media::AppleParkPreviewPhoto;

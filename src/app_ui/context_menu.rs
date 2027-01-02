@@ -197,29 +197,30 @@ impl AppUi {
                 action: UiAction::SwallowClick,
             });
         }
-        let pose = compute_turned_menu_pose(
+        let Some((morph_guard, _settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::More,
+            !is_closing,
             pop,
             anchor,
             r.menu_radius(22.0),
             open_t,
             is_closing,
-            &self.menu_turns.more,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.menu_turns.more,
+            None,
+        ) else {
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
+        };
+        if morph_guard.skip_items() {
+            Self::end_popover_morph_content(r, morph_guard);
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
             }
             return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
         r.draw_text(
             "选择要前往的艺人",
             RectF::new(pop.x + 16.0, pop.y + 10.0, pop.w - 32.0, 20.0),
@@ -304,7 +305,9 @@ impl AppUi {
         } else {
             self.more_popover_anim_t
         };
-        if open_t <= 0.008 {
+        if open_t <= 0.008
+            && (self.glass_off() || (is_closing && !self.blossom_menus.more.is_active()))
+        {
             return;
         }
         if !self.more_popover_artists_only.is_empty() {
@@ -525,29 +528,40 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
         };
-        let pose = compute_turned_menu_pose(
+        let dots_icon = if self.more_popover_artists_only.is_empty() {
+            Some((SfIcon::MoreDots, Theme::text_primary().with_alpha(0.92)))
+        } else {
+            None
+        };
+        let Some((morph_guard, settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::More,
+            !is_closing,
             pop,
             anchor,
             r.menu_radius(28.0),
             open_t,
             is_closing,
-            &self.menu_turns.more,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.menu_turns.more,
+            dots_icon,
+        ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
             }
             return;
+        };
+        if morph_guard.skip_items() {
+            Self::end_popover_morph_content(r, morph_guard);
+            if !is_closing {
+                self.hit_regions.push(HitRegion {
+                    rect: normalize_anchor_32(anchor, pop),
+                    action: UiAction::ToggleMorePopover,
+                });
+            } else {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
         let more_clip = pop.inset(0.0, 6.0);
         let more_clipped = raw_pop_h > pop_h + 0.5;
         let more_hits_begin = self.hit_regions.len();
@@ -983,6 +997,12 @@ impl AppUi {
             self.hit_regions.truncate(next);
         }
         Self::end_popover_morph_content(r, morph_guard);
+        if !is_closing && !settled_open {
+            self.hit_regions.push(HitRegion {
+                rect: normalize_anchor_32(anchor, pop),
+                action: UiAction::ToggleMorePopover,
+            });
+        }
         let sub_kind = self.more_popover_submenu_kind;
         let (anchor_row, sub_key, has_sub_items, has_selection_gutter) = match sub_kind {
             MorePopoverSubmenu::Devices => (
@@ -1024,7 +1044,8 @@ impl AppUi {
         } else {
             sub_spring
         };
-        if sub_t > 0.012 && has_sub_items && anchor_row.w > 1.0 {
+        let sub_blossom_active = !self.glass_off() && self.blossom_menus.more_submenu.is_active();
+        if (sub_t > 0.012 || sub_blossom_active) && has_sub_items && anchor_row.w > 1.0 {
             let sub_items: Vec<CascadingSubmenuItem> = match sub_kind {
                 MorePopoverSubmenu::Devices => self.output_device_submenu_items(),
                 MorePopoverSubmenu::SleepTimer => self.sleep_timer_submenu_items(),
@@ -1052,6 +1073,7 @@ impl AppUi {
                 !sub_want,
                 !is_closing && sub_want,
                 self.menu_turns.more_submenu,
+                BlossomMenuId::MoreSubmenu,
                 &mut sy,
             );
             self.more_popover_submenu_scroll_y = sy;
@@ -1196,7 +1218,9 @@ impl AppUi {
         } else {
             self.volume_popover_anim_t
         };
-        if open_t <= 0.012 {
+        if open_t <= 0.012
+            && (self.glass_off() || (is_closing && !self.blossom_menus.volume.is_active()))
+        {
             return;
         }
         let Some((eff_anchor, computed)) = self.compute_volume_popover_geometry(area) else {
@@ -1238,26 +1262,24 @@ impl AppUi {
             });
         }
 
-        let pose = compute_turned_menu_pose(
+        let Some((morph_guard, _settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::Volume,
+            !is_closing,
             pop,
             eff_anchor,
             r.menu_radius(pop.w * 0.5),
             open_t,
             is_closing,
-            &self.menu_turns.volume,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.menu_turns.volume,
+            None,
+        ) else {
+            return;
+        };
+        if morph_guard.skip_items() {
+            Self::end_popover_morph_content(r, morph_guard);
             return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
         let vol = self.current_volume();
         let shown = self.player_fx.get(Fx::Volume).clamp(0.0, 1.0);
@@ -1325,7 +1347,9 @@ impl AppUi {
         } else {
             self.output_device_popover_anim_t
         };
-        if open_t <= 0.012 {
+        if open_t <= 0.012
+            && (self.glass_off() || (is_closing && !self.blossom_menus.output.is_active()))
+        {
             return;
         }
         let ios_blue = Color::rgb(10, 132, 255);
@@ -1402,29 +1426,35 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 44.0, morph_y - 16.0, 36.0, 32.0)
         };
-        let pose = compute_turned_menu_pose(
+        let Some((morph_guard, settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::Output,
+            !is_closing,
             pop,
             eff_anchor,
             r.menu_radius(26.0),
             open_t,
             is_closing,
-            &self.menu_turns.output,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.menu_turns.output,
+            None,
+        ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
             }
             return;
+        };
+        if morph_guard.skip_items() {
+            Self::end_popover_morph_content(r, morph_guard);
+            if !is_closing {
+                self.hit_regions.push(HitRegion {
+                    rect: normalize_anchor_32(eff_anchor, pop),
+                    action: UiAction::ToggleOutputDevicePopover,
+                });
+            } else {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
         r.draw_text(
             "输出设备",
@@ -1697,6 +1727,12 @@ impl AppUi {
         }
 
         Self::end_popover_morph_content(r, morph_guard);
+        if !is_closing && !settled_open {
+            self.hit_regions.push(HitRegion {
+                rect: normalize_anchor_32(eff_anchor, pop),
+                action: UiAction::ToggleOutputDevicePopover,
+            });
+        }
         if is_closing {
             self.hit_regions.truncate(hit_mark);
         }
@@ -1750,7 +1786,9 @@ impl AppUi {
     ) {
         let is_closing = !self.show_sidebar_footer_popover;
         let open_t = self.sidebar_footer_popover_t;
-        if open_t <= 0.008 {
+        if open_t <= 0.008
+            && (self.glass_off() || (is_closing && !self.blossom_menus.footer.is_active()))
+        {
             return;
         }
 
@@ -1801,27 +1839,33 @@ impl AppUi {
             }
         }
 
-        let pose = compute_turned_menu_pose(
+        let Some((guard, settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::Footer,
+            !is_closing,
             pop,
             anchor,
             r.menu_radius(22.0),
             open_t,
             is_closing,
-            &self.menu_turns.footer,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.menu_turns.footer,
+            None,
+        ) else {
             self.hit_regions.truncate(hit_mark);
             return;
+        };
+        if guard.skip_items() {
+            Self::end_popover_morph_content(r, guard);
+            if !is_closing {
+                self.hit_regions.push(HitRegion {
+                    rect: normalize_anchor_32(anchor, pop),
+                    action: UiAction::ToggleSidebarFooterPopover,
+                });
+            } else {
+                self.hit_regions.truncate(hit_mark);
+            }
+            return;
         }
-        let guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
         self.menu_nav.rows.clear();
         self.menu_nav.view = pop;
@@ -1959,6 +2003,12 @@ impl AppUi {
         );
 
         Self::end_popover_morph_content(r, guard);
+        if !is_closing && !settled_open {
+            self.hit_regions.push(HitRegion {
+                rect: normalize_anchor_32(anchor, pop),
+                action: UiAction::ToggleSidebarFooterPopover,
+            });
+        }
         if is_closing {
             self.hit_regions.truncate(hit_mark);
         }
@@ -2008,7 +2058,9 @@ impl AppUi {
         } else {
             self.context_menu_anim_t
         };
-        if open_t <= 0.008 {
+        if open_t <= 0.008
+            && (self.glass_off() || (is_closing && !self.blossom_menus.context.is_active()))
+        {
             if !is_closing {
                 self.context_menu = Some(cm);
             }
@@ -3579,7 +3631,14 @@ impl AppUi {
         if bottom_sheet {
             my = win_rect.bottom() - menu_h - 12.0;
         }
-        let computed_menu_r = RectF::new(mx, my, menu_w, menu_h);
+        let live_anchor = self.resolve_live_context_menu_anchor(&cm);
+        let use_blossom_top_left =
+            is_now_playing && cm.from_lyrics && !is_lyrics_translate && !bottom_sheet;
+        let computed_menu_r = if use_blossom_top_left {
+            compute_blossom_top_left_placement(live_anchor, menu_w, menu_h, win_rect).1
+        } else {
+            RectF::new(mx, my, menu_w, menu_h)
+        };
         let menu_r = if is_closing && cm.menu_rect.w > 10.0 && cm.menu_rect.h > 10.0 {
             cm.menu_rect
         } else {
@@ -3588,7 +3647,6 @@ impl AppUi {
         if !is_closing {
             cm.menu_rect = menu_r;
         }
-        let live_anchor = self.resolve_live_context_menu_anchor(&cm);
 
         let hit_mark = self.hit_regions.len();
         if !is_closing {
@@ -3603,24 +3661,49 @@ impl AppUi {
             });
         }
 
-        let popover_rad = r.menu_radius(if is_now_playing { 28.0 } else { 24.0 });
-        let pose = compute_turned_menu_pose(
+        let popover_rad = r.menu_radius(if use_blossom_top_left {
+            32.0
+        } else if is_now_playing {
+            28.0
+        } else {
+            24.0
+        });
+        let anchor_icon = if use_blossom_top_left {
+            Some((SfIcon::MoreDots, Color::rgba(255, 255, 255, 0.94)))
+        } else {
+            None
+        };
+        let Some((morph_guard, settled_open)) = self.begin_unified_menu_popover(
+            r,
+            BlossomMenuId::Context,
+            !is_closing,
             menu_r,
             live_anchor,
             popover_rad,
             open_t,
             is_closing,
-            &self.menu_turns.context,
-        );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+            self.menu_turns.context,
+            anchor_icon,
+        ) else {
+            if cm.from_lyrics {
+                r.set_light_mode(prev_r_light);
+            }
+            if is_closing {
+                self.hit_regions.truncate(hit_mark);
+                self.closing_context_menu = Some(cm);
+            } else {
+                self.context_menu = Some(cm);
+            }
+            return;
+        };
+        if morph_guard.skip_items() {
+            Self::end_popover_morph_content(r, morph_guard);
+            if !is_closing && !at_pointer {
+                self.hit_regions.push(HitRegion {
+                    rect: normalize_anchor_32(live_anchor, menu_r),
+                    action: UiAction::CloseContextMenu,
+                });
+            }
             if cm.from_lyrics {
                 r.set_light_mode(prev_r_light);
             }
@@ -3632,7 +3715,6 @@ impl AppUi {
             }
             return;
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, menu_r, &pose);
         let clip_r = menu_r.inset(0.0, if is_now_playing { 8.0 } else { 4.0 });
         let clipped = cm.max_scroll_y > 0.5;
         let left_pad = if is_now_playing { 10.0 } else { 8.0 };
@@ -3949,6 +4031,12 @@ impl AppUi {
             );
         }
         Self::end_popover_morph_content(r, morph_guard);
+        if !is_closing && !settled_open && !at_pointer {
+            self.hit_regions.push(HitRegion {
+                rect: normalize_anchor_32(live_anchor, menu_r),
+                action: UiAction::CloseContextMenu,
+            });
+        }
         let sub_want = !is_closing && cm.has_floating_submenu();
         let sub_spring = if self.settings.reduce_motion {
             if sub_want { 1.0 } else { 0.0 }
@@ -3960,15 +4048,17 @@ impl AppUi {
         } else {
             sub_spring
         };
+        let sub_blossom_active =
+            !self.glass_off() && self.blossom_menus.context_submenu.is_active();
         let active_sub_kind = if cm.has_floating_submenu() {
             cm.floating_submenu()
-        } else if sub_t > 0.012 {
+        } else if sub_t > 0.012 || sub_blossom_active {
             cm.last_floating_submenu
         } else {
             0u8
         };
         let mut rendered_sub = false;
-        if sub_t > 0.012 && active_sub_kind != 0 {
+        if (sub_t > 0.012 || sub_blossom_active) && active_sub_kind != 0 {
             let (live_anchor_row, has_gutter, key_prefix, sub_items_vec): (
                 RectF,
                 bool,
@@ -4041,6 +4131,7 @@ impl AppUi {
                     !sub_want,
                     !is_closing && sub_want,
                     self.menu_turns.context_submenu,
+                    BlossomMenuId::ContextSubmenu,
                     &mut cm.submenu_scroll_y,
                 );
                 cm.submenu_max_scroll_y = max_sy;
@@ -4078,6 +4169,7 @@ impl AppUi {
         is_closing: bool,
         emit_hits: bool,
         turn: MenuTurn,
+        blossom_id: BlossomMenuId,
         scroll_y: &mut f32,
     ) -> (RectF, f32) {
         let has_icons = items
@@ -4184,20 +4276,24 @@ impl AppUi {
             parent_rect.x - 10.0
         };
         let morph_anchor = RectF::new(edge_x, anchor_row.y, 20.0, anchor_row.h.max(24.0));
-        let pose =
-            compute_turned_menu_pose(sub_r, morph_anchor, r.menu_radius(24.0), open_t, is_closing, &turn);
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
-        if pose.alpha <= 0.015 {
+        let Some((morph_guard, _settled_open)) = self.begin_unified_menu_popover(
+            r,
+            blossom_id,
+            !is_closing,
+            sub_r,
+            morph_anchor,
+            r.menu_radius(24.0),
+            open_t,
+            is_closing,
+            turn,
+            None,
+        ) else {
+            return (sub_r, max_scroll_y);
+        };
+        if morph_guard.skip_items() {
+            Self::end_popover_morph_content(r, morph_guard);
             return (sub_r, max_scroll_y);
         }
-        let morph_guard = self.begin_liquid_glass_more_content(r, sub_r, &pose);
         let clip_r = sub_r.inset(0.0, 6.0);
         if clipped {
             r.push_clip(clip_r);

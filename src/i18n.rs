@@ -624,6 +624,63 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("沉浸式窗口边框圆角", ["沉浸式視窗邊框圓角", "Window Corner Radius", "ウィンドウ角丸半径", "창 모서리 둥글기"]),
         ("液态玻璃材质", ["液態玻璃材質", "Liquid Glass Material", "リキッドガラス質感", "리퀴드 글래스 재질"]),
         ("液态玻璃风格", ["液態玻璃風格", "Liquid Glass Style", "Liquid Glass のスタイル", "리퀴드 글래스 스타일"]),
+        ("液态玻璃不透明度", ["液態玻璃不透明度", "Liquid Glass Opacity", "Liquid Glass の不透明度", "리퀴드 글래스 불투명도"]),
+        ("背景模糊散光", ["背景模糊散光", "Background Blur Scatter", "背景ぼかし散光", "배경 블러 산광"]),
+        ("开启宽范围环境模糊散光，关闭后画面更通透锐利", [
+            "開啟寬範圍環境模糊散光，關閉後畫面更通透銳利",
+            "Enables wide ambient diffuse blur scatter; turn off for crisper, clearer glass",
+            "広範囲の拡散ぼかし散光を有効化（オフにするとより透明でシャープな表示）",
+            "넓은 범위의 환경 확산 블러를 켭니다. 끄면 더 맑고 선명해집니다"
+        ]),
+        ("滚轮或拖动预览页 · 实时对比折射、模糊与散光", [
+            "滾輪或拖動預覽頁 · 即時對比折射、模糊與散光",
+            "Scroll or drag preview · compare refraction, blur, and scatter live",
+            "スクロール／ドラッグでプレビュー · 屈折・ぼかし・散光をリアルタイム比較",
+            "미리 보기 스크롤/드래그 · 굴절, 블러, 산광 실시간 비교"
+        ]),
+        ("清透", ["清透", "Clear", "クリア", "투명"]),
+        ("厚实", ["厚實", "Tinted", "濃密", "불투명"]),
+        ("环形主楼", ["環形主樓", "Main Ring", "環状本棟", "원형 본관"]),
+        ("原生橡树", ["原生橡樹", "Native Oaks", "自生オーク", "자생 참나무"]),
+        ("清洁能源", ["清潔能源", "Clean Energy", "再生可能エネルギー", "청정 에너지"]),
+        ("曲面玻璃与自然采光", ["曲面玻璃與自然採光", "Curved Glass & Daylight", "曲面ガラスと自然光", "곡면 유리와 자연광"]),
+        ("悬挑白色屋檐与深色竖框映照晴空与草坪，为液态玻璃提供丰富明暗边界折射。", [
+            "懸挑白色屋簷與深色豎框映照晴空與草坪，為液態玻璃提供豐富明暗邊界折射。",
+            "Cantilevered white overhangs and dark mullions mirror sky and lawn, showcasing edge refraction.",
+            "白い庇とダークマリオンが空と芝生を映し、エッジ屈折の境界を際立たせます。",
+            "캔틸레버 지붕과 어두운 프레임이 하늘과 잔디를 비추어 가장자리 굴절을 선명하게 보여줍니다."
+        ]),
+        ("彩虹拱门与中央林地", ["彩虹拱門與中央林地", "Rainbow Arch & Courtyard", "レインボーアーチと中庭", "무지개 아치와 안뜰"]),
+        ("高饱和彩虹光谱与水面倒影穿行于浮层玻璃背后，直观呈现模糊半径与散光效果。", [
+            "高飽和彩虹光譜與水面倒影穿行於浮層玻璃背後，直觀呈現模糊半徑與散光效果。",
+            "Vivid spectrum bands and pond reflections glide beneath floating glass to highlight blur and scatter.",
+            "鮮やかな虹色のアーチと水面の反射がガラス背後を流れ、ぼかしと散光の違いを体感できます。",
+            "선명한 무지개 스펙트럼과 연못 반영이 유리 뒤로 지나가며 블러와 산광 차이를 보여줍니다."
+        ]),
+        ("滑动对比亮部、暗部与高饱和色彩下的折射、模糊与散光表现", [
+            "滑動對比亮部、暗部與高飽和色彩下的折射、模糊與散光表現",
+            "Scroll to compare refraction, blur, and scatter over bright, dark, and vivid backdrops",
+            "明部・暗部・高彩度の背景上で屈折・ぼかし・散光を比較できます",
+            "밝고 어둡거나 선명한 배경 위에서 굴절, 블러, 산광을 비교해 보세요"
+        ]),
+        ("实时预览液态玻璃在明亮天空、建筑与文字上的折射和通透表现", [
+            "即時預覽液態玻璃在明亮天空、建築與文字上的折射與通透表現",
+            "Live preview of Liquid Glass refraction and clarity across sky, architecture, and text",
+            "明るい空・建築・テキスト越しに Liquid Glass の屈折と透明度をリアルタイム表示",
+            "밝은 하늘, 건축물, 텍스트 위에서 리퀴드 글래스 굴절과 투명도를 실시간 미리 보기"
+        ]),
+        ("加利福尼亚州库比蒂诺 · 环形生态园区", [
+            "加利福尼亞州庫比蒂諾 · 環形生態園區",
+            "Cupertino, California · Circular Campus",
+            "カリフォルニア州クパチーノ · 環状キャンパス",
+            "캘리포니아주 쿠퍼티노 · 원형 캠퍼스"
+        ]),
+        ("环形曲面玻璃与大片原生橡树林融为一体，自然日光穿透通透立面，展现层次丰富的折射与模糊质感。", [
+            "環形曲面玻璃與大片原生橡樹林融為一體，自然日光穿透通透立面，展現層次豐富的折射與模糊質感。",
+            "Curved glass canopies meet native California oaks, letting natural daylight reveal layered refraction and frosted depth.",
+            "湾曲したガラスファサードとカリフォルニアのオーク林が調和し、自然光が豊かな屈折と柔らかなぼかしを映し出します。",
+            "곡면 유리 캐노피와 캘리포니아 참나무 숲이 어우러져 자연광 속에서 다층적인 굴절과 블러 질감을 보여줍니다."
+        ]),
         ("自适应", ["自適應", "Adaptive", "自動", "자동"]),
         ("清澈通透", ["清澈通透", "Clear", "クリア", "투명"]),
         ("柔和磨砂", ["柔和磨砂", "Frosted", "フロスト", "반투명"]),
