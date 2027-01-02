@@ -1715,6 +1715,122 @@ pub struct BlossomMenuGlassParams {
     pub window_h_px: u32,
 }
 
+struct BlossomPreset {
+    blur_radius: f32,
+    blur_fill_radius: f32,
+    blur_fill_scale: f32,
+    inner_ref: f32,
+    inner_h_max: f32,
+    outer_opacity: f32,
+    aberration: f32,
+    ovalization: f32,
+    luma_min: f32,
+    luma_max: f32,
+    saturation: f32,
+    base_tint: [f32; 4],
+    bleed_luma_min: f32,
+    bleed_luma_max: f32,
+    bleed_sat: f32,
+    edge_bleed: f32,
+    edr_gain: f32,
+    key_spread_deg: f32,
+    shadow_opacity_base: f32,
+}
+
+fn resolve_blossom_preset(tuning: LiquidGlassTuning, is_light: bool) -> BlossomPreset {
+    let mut p = match tuning.style {
+        LiquidGlassStyle::Clear => BlossomPreset {
+            blur_radius: 1.5,
+            blur_fill_radius: 4.0,
+            blur_fill_scale: 0.30,
+            inner_ref: -68.0,
+            inner_h_max: 22.0,
+            outer_opacity: 0.72,
+            aberration: if tuning.dispersion_strength <= 0.001 {
+                0.0
+            } else {
+                9.0 * tuning.dispersion_strength
+            },
+            ovalization: 0.30,
+            luma_min: if is_light { 0.35 } else { 0.06 },
+            luma_max: if is_light { 1.03 } else { 1.08 },
+            saturation: if is_light { 1.18 } else { 1.32 },
+            base_tint: if is_light {
+                [1.0, 1.0, 1.0, 0.16]
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            },
+            bleed_luma_min: if is_light { 0.9 } else { 0.125 },
+            bleed_luma_max: if is_light { 1.0 } else { 0.5 },
+            bleed_sat: if is_light { 1.2 } else { 1.0 },
+            edge_bleed: 0.65,
+            edr_gain: 1.3,
+            key_spread_deg: if is_light { 106.0 } else { 75.0 },
+            shadow_opacity_base: 0.55,
+        },
+        LiquidGlassStyle::Auto => BlossomPreset {
+            blur_radius: 4.0,
+            blur_fill_radius: 16.0,
+            blur_fill_scale: 1.0,
+            inner_ref: -60.0,
+            inner_h_max: 20.0,
+            outer_opacity: 0.6,
+            aberration: if tuning.dispersion_strength > 1.05 {
+                (tuning.dispersion_strength - 1.0) * 6.0
+            } else {
+                0.0
+            },
+            ovalization: 0.25,
+            luma_min: if is_light { 0.4 } else { 0.125 },
+            luma_max: if is_light { 1.03 } else { 1.1 },
+            saturation: if is_light { 1.2 } else { 1.4 },
+            base_tint: if is_light {
+                [1.0, 1.0, 1.0, 0.2]
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            },
+            bleed_luma_min: if is_light { 0.9 } else { 0.125 },
+            bleed_luma_max: if is_light { 1.0 } else { 0.5 },
+            bleed_sat: if is_light { 1.2 } else { 1.0 },
+            edge_bleed: if is_light { 0.5 } else { 0.8 },
+            edr_gain: 1.2,
+            key_spread_deg: if is_light { 106.0 } else { 75.0 },
+            shadow_opacity_base: 0.6,
+        },
+        LiquidGlassStyle::Frosted => BlossomPreset {
+            blur_radius: 6.0,
+            blur_fill_radius: 20.0,
+            blur_fill_scale: 1.0,
+            inner_ref: -48.0,
+            inner_h_max: 18.0,
+            outer_opacity: 0.45,
+            aberration: if tuning.dispersion_strength > 1.05 {
+                (tuning.dispersion_strength - 1.0) * 6.0
+            } else {
+                0.0
+            },
+            ovalization: 0.25,
+            luma_min: if is_light { 0.4 } else { 0.125 },
+            luma_max: if is_light { 1.03 } else { 1.1 },
+            saturation: if is_light { 1.2 } else { 1.4 },
+            base_tint: if is_light {
+                [1.0, 1.0, 1.0, 0.34]
+            } else {
+                [0.12, 0.12, 0.14, 0.18]
+            },
+            bleed_luma_min: if is_light { 0.9 } else { 0.125 },
+            bleed_luma_max: if is_light { 1.0 } else { 0.5 },
+            bleed_sat: if is_light { 1.2 } else { 1.0 },
+            edge_bleed: if is_light { 0.35 } else { 0.55 },
+            edr_gain: 1.2,
+            key_spread_deg: if is_light { 106.0 } else { 75.0 },
+            shadow_opacity_base: 0.6,
+        },
+    };
+    p.inner_ref *= tuning.refraction_strength;
+    p
+}
+
 /// Parameters for the 1:1 Blossom `shader_02.sksl` foreground lensing pass.
 #[derive(Clone, Copy, Debug)]
 pub struct BlossomFgParams {
@@ -1825,6 +1941,9 @@ cbuffer BlossomGlassCB : register(b0) {
     float4 uRichCM0;
     float4 uRichCM1;
     float4 uRichCM2;
+    float4 uSolidBg;             // (r, g, b, enabled > 0.5) sRGB solid backdrop fast path
+    float4 uInteract;            // (hoverT, pressT, causticStrength, pad)
+    float4 uCausticPt;           // (causticPtX, causticPtY, 0, 0) in logical DIPs
 };
 
 struct PSIn {
@@ -1871,8 +1990,12 @@ float lodForRadius(float radius) {
 }
 
 float4 samplePyramidLOD(float2 pt, float lod) {
-    float cLod = clamp(lod, 0.0, uViewportInfo.y);
-    return gPyr.SampleLevel(gLin, ptToUV(pt), cLod);
+    float4 outVal = float4(uSolidBg.rgb, 1.0);
+    if (uSolidBg.a <= 0.5) {
+        float cLod = clamp(lod, 0.0, uViewportInfo.y);
+        outVal = gPyr.SampleLevel(gLin, ptToUV(pt), cLod);
+    }
+    return outVal;
 }
 
 float4 sampleAtRadius(float2 pt, float radius) {
@@ -2127,29 +2250,40 @@ float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
         }
     }
 
-    // Live adaptive backdrop luminance
-    float bgLum = uClampLum.z >= 0.0
-        ? uClampLum.z
-        : dot(straightRgb(samplePyramidLOD(uPlatterGeom.xy, min(6.0, uViewportInfo.y))), float3(0.2126, 0.7152, 0.0722));
+    // Live adaptive backdrop luminance (spatially smooth 5-tap + center blend, pivot 0.40)
+    float lumProbeLod = min(6.0, uViewportInfo.y);
+    float2 minP = uPlatterGeom.xy - uPlatterGeom.zw;
+    float2 maxP = uPlatterGeom.xy + uPlatterGeom.zw;
+    float2 clampedP = clamp(pPt, minP, maxP);
+    float2 tapOff = min(uPlatterGeom.zw * 0.5, float2(28.0, 20.0));
+    float3 lumAvg = 0.28 * straightRgb(samplePyramidLOD(clampedP, lumProbeLod))
+                  + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP + float2( tapOff.x, 0.0), minP, maxP), lumProbeLod))
+                  + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP - float2( tapOff.x, 0.0), minP, maxP), lumProbeLod))
+                  + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP + float2(0.0,  tapOff.y), minP, maxP), lumProbeLod))
+                  + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP - float2(0.0,  tapOff.y), minP, maxP), lumProbeLod));
+    float localLum = dot(lumAvg, float3(0.2126, 0.7152, 0.0722));
+    float centerLum = dot(straightRgb(samplePyramidLOD(uPlatterGeom.xy, lumProbeLod)), float3(0.2126, 0.7152, 0.0722));
+    float bgLum = uClampLum.z >= 0.0 ? uClampLum.z : lerp(centerLum, localLum, 0.78);
     float bfDark = isLight > 0.5 ? 0.9 : 0.0;
     float bfLight = isLight > 0.5 ? 0.0 : 0.9;
     float bfNorm = 0.5;
     float4 adaptTint = float4(0.0, 0.0, 0.0, 0.0);
-    if (bgLum < 0.5) {
-        float u = saturate1(bgLum * 2.0);
+    static const float kAdaptPivot = 0.40;
+    if (bgLum < kAdaptPivot) {
+        float u = saturate1(bgLum / kAdaptPivot);
         float sc = 0.75 + 0.25 * u;
         bfDark *= sc;
         bfLight *= sc;
         bfNorm = (1.0 - u) * 0.25 + u * 0.5;
-    } else if (bgLum > 0.5) {
-        float u = saturate1((bgLum - 0.5) * 2.0);
+    } else if (bgLum > kAdaptPivot) {
+        float u = saturate1((bgLum - kAdaptPivot) / (1.0 - kAdaptPivot));
         bfDark = lerp(bfDark, 0.9, u);
         bfLight = lerp(bfLight, 0.9, u);
         bfNorm = lerp(0.5, 1.0, u);
         if (isLight > 0.5) {
             adaptTint = float4(1.0, 1.0, 1.0, 0.375 * u);
         } else {
-            adaptTint = float4(0.125, 0.125, 0.125, 0.5 * u);
+            adaptTint = float4(0.125, 0.125, 0.125, 0.54 * u);
         }
     }
 
@@ -2229,6 +2363,27 @@ float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
             float dQuart = dBase * dBase;
             dQuart *= dQuart;
             face = lerp(face, bleed, dQuart * edgeT * uEdgeBleed1.z);
+        }
+
+        if (uInteract.x > 0.001) {
+            if (isLight > 0.5) {
+                face = lerp(face, float3(1.0, 1.0, 1.0), uInteract.x * 0.22);
+            } else {
+                face = lerp(face, min(face + float3(0.11, 0.11, 0.12), float3(1.0, 1.0, 1.0)), uInteract.x * 0.75);
+            }
+        }
+        if (uInteract.y > 0.001) {
+            if (isLight > 0.5) {
+                face = lerp(face, face * 0.90, uInteract.y * 0.45);
+            } else {
+                face = lerp(face, min(face + float3(0.08, 0.08, 0.09), float3(1.0, 1.0, 1.0)), uInteract.y * 0.65);
+            }
+        }
+        if (uInteract.z > 0.001) {
+            float2 cDelta = pPt - uCausticPt.xy;
+            float cRad = max(min(uPlatterGeom.z, uPlatterGeom.w) * 1.45, 26.0);
+            float cGlow = exp(-dot(cDelta, cDelta) / (2.0 * cRad * cRad)) * uInteract.z;
+            face = min(face + float3(1.0, 1.0, 1.0) * (cGlow * (isLight > 0.5 ? 0.18 : 0.24)), float3(1.0, 1.0, 1.0));
         }
 
         float4 faceOut = float4(face, faceA);
@@ -2607,6 +2762,9 @@ struct BlossomGlassCB {
     rich_params0: [f32; 4],
     rich_params1: [f32; 4],
     rich_cm: [[f32; 4]; 3],
+    solid_bg: [f32; 4],
+    interact: [f32; 4],
+    caustic_pt: [f32; 4],
 }
 
 #[repr(C)]
@@ -3077,6 +3235,12 @@ fn mip_count_for_blossom(w: u32, h: u32) -> u32 {
     (32 - max_dim.leading_zeros()).clamp(1, 9)
 }
 
+#[inline]
+fn mip_count_for_max(w: u32, h: u32, max_mips: u32) -> u32 {
+    let max_dim = w.max(h).max(1);
+    (32 - max_dim.leading_zeros()).clamp(1, max_mips.max(1))
+}
+
 /// Tight horizontal capture ROI `(x0, width)` for a top/bottom glass strip, given the glass
 /// x-spans (physical px) that will sample it. The union is padded by `48 DIP` (covers rim
 /// reflection reach, interface probes and blur footprint) and snapped outward to 16 px so every
@@ -3216,10 +3380,15 @@ impl BackdropPyramid {
     /// Creates a pyramid backing of `width x height`. Prefers a `B8G8R8A8_TYPELESS` texture
     /// with `_UNORM_SRGB` mip views (hardware sRGB linearize/encode in the downsample pass),
     /// falling back cleanly to the reference `B8G8R8A8_UNORM` texture if any view is rejected.
-    fn create(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, String> {
-        match Self::create_with(device, width, height, true, 5) {
+    fn create_for_slot(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        max_mips: u32,
+    ) -> Result<Self, String> {
+        match Self::create_with(device, width, height, true, max_mips) {
             Ok(p) => Ok(p),
-            Err(_) => Self::create_with(device, width, height, false, 5),
+            Err(_) => Self::create_with(device, width, height, false, max_mips),
         }
     }
 
@@ -3774,7 +3943,7 @@ impl LiquidGlassGpu {
             b"ps_4_0\0",
         )?;
         let ps_blossom_glass_bc = compile_cached_glass_hlsl(
-            "lg_ps_blossom_menu_glass",
+            "lg_ps_blossom_menu_glass_v2",
             HLSL_PS_BLOSSOM_MENU_GLASS,
             b"blossom_menu_glass.hlsl\0",
             b"ps_4_0\0",
@@ -4266,6 +4435,11 @@ impl LiquidGlassGpu {
             };
             // `LocalRegion` (spring-morphing popovers / menus / modals) uses a 64 px bucketed
             // high-watermark backing; strips and full-window captures keep exact-size backings.
+            let max_mips = if matches!(slot, GlassBackdropSlot::FullWindow | GlassBackdropSlot::LocalRegion) {
+                7
+            } else {
+                5
+            };
             let bucketed = matches!(slot, GlassBackdropSlot::LocalRegion);
             let need_realloc = match slot_opt {
                 Some(pyr) if bucketed => {
@@ -4285,7 +4459,7 @@ impl LiquidGlassGpu {
                 } else {
                     (w, h)
                 };
-                match BackdropPyramid::create(&device, cw, ch) {
+                match BackdropPyramid::create_for_slot(&device, cw, ch, max_mips) {
                     Ok(pyr) => *slot_opt = Some(pyr),
                     Err(_) => return false,
                 }
@@ -4297,7 +4471,7 @@ impl LiquidGlassGpu {
             pyr.origin_y_px = src_y as f32;
             pyr.used_w = w;
             pyr.used_h = h;
-            pyr.used_mips = mip_count_for(w, h).min(pyr.mip_levels);
+            pyr.used_mips = mip_count_for_max(w, h, max_mips).min(pyr.mip_levels);
             let dst_tex = pyr.tex.clone();
             let mip_levels = pyr.used_mips;
             let cap_w = pyr.width;
@@ -5187,132 +5361,42 @@ impl LiquidGlassGpu {
         let atlas_rtv = atlas.rtv.clone();
 
         let tuning = params.tuning.clamped();
-        let is_clear = matches!(tuning.style, LiquidGlassStyle::Clear);
         let is_light = params.light_mode;
-
-        let (
-            blur_radius,
-            blur_fill_radius,
-            blur_fill_scale,
-            mut inner_ref,
-            inner_h_max,
-            outer_opacity,
-            mut aberration,
-            ovalization,
-            luma_min,
-            luma_max,
-            saturation,
-            base_tint,
-            bleed_luma_min,
-            bleed_luma_max,
-            bleed_sat,
-            edge_bleed,
-            edr_gain,
-            key_spread_deg,
-            shadow_opacity_base,
-        ) = if is_clear {
-            (
-                1.5f32,
-                4.0f32,
-                0.3f32,
-                -68.0f32,
-                22.0f32,
-                0.72f32,
-                9.0 * tuning.dispersion_strength,
-                0.30f32,
-                if is_light { 0.35 } else { 0.06 },
-                if is_light { 1.03 } else { 1.08 },
-                if is_light { 1.18 } else { 1.32 },
-                if is_light {
-                    [1.0f32, 1.0, 1.0, 0.16]
-                } else {
-                    [0.0, 0.0, 0.0, 0.0]
-                },
-                if is_light { 0.9 } else { 0.125 },
-                if is_light { 1.0 } else { 0.5 },
-                if is_light { 1.2 } else { 1.0 },
-                0.65f32,
-                1.3f32,
-                if is_light { 106.0 } else { 75.0 },
-                0.55f32,
-            )
-        } else if is_light {
-            (
-                4.0,
-                16.0,
-                1.0,
-                -60.0,
-                20.0,
-                0.6,
-                if tuning.dispersion_strength > 1.05 {
-                    (tuning.dispersion_strength - 1.0) * 6.0
-                } else {
-                    0.0
-                },
-                0.25,
-                0.4,
-                1.03,
-                1.2,
-                [1.0, 1.0, 1.0, 0.2],
-                0.9,
-                1.0,
-                1.2,
-                0.5,
-                1.2,
-                106.0,
-                0.6,
-            )
-        } else {
-            (
-                4.0,
-                16.0,
-                1.0,
-                -60.0,
-                20.0,
-                0.6,
-                if tuning.dispersion_strength > 1.05 {
-                    (tuning.dispersion_strength - 1.0) * 6.0
-                } else {
-                    0.0
-                },
-                0.25,
-                0.125,
-                1.1,
-                1.4,
-                [0.0, 0.0, 0.0, 0.0],
-                0.125,
-                0.5,
-                1.0,
-                0.8,
-                1.2,
-                75.0,
-                0.6,
-            )
-        };
-        inner_ref *= tuning.refraction_strength;
-        if is_clear && tuning.dispersion_strength <= 0.001 {
-            aberration = 0.0;
-        }
+        let preset = resolve_blossom_preset(tuning, is_light);
         let tint_rgba = match tuning.user_tint {
             Some(ut) => {
-                let (rgb, a) = ut.glaze_over([base_tint[0], base_tint[1], base_tint[2]], base_tint[3]);
+                let (rgb, a) = ut.glaze_over(
+                    [preset.base_tint[0], preset.base_tint[1], preset.base_tint[2]],
+                    preset.base_tint[3],
+                );
                 [rgb[0], rgb[1], rgb[2], a]
             }
-            None => base_tint,
+            None => preset.base_tint,
         };
 
         let min_dim_raw = snap.platter.w.min(snap.platter.h).max(0.0);
         let shape_h = snap.platter.h.max(1.0);
         let size_u = ((min_dim_raw - 64.0) / 96.0).clamp(0.0, 1.0);
-        let inner_amt = inner_ref.max(-0.5 * min_dim_raw);
-        let inner_h = (0.25 * min_dim_raw).clamp(1.0, inner_h_max);
+        let inner_amt = preset.inner_ref.max(-0.5 * min_dim_raw);
+        let inner_h = (0.25 * min_dim_raw).clamp(1.0, preset.inner_h_max);
         let outer_amt = (0.25 * min_dim_raw).max(16.0);
         let outer_h = (0.20 * min_dim_raw).max(16.0);
         let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
 
-        let face_cm = build_ycbcr_color_matrix(luma_min, luma_max, saturation, tint_rgba, None);
-        let bleed_cm =
-            build_ycbcr_color_matrix(bleed_luma_min, bleed_luma_max, bleed_sat, [0.0; 4], None);
+        let face_cm = build_ycbcr_color_matrix(
+            preset.luma_min,
+            preset.luma_max,
+            preset.saturation,
+            tint_rgba,
+            None,
+        );
+        let bleed_cm = build_ycbcr_color_matrix(
+            preset.bleed_luma_min,
+            preset.bleed_luma_max,
+            preset.bleed_sat,
+            [0.0; 4],
+            None,
+        );
         let shadow_cm = build_ycbcr_color_matrix(0.0, 1.0, 1.0, [0.0, 0.0, 0.0, 0.3], None);
         let rich_cm =
             build_ycbcr_color_matrix(0.125, 0.9, 1.0, [0.0; 4], Some([0.15, 0.15, 0.15, 1.0]));
@@ -5350,7 +5434,7 @@ impl LiquidGlassGpu {
                 snap.platter.w * 0.5,
                 snap.platter.h * 0.5,
             ],
-            platter_params: [snap.platter.r, 1.0, 1.0, ovalization],
+            platter_params: [snap.platter.r, 1.0, 1.0, preset.ovalization],
             aux_geom: [
                 snap.aux.cx,
                 snap.aux.cy,
@@ -5359,19 +5443,19 @@ impl LiquidGlassGpu {
             ],
             aux_params: [snap.aux.r, snap.smooth_k, snap.aux_weight, snap.lens],
             refract0: [inner_amt, 1.0 / inner_h, outer_amt, 1.0 / outer_h],
-            refract1: [-1.0, 0.0, outer_opacity, (blur_radius * 0.5) * size_u * dpr],
+            refract1: [-1.0, 0.0, preset.outer_opacity, (preset.blur_radius * 0.5) * size_u * dpr],
             blur_alpha: [1.0, 0.5, 0.0, -0.5],
             blur_distance: [-0.5 * shape_h, -1.0, 0.0, 0.0],
             blur_fill: [
-                if blur_fill_radius > 0.01 { blur_fill_scale } else { 0.0 },
-                (blur_fill_radius * 0.5) * dpr,
+                if preset.blur_fill_radius > 0.01 { preset.blur_fill_scale } else { 0.0 },
+                (preset.blur_fill_radius * 0.5) * dpr,
                 1.0,
                 if is_light { 0.0 } else { 1.0 - lerp(0.6, 0.4, size_u) },
             ],
             face_cm,
             bleed_cm,
             edge_bleed0: [
-                if edge_bleed > 0.001 { 1.0 } else { 0.0 },
+                if preset.edge_bleed > 0.001 { 1.0 } else { 0.0 },
                 0.35 * min_dim_raw,
                 1.0 / (0.35 * min_dim_raw).max(1.0),
                 (0.35 * min_dim_raw).min(160.0) * 0.5 * dpr,
@@ -5379,19 +5463,19 @@ impl LiquidGlassGpu {
             edge_bleed1: [
                 -0.35 * min_dim_raw,
                 0.0,
-                lerp(0.0, edge_bleed, size_u),
+                lerp(0.0, preset.edge_bleed, size_u),
                 if is_light { -1.0 } else { 1.0 },
             ],
             edge_bleed2: [
                 if is_light { 1.0 } else { 0.0 },
-                aberration,
+                preset.aberration,
                 1.0 / (inner_h * 1.15).max(4.0),
                 -0.5,
             ],
             aberr_shadow: [
                 k_diag,
                 k_diag,
-                (shadow_opacity_base / 0.6) * (0.56 * size_u + 0.04) * params.shadow_scale.clamp(0.0, 1.5),
+                (preset.shadow_opacity_base / 0.6) * (0.56 * size_u + 0.04) * params.shadow_scale.clamp(0.0, 1.5),
                 shadow_rad * 0.5 * dpr,
             ],
             shadow_geom: [
@@ -5404,19 +5488,307 @@ impl LiquidGlassGpu {
             shadow_key: [0.0, -k_diag, -k_diag, kf_h],
             key_params: [
                 -kf_h,
-                (key_spread_deg * (std::f32::consts::PI / 180.0)).cos(),
+                (preset.key_spread_deg * (std::f32::consts::PI / 180.0)).cos(),
                 0.5,
                 kf_bias,
             ],
-            clamp_lum: [1.2, 1.0, -1.0, edr_gain],
+            clamp_lum: [1.2, 1.0, -1.0, preset.edr_gain],
             rich_params0: [1.0, rich_angle.cos(), 0.0, 8.0],
             rich_params1: [(rich_angle * 0.65).cos(), 1.0 / 0.075 - 2.0, 0.75, 1.2],
             rich_cm,
+            solid_bg: [0.0; 4],
+            interact: [0.0; 4],
+            caustic_pt: [0.0; 4],
         };
 
+        self.dispatch_blossom_glass_tile(atlas_rtv, Some(pyr_srv), tx, ty, tile_w, tile_h, dst_x, dst_y, &cb)
+    }
+
+    /// Renders any unified Liquid Glass surface (MiniPlayer bar, Top Bar buttons, inline pills,
+    /// inputs, compact tab lens, dialogs, lyrics controls) through the exact same Blossom
+    /// `CASDFGlass` shader as popovers & menus, reusing existing backdrop strip/full/local
+    /// pyramids or `SolidColor` with zero extra capture flushes.
+    pub fn render_blossom_surface(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        slot: GlassBackdropSlot,
+        params: &GlassSurfaceParams,
+        dc_flush_seq: u64,
+    ) -> Result<RenderedGlassTile, GlassRenderError> {
+        let dpr = params.dpr.max(1.0);
+        let rw_px = params.rect_px.w.max(2.0);
+        let rh_px = params.rect_px.h.max(2.0);
+        let w_dip = (rw_px / dpr).max(2.0);
+        let h_dip = (rh_px / dpr).max(2.0);
+        let cx_dip = (params.rect_px.x + rw_px * 0.5) / dpr;
+        let cy_dip = (params.rect_px.y + rh_px * 0.5) / dpr;
+        let min_dim = w_dip.min(h_dip);
+        let r_dip = (params.radius_px / dpr).clamp(0.0, min_dim * 0.5);
+        let surf_u = ((min_dim - 28.0) / 110.0).clamp(0.0, 1.0);
+        let is_light = params.light_mode;
+
+        let caller_sh = (params.shadow_close_a.max(0.0) + params.shadow_far_a.max(0.0)).min(1.0);
+        let has_shadow = caller_sh > 0.004;
+        let (shadow_rad, shadow_opacity, shadow_off_y, pad_dip) = if has_shadow {
+            let sr = if is_light {
+                (12.0 + 20.0 * surf_u).clamp(12.0, 32.0)
+            } else {
+                (10.0 + 24.0 * surf_u).clamp(10.0, 34.0)
+            };
+            let so = if is_light {
+                (caller_sh * 2.5).clamp(0.04, 0.30)
+            } else {
+                (caller_sh * 2.3).clamp(0.04, 0.52)
+            };
+            let oy = (params.shadow_dy_dip.max(0.5) * 2.0).clamp(2.0, 8.0);
+            (sr, so, oy, (2.0 * sr + 4.0).ceil())
+        } else {
+            (8.0, 0.0, 0.0, 4.0)
+        };
+
+        let pad_px = (pad_dip * dpr).ceil() as u32;
+        let extra_bot_px = if has_shadow {
+            (shadow_off_y * dpr).ceil() as u32
+        } else {
+            0
+        };
+        let tile_w = (rw_px.ceil() as u32).saturating_add(pad_px * 2).max(4);
+        let tile_h = (rh_px.ceil() as u32)
+            .saturating_add(pad_px * 2)
+            .saturating_add(extra_bot_px)
+            .max(4);
+        if tile_w > 4092 || tile_h > 2044 {
+            return Err(GlassRenderError::Unavailable);
+        }
+        if !self.ensure_atlas_for(dc, tile_w, tile_h) {
+            return Err(GlassRenderError::Unavailable);
+        }
+
+        let (solid_bg, pyr_srv, bg_ox, bg_oy, bg_used_w, bg_used_h, bg_cap_w, bg_cap_h, bg_used_mips) =
+            if params.solid_bg.is_some() || matches!(slot, GlassBackdropSlot::SolidColor) {
+                let sb = params.solid_bg.unwrap_or(Color::rgba(0, 0, 0, 1.0));
+                ([sb.r, sb.g, sb.b, 1.0], None, 0.0f32, 0.0f32, 128.0f32, 128.0f32, 128.0f32, 128.0f32, 1.0f32)
+            } else {
+                let Some(pyr) = self.slot_ref(slot) else {
+                    return Err(GlassRenderError::Unavailable);
+                };
+                (
+                    [0.0; 4],
+                    Some(pyr.full_srv.clone()),
+                    pyr.origin_x_px,
+                    pyr.origin_y_px,
+                    pyr.used_w.max(1) as f32,
+                    pyr.used_h.max(1) as f32,
+                    pyr.width.max(1) as f32,
+                    pyr.height.max(1) as f32,
+                    pyr.used_mips.max(1) as f32,
+                )
+            };
+
+        let Some(atlas) = self.atlas.as_mut() else {
+            return Err(GlassRenderError::Unavailable);
+        };
+        atlas.reset_if_flushed(dc_flush_seq);
+        let Some((tx, ty)) = atlas.alloc(tile_w, tile_h) else {
+            return Err(GlassRenderError::AtlasFull);
+        };
+        let atlas_rtv = atlas.rtv.clone();
+
+        let dst_x = params.rect_px.x.floor() - pad_px as f32;
+        let dst_y = params.rect_px.y.floor() - pad_px as f32;
+
+        let tuning = params.tuning.clamped();
+        let is_clear = matches!(tuning.style, LiquidGlassStyle::Clear);
+        let preset = resolve_blossom_preset(tuning, is_light);
+
+        let is_chromatic = (params.tint.r.max(params.tint.g).max(params.tint.b)
+            - params.tint.r.min(params.tint.g).min(params.tint.b))
+            > 0.12
+            && params.tint.a > 0.15;
+        let tint_rgba = if is_chromatic {
+            let ta = (params.tint.a * 0.85).clamp(0.35, 0.88);
+            let inv = 1.0 - ta;
+            let out_a = ta + preset.base_tint[3] * inv;
+            if out_a > 1e-4 {
+                [
+                    (params.tint.r * ta + preset.base_tint[0] * preset.base_tint[3] * inv) / out_a,
+                    (params.tint.g * ta + preset.base_tint[1] * preset.base_tint[3] * inv) / out_a,
+                    (params.tint.b * ta + preset.base_tint[2] * preset.base_tint[3] * inv) / out_a,
+                    out_a,
+                ]
+            } else {
+                preset.base_tint
+            }
+        } else {
+            match tuning.user_tint {
+                Some(ut) => {
+                    let (rgb, a) = ut.glaze_over(
+                        [preset.base_tint[0], preset.base_tint[1], preset.base_tint[2]],
+                        preset.base_tint[3],
+                    );
+                    [rgb[0], rgb[1], rgb[2], a]
+                }
+                None => preset.base_tint,
+            }
+        };
+
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let blend = params.refraction_blend.clamp(0.0, 1.0);
+        let inner_amt = (preset.inner_ref * blend).max(-0.5 * min_dim);
+        let inner_h = (0.25 * min_dim).clamp(1.0, preset.inner_h_max);
+        let outer_amt = (0.25 * min_dim).max(12.0);
+        let outer_h = (0.20 * min_dim).max(12.0);
+        let outer_op_eff = preset.outer_opacity * blend;
+        let aberr_eff = preset.aberration * blend;
+        let blur_floor = if is_clear { 0.45 } else { 0.60 };
+        let blur_boost_dip = if params.blur_boost.is_finite() {
+            params.blur_boost.clamp(0.0, 12.0)
+        } else {
+            0.0
+        };
+        let blur_eff =
+            ((preset.blur_radius * (blur_floor + (1.0 - blur_floor) * surf_u) + blur_boost_dip * 0.5) * 0.5)
+                * dpr;
+        let edge_bleed_eff = lerp(0.28 * preset.edge_bleed, preset.edge_bleed, surf_u) * blend;
+        let lens_boost = params.press_t.clamp(0.0, 1.0) * 0.85 + params.hover_t.clamp(0.0, 1.0) * 0.15;
+
+        let face_cm = build_ycbcr_color_matrix(
+            preset.luma_min,
+            preset.luma_max,
+            preset.saturation,
+            tint_rgba,
+            None,
+        );
+        let bleed_cm = build_ycbcr_color_matrix(
+            preset.bleed_luma_min,
+            preset.bleed_luma_max,
+            preset.bleed_sat,
+            [0.0; 4],
+            None,
+        );
+        let shadow_cm = build_ycbcr_color_matrix(
+            0.0,
+            1.0,
+            1.0,
+            [0.0, 0.0, 0.0, if is_light { 0.30 } else { 0.55 }],
+            None,
+        );
+        let rich_cm =
+            build_ycbcr_color_matrix(0.125, 0.9, 1.0, [0.0; 4], Some([0.15, 0.15, 0.15, 1.0]));
+
+        let inv_scale = 1.0 / dpr;
+        let kf_h = if inv_scale < 0.5 { 1.6 * inv_scale } else { inv_scale };
+        let kf_bias = if inv_scale < 0.5 { -0.3 } else { -0.25 };
+        let rich_angle = lerp(1.3962634, 1.5707963, ((min_dim - 96.0) / 96.0).clamp(0.0, 1.0));
+        let k_diag = std::f32::consts::FRAC_1_SQRT_2;
+
+        let cb = BlossomGlassCB {
+            tile_rect_pt: [
+                dst_x / dpr,
+                dst_y / dpr,
+                tile_w as f32 / dpr,
+                tile_h as f32 / dpr,
+            ],
+            backdrop_origin_used: [bg_ox, bg_oy, bg_used_w, bg_used_h],
+            backdrop_bounds_info: [
+                (bg_used_w / bg_cap_w).min(1.0),
+                (bg_used_h / bg_cap_h).min(1.0),
+                0.5 / bg_cap_w,
+                0.5 / bg_cap_h,
+            ],
+            viewport_info: [
+                dpr,
+                (bg_used_mips - 1.0).max(0.0),
+                if is_light { 1.0 } else { 0.0 },
+                1.0,
+            ],
+            platter_geom: [cx_dip, cy_dip, w_dip * 0.5, h_dip * 0.5],
+            platter_params: [r_dip, 1.0, 1.0, preset.ovalization],
+            aux_geom: [0.0; 4],
+            aux_params: [0.0, 0.0, 0.0, lens_boost],
+            refract0: [inner_amt, 1.0 / inner_h, outer_amt, 1.0 / outer_h],
+            refract1: [-1.0, 0.0, outer_op_eff, blur_eff],
+            blur_alpha: [1.0, 0.5, 0.0, -0.5],
+            blur_distance: [-0.5 * h_dip, -1.0, 0.0, 0.0],
+            blur_fill: [
+                if preset.blur_fill_radius > 0.01 { preset.blur_fill_scale } else { 0.0 },
+                (preset.blur_fill_radius * 0.5) * dpr,
+                1.0,
+                if is_light { 0.0 } else { 1.0 - lerp(0.6, 0.4, surf_u) },
+            ],
+            face_cm,
+            bleed_cm,
+            edge_bleed0: [
+                if preset.edge_bleed > 0.001 { 1.0 } else { 0.0 },
+                0.35 * min_dim,
+                1.0 / (0.35 * min_dim).max(1.0),
+                (0.35 * min_dim).min(160.0) * 0.5 * dpr,
+            ],
+            edge_bleed1: [
+                -0.35 * min_dim,
+                0.0,
+                edge_bleed_eff,
+                if is_light { -1.0 } else { 1.0 },
+            ],
+            edge_bleed2: [
+                if is_light { 1.0 } else { 0.0 },
+                aberr_eff,
+                1.0 / (inner_h * 1.15).max(4.0),
+                -0.5,
+            ],
+            aberr_shadow: [
+                k_diag,
+                k_diag,
+                shadow_opacity,
+                shadow_rad * 0.5 * dpr,
+            ],
+            shadow_geom: [
+                0.0,
+                shadow_off_y,
+                1.0 / shadow_rad,
+                (min_dim / 160.0).clamp(0.55, 1.0),
+            ],
+            shadow_cm,
+            shadow_key: [0.0, -k_diag, -k_diag, kf_h],
+            key_params: [
+                -kf_h,
+                (preset.key_spread_deg * (std::f32::consts::PI / 180.0)).cos(),
+                0.5,
+                kf_bias,
+            ],
+            clamp_lum: [1.2, 1.0, -1.0, preset.edr_gain],
+            rich_params0: [1.0, rich_angle.cos(), 0.0, 8.0],
+            rich_params1: [(rich_angle * 0.65).cos(), 1.0 / 0.075 - 2.0, 0.75, 1.2],
+            rich_cm,
+            solid_bg,
+            interact: [
+                params.hover_t.clamp(0.0, 1.0),
+                params.press_t.clamp(0.0, 1.0),
+                params.caustic_strength.clamp(0.0, 0.45),
+                0.0,
+            ],
+            caustic_pt: [params.caustic_px.0 / dpr, params.caustic_px.1 / dpr, 0.0, 0.0],
+        };
+
+        self.dispatch_blossom_glass_tile(atlas_rtv, pyr_srv, tx, ty, tile_w, tile_h, dst_x, dst_y, &cb)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_blossom_glass_tile(
+        &self,
+        atlas_rtv: ID3D11RenderTargetView,
+        pyr_srv: Option<ID3D11ShaderResourceView>,
+        tx: u32,
+        ty: u32,
+        tile_w: u32,
+        tile_h: u32,
+        dst_x: f32,
+        dst_y: f32,
+        cb: &BlossomGlassCB,
+    ) -> Result<RenderedGlassTile, GlassRenderError> {
         unsafe {
             let _guard = ContextStateGuard::enter(&self.ctx, &self.ctx1, &self.ctx_state);
-            if !self.write_cb(&self.cb_blossom_glass, &cb) {
+            if !self.write_cb(&self.cb_blossom_glass, cb) {
                 return Err(GlassRenderError::Unavailable);
             }
             self.ctx
@@ -5449,7 +5821,7 @@ impl LiquidGlassGpu {
             self.ctx.RSSetViewports(Some(&[vp]));
             self.ctx.RSSetScissorRects(Some(&[sc]));
 
-            let srvs = [Some(pyr_srv)];
+            let srvs = [pyr_srv];
             self.ctx.PSSetShaderResources(0, Some(&srvs));
             self.ctx.Draw(3, 0);
             let empty: [Option<ID3D11ShaderResourceView>; 1] = [None];
@@ -6959,5 +7331,138 @@ mod tests {
         let cx = ((mid.platter.cx - fg_tile.dst_px.x) as usize).min(tw - 1);
         let cy = (mid.platter.cy - fg_tile.dst_px.y) as usize;
         assert_eq!(fg_px[(cy * tw + cx) * 4 + 3], 255, "fg center must be opaque");
+    }
+
+    #[test]
+    fn blossom_unified_surface_adaptive_threshold_and_slots() {
+        let env = make_env(960, 540);
+        let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("gpu init");
+        assert!(gpu.capture_and_build_pyramid(
+            GlassBackdropSlot::TopStrip,
+            &env.target,
+            0,
+            0,
+            env.width,
+            120,
+        ));
+        assert!(gpu.capture_and_build_pyramid(
+            GlassBackdropSlot::BottomStrip,
+            &env.target,
+            0,
+            400,
+            env.width,
+            140,
+        ));
+        assert!(gpu.capture_and_build_pyramid(
+            GlassBackdropSlot::FullWindow,
+            &env.target,
+            0,
+            0,
+            env.width,
+            env.height,
+        ));
+        assert!(gpu.capture_and_build_pyramid(
+            GlassBackdropSlot::LocalRegion,
+            &env.target,
+            240,
+            120,
+            400,
+            260,
+        ));
+        assert!(
+            gpu.full_window.as_ref().map(|p| p.used_mips).unwrap_or(0) >= 7,
+            "FullWindow pyramid must reach mip 6 for broad Blossom luminance probe"
+        );
+        assert!(
+            gpu.local_region.as_ref().map(|p| p.used_mips).unwrap_or(0) >= 7,
+            "LocalRegion pyramid must reach mip 6 for broad Blossom luminance probe"
+        );
+
+        let mut seq = 1u64;
+        for light in [false, true] {
+            for (slot, mut p) in [
+                (GlassBackdropSlot::TopStrip, pill_params(180.0, 24.0, 320.0, 52.0)),
+                (GlassBackdropSlot::BottomStrip, pill_params(180.0, 444.0, 520.0, 62.0)),
+                (GlassBackdropSlot::FullWindow, pill_params(200.0, 200.0, 400.0, 80.0)),
+                (GlassBackdropSlot::LocalRegion, pill_params(280.0, 160.0, 320.0, 180.0)),
+                (GlassBackdropSlot::SolidColor, {
+                    let mut sp = pill_params(40.0, 20.0, 180.0, 52.0);
+                    sp.solid_bg = Some(Color::rgb(38, 42, 52));
+                    sp
+                }),
+            ] {
+                p.light_mode = light;
+                let tile = gpu
+                    .render_blossom_surface(&env.dc, slot, &p, seq)
+                    .unwrap_or_else(|e| panic!("light={light} slot={slot:?}: {e:?}"));
+                let px = atlas_tile_pixels(&env, &gpu, &tile);
+                let (nonzero, opaque) = coverage(&px);
+                assert!(
+                    nonzero > 0 && opaque > (p.rect_px.w * p.rect_px.h * 0.5) as usize,
+                    "light={light} slot={slot:?}: nonzero={nonzero}, opaque={opaque}"
+                );
+                seq += 1;
+            }
+        }
+
+        // Helper to measure interior mean luma over a uniform SolidColor backdrop (Dark Mode).
+        let center_luma_for = |gpu: &mut LiquidGlassGpu, seq: &mut u64, v: u8, hover: f32, press: f32, shadow: bool| -> (f32, usize) {
+            let mut p = pill_params(120.0, 120.0, 260.0, 62.0);
+            p.light_mode = false;
+            p.solid_bg = Some(Color::rgb(v, v, v));
+            p.hover_t = hover;
+            p.press_t = press;
+            p.caustic_strength = 0.0;
+            if !shadow {
+                p.shadow_close_a = 0.0;
+                p.shadow_far_a = 0.0;
+                p.shadow_dy_dip = 0.0;
+            }
+            let tile = gpu
+                .render_blossom_surface(&env.dc, GlassBackdropSlot::SolidColor, &p, *seq)
+                .expect("solid blossom");
+            *seq += 1;
+            let px = atlas_tile_pixels(&env, gpu, &tile);
+            let tw = tile.src_px.w as usize;
+            let th = tile.src_px.h as usize;
+            let cx = tw / 2;
+            let cy = th / 2;
+            let mut sum = 0.0f64;
+            let mut n = 0u64;
+            for y in (cy - 6)..(cy + 6) {
+                for x in (cx - 20)..(cx + 20) {
+                    let i = (y * tw + x) * 4;
+                    sum += 0.0722 * px[i] as f64
+                        + 0.7152 * px[i + 1] as f64
+                        + 0.2126 * px[i + 2] as f64;
+                    n += 1;
+                }
+            }
+            let ext_nonzero = (0..tw).filter(|&x| px[x * 4 + 3] > 0).count();
+            ((sum / n.max(1) as f64) as f32, ext_nonzero)
+        };
+
+        let (luma_mid_bright, ext_shadow_none) = center_luma_for(&mut gpu, &mut seq, 125, 0.0, 0.0, false);
+        let (luma_bright, _) = center_luma_for(&mut gpu, &mut seq, 165, 0.0, 0.0, false);
+        let (luma_very_bright, _) = center_luma_for(&mut gpu, &mut seq, 230, 0.0, 0.0, true);
+        let (luma_hover, _) = center_luma_for(&mut gpu, &mut seq, 125, 1.0, 0.0, false);
+        let (luma_press, _) = center_luma_for(&mut gpu, &mut seq, 125, 0.0, 1.0, false);
+        assert_eq!(ext_shadow_none, 0, "shadow=0 must emit zero exterior shadow pixels");
+        assert!(
+            luma_mid_bright < 121.0,
+            "bgLum=0.49 (rgb=125) must engage auto-darkening below old 0.50 pivot (un-darkened ~126.2, got {luma_mid_bright:.1})"
+        );
+        assert!(
+            luma_bright < 140.0,
+            "bgLum=0.65 (rgb=165) must noticeably auto-darken (got {luma_bright:.1})"
+        );
+        assert!(
+            luma_very_bright < 165.0,
+            "bgLum=0.90 (rgb=230) must strongly auto-darken for white icon legibility (got {luma_very_bright:.1})"
+        );
+        assert!(
+            (luma_hover - luma_mid_bright).abs() > 3.0 && (luma_press - luma_mid_bright).abs() > 2.0,
+            "hover_t/press_t must visibly alter rendered pixels (base={luma_mid_bright:.1}, hover={luma_hover:.1}, press={luma_press:.1})"
+        );
     }
 }

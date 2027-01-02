@@ -1221,7 +1221,6 @@ impl D2DRenderer {
                 };
                 if self.try_draw_gpu_liquid_glass_surface(params, 1.0) {
                     if !is_prominent {
-                        self.draw_lgd_directional_bezel(r, rad, 1.0, true);
                         self.record_live_glass_rect(r);
                     }
                     return;
@@ -3969,7 +3968,8 @@ impl D2DRenderer {
             let Some(active_tgt) = self.active_draw_target().cloned() else {
                 return false;
             };
-            let pad_px = (28.0 * s).ceil();
+            let use_blossom = !params.frosted_only && !params.is_prominent_light;
+            let pad_px = (if use_blossom { 40.0 } else { 28.0 } * s).ceil();
             let px_l = ((rx_px - pad_px).floor() as i32).clamp(0, self.width_px as i32 - 1) as u32;
             let px_t = ((ry_px - pad_px).floor() as i32).clamp(0, self.height_px as i32 - 1) as u32;
             let px_r =
@@ -4007,9 +4007,13 @@ impl D2DRenderer {
         }
 
         // 3. Render HLSL Liquid Glass into a disjoint tile of the shared DXGI/D2D atlas
+        let use_blossom = !params.frosted_only && !params.is_prominent_light;
         let tile = {
             let cur_seq = self.dc_flush_seq.get();
             let first = match self.liquid_glass_gpu.as_mut() {
+                Some(gpu) if use_blossom => {
+                    gpu.render_blossom_surface(&self.dc, slot, &params, cur_seq)
+                }
                 Some(gpu) => gpu.render_surface(&self.dc, slot, &params, cur_seq),
                 None => return false,
             };
@@ -4019,10 +4023,17 @@ impl D2DRenderer {
                     self.flush_dc();
                     let next_seq = self.dc_flush_seq.get();
                     match self.liquid_glass_gpu.as_mut() {
-                        Some(gpu) => match gpu.render_surface(&self.dc, slot, &params, next_seq) {
-                            Ok(t) => t,
-                            Err(_) => return false,
-                        },
+                        Some(gpu) => {
+                            let res = if use_blossom {
+                                gpu.render_blossom_surface(&self.dc, slot, &params, next_seq)
+                            } else {
+                                gpu.render_surface(&self.dc, slot, &params, next_seq)
+                            };
+                            match res {
+                                Ok(t) => t,
+                                Err(_) => return false,
+                            }
+                        }
                         None => return false,
                     }
                 }
@@ -4702,7 +4713,6 @@ impl D2DRenderer {
                 menu,
             };
             if self.try_draw_gpu_liquid_glass_surface(params, fade_op) {
-                self.draw_lgd_directional_bezel(rect, rad, fade_op, false);
                 self.record_live_glass_rect(rect);
                 return;
             }
