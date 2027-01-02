@@ -1345,6 +1345,7 @@ pub(super) fn render_dolby_exclusive_pass(
             return Err(String::from("内部错误：双耳模式不应进入独占输出").into());
         }
     };
+    let _active_guard = super::DolbyExclusiveActiveGuard::acquire();
     let _prio = unsafe { super::AudioThreadPriorityGuard::boost() };
     let _mmcss = super::bitperfect::MmcssGuard::join_pro_audio();
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };

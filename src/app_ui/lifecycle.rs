@@ -1327,6 +1327,13 @@ impl AppUi {
 
     /// What there is to say about the direct output, empty while it is off or simply works.
     pub fn local_bitperfect_status_summary(&self) -> (String, Color) {
+        if crate::native_player::is_dolby_exclusive_active() {
+            return (
+                crate::i18n::translate_ui_text("当前由杜比输出模式接管（仅对非杜比/双耳生效）")
+                    .into_owned(),
+                Theme::text_muted(),
+            );
+        }
         if !self.settings.local_bitperfect_enabled {
             return (String::new(), Theme::text_muted());
         }

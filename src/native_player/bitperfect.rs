@@ -220,6 +220,11 @@ pub fn bitperfect_status_rev() -> u64 {
     STATUS_REV.load(Ordering::Acquire)
 }
 
+pub(super) fn bump_status_rev() {
+    STATUS_REV.fetch_add(1, Ordering::AcqRel);
+    wake_ui();
+}
+
 pub fn bitperfect_status_text() -> String {
     STATUS
         .read()

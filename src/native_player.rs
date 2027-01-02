@@ -124,6 +124,33 @@ pub(super) fn clear_dolby_status(gen: u64) {
 static ACTIVE_EXCLUSIVE_CLIENTS: Lazy<(Mutex<usize>, Condvar)> =
     Lazy::new(|| (Mutex::new(0), Condvar::new()));
 
+/// `true` while `dolby_exclusive` (`Speaker` / `Passthrough` / `HeadphoneSpatial`) owns the
+/// active playback output pipeline (independent of `bitperfect::is_enabled()`).
+static DOLBY_EXCLUSIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) struct DolbyExclusiveActiveGuard;
+
+impl DolbyExclusiveActiveGuard {
+    pub(super) fn acquire() -> Self {
+        DOLBY_EXCLUSIVE_ACTIVE.store(true, Ordering::Release);
+        bitperfect::bump_status_rev();
+        Self
+    }
+}
+
+impl Drop for DolbyExclusiveActiveGuard {
+    fn drop(&mut self) {
+        DOLBY_EXCLUSIVE_ACTIVE.store(false, Ordering::Release);
+        bitperfect::bump_status_rev();
+    }
+}
+
+/// Returns `true` when the active track is owned by a dedicated Dolby output pipeline
+/// (`Speaker` / `Passthrough` / `HeadphoneSpatial`), not the regular or binaural path.
+pub fn is_dolby_exclusive_active() -> bool {
+    DOLBY_EXCLUSIVE_ACTIVE.load(Ordering::Acquire)
+}
+
 /// RAII token held by every active native WASAPI exclusive stream (`bitperfect::ExclusiveSink`,
 /// `dolby_exclusive::DolbySink` in exclusive tier, and `WasapiRenderSession` when `is_exclusive`).
 /// Dropping the last token wakes waiters in `wait_until_exclusive_released` so cross-backend
@@ -8317,6 +8344,7 @@ unsafe fn open_wasapi_render_session_ex(
     session_gen: u64,
     prefer_exclusive: bool,
     preferred_sr: u32,
+    is_binaural: bool,
 ) -> Result<WasapiRenderSession, String> {
     // Wait for Apple Music Official exclusive hook to release the endpoint if switching backends.
     crate::am_exclusive::wait_until_released(Duration::from_millis(1200));
@@ -8338,14 +8366,16 @@ unsafe fn open_wasapi_render_session_ex(
                 } else {
                     None
                 };
+                let suffix = if is_binaural { "（双耳渲染）" } else { "" };
                 let note = if out_sr != preferred_sr {
                     format!(
-                        "WASAPI 独占 · 兼容采样率 {} → {}",
+                        "WASAPI 独占 · 兼容采样率 {} → {}{}",
                         bitperfect::format_rate(preferred_sr),
-                        bitperfect::format_rate(out_sr)
+                        bitperfect::format_rate(out_sr),
+                        suffix,
                     )
                 } else {
-                    format!("WASAPI 独占 · {}", bitperfect::format_rate(out_sr))
+                    format!("WASAPI 独占 · {}{}", bitperfect::format_rate(out_sr), suffix)
                 };
                 bitperfect::note_decoded_exclusive_status(session_gen, note);
                 crate::logger::info(
@@ -9271,8 +9301,9 @@ fn render_audio_source_pass(
     }
 
     // Bit-perfect path: lossless integer PCM straight to a WASAPI exclusive stream.
-    // Skip when Bilibili video stage or non-1.0x speed is active so A/V sync & tempo OLA keep working.
-    if bitperfect::is_enabled() && !should_skip_exclusive_for_video_or_rate() {
+    // Skip for Dolby E-AC-3 binaural streams (decoded via OpenJOC to stereo float PCM, then sent
+    // over WASAPI Exclusive below) and when Bilibili video stage or non-1.0x speed is active.
+    if bitperfect::is_enabled() && !is_local_ec3 && !should_skip_exclusive_for_video_or_rate() {
         let probe = match preopened_lossless {
             Some(src) => bitperfect::Probe::Lossless(src),
             None => bitperfect::open_lossless_source(source_url_or_path, stream),
@@ -9448,8 +9479,10 @@ fn render_audio_source_pass(
             .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_initial_paused")
             .map(|g| g.paused)
             .unwrap_or(false);
+        // Allow WASAPI Exclusive for both regular decoded tracks AND Dolby Binaural (48 kHz
+        // stereo PCM rendered by OpenJOC) so binaural headphones/DACs bypass Windows SRC & APOs.
         let want_decoded_excl =
-            bitperfect::is_enabled() && !is_local_ec3 && !should_skip_exclusive_for_video_or_rate();
+            bitperfect::is_enabled() && !should_skip_exclusive_for_video_or_rate();
         let open_excl_now = want_decoded_excl && !initial_paused;
         if open_excl_now {
             handover::wait_for_previous_song(gen, stop, false);
@@ -9461,12 +9494,29 @@ fn render_audio_source_pass(
                 gen,
                 open_excl_now,
                 src_sr,
+                is_local_ec3,
             )
             .map_err(WorkerError::device)?,
         );
         if wasapi.as_ref().is_some_and(|s| s.is_exclusive) {
             let disp_sr = if native_sr >= 8000 { native_sr } else { src_sr };
             let disp_ch = if native_ch >= 1 { native_ch } else { src_ch as u16 };
+            let excl_label = if is_local_ec3 {
+                bitperfect::l10n(
+                    "WASAPI 独占 · 双耳渲染",
+                    [
+                        "WASAPI 獨佔 · 雙耳渲染",
+                        "WASAPI Exclusive · Binaural",
+                        "WASAPI 排他 · バイノーラル",
+                        "WASAPI 단독 · 바이노럴",
+                    ],
+                )
+            } else {
+                bitperfect::l10n(
+                    "WASAPI 独占",
+                    ["WASAPI 獨佔", "WASAPI Exclusive", "WASAPI 排他", "WASAPI 단독"],
+                )
+            };
             publish_decoded_specs(
                 gen,
                 stream,
@@ -9474,10 +9524,7 @@ fn render_audio_source_pass(
                 proxy_observed.as_ref(),
                 (disp_sr, disp_ch, native_bps),
                 file_dur_sec,
-                Some(&bitperfect::l10n(
-                    "WASAPI 独占",
-                    ["WASAPI 獨佔", "WASAPI Exclusive", "WASAPI 排他", "WASAPI 단독"],
-                )),
+                Some(&excl_label),
             );
         }
         let mut excl_float_buf: Vec<f32> = Vec::new();
@@ -9874,11 +9921,11 @@ fn render_audio_source_pass(
             }
 
             // Bit-perfect toggled mid-track: move lossless tracks to the bit-perfect path, or
-            // rebind decoded tracks between WASAPI Exclusive and Shared mode cleanly.
+            // rebind decoded & Dolby Binaural tracks between WASAPI Exclusive and Shared mode.
             if bitperfect::switch_epoch() != bitperfect_seen {
                 bitperfect_seen = bitperfect::switch_epoch();
                 let skip_now = should_skip_exclusive_for_video_or_rate();
-                if bitperfect::is_enabled() && !skip_now {
+                if bitperfect::is_enabled() && !is_local_ec3 && !skip_now {
                     match bitperfect::open_lossless_source(source_url_or_path, stream) {
                         bitperfect::Probe::Lossless(src) => {
                             restart_bp = Some((get_playback_state().position_sec.max(0.0), src));
@@ -9887,7 +9934,7 @@ fn render_audio_source_pass(
                         other => bitperfect::note_regular_path(gen, other),
                     }
                 }
-                let want_excl_now = bitperfect::is_enabled() && !is_local_ec3 && !skip_now;
+                let want_excl_now = bitperfect::is_enabled() && !skip_now;
                 if wasapi.as_ref().is_some_and(|s| s.is_exclusive != want_excl_now) {
                     force_rebind = true;
                 }
@@ -9971,12 +10018,42 @@ fn render_audio_source_pass(
                     &enumerator,
                     cur_preferred_id.as_deref(),
                     gen,
-                    bitperfect::is_enabled()
-                        && !is_local_ec3
-                        && !should_skip_exclusive_for_video_or_rate(),
+                    bitperfect::is_enabled() && !should_skip_exclusive_for_video_or_rate(),
                     src_sr,
+                    is_local_ec3,
                 ) {
                     Ok(new_s) => {
+                        let disp_sr = if native_sr >= 8000 { native_sr } else { src_sr };
+                        let disp_ch = if native_ch >= 1 { native_ch } else { src_ch as u16 };
+                        let note_opt = if new_s.is_exclusive {
+                            Some(if is_local_ec3 {
+                                bitperfect::l10n(
+                                    "WASAPI 独占 · 双耳渲染",
+                                    [
+                                        "WASAPI 獨佔 · 雙耳渲染",
+                                        "WASAPI Exclusive · Binaural",
+                                        "WASAPI 排他 · バイノーラル",
+                                        "WASAPI 단독 · 바이노럴",
+                                    ],
+                                )
+                            } else {
+                                bitperfect::l10n(
+                                    "WASAPI 独占",
+                                    ["WASAPI 獨佔", "WASAPI Exclusive", "WASAPI 排他", "WASAPI 단독"],
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        publish_decoded_specs(
+                            gen,
+                            stream,
+                            &cached_header,
+                            proxy_observed.as_ref(),
+                            (disp_sr, disp_ch, native_bps),
+                            file_dur_sec,
+                            note_opt.as_deref(),
+                        );
                         step_src_per_out = (src_sr as f64) / (new_s.out_sr as f64);
                         resampler.reconfigure(src_sr, new_s.out_sr);
                         wasapi = Some(new_s);
@@ -13149,6 +13226,19 @@ mod tests {
         assert_eq!(whole_buffer_or_nothing(479, 480, false), 0, "waits for the decoder");
         assert_eq!(whole_buffer_or_nothing(64, 480, true), 480, "silence behind the last note");
         assert_eq!(whole_buffer_or_nothing(0, 480, true), 0, "not asked for");
+    }
+
+    #[test]
+    fn dolby_exclusive_active_guard_toggles_flag_and_bumps_status_rev() {
+        assert!(!is_dolby_exclusive_active());
+        let rev0 = bitperfect::bitperfect_status_rev();
+        let guard = DolbyExclusiveActiveGuard::acquire();
+        assert!(is_dolby_exclusive_active());
+        let rev1 = bitperfect::bitperfect_status_rev();
+        assert!(rev1 > rev0);
+        drop(guard);
+        assert!(!is_dolby_exclusive_active());
+        assert!(bitperfect::bitperfect_status_rev() > rev1);
     }
 
     #[test]

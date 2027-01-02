@@ -2889,8 +2889,8 @@ impl AppUi {
         let backend = self.settings.playback_backend;
         let bitperfect = backend.uses_native_stream_player();
         // Shown in full, so that an error or the summary after a track is never cut off.
-        let status = if bitperfect && self.settings.local_bitperfect_enabled {
-            crate::native_player::bitperfect_status_text()
+        let status = if bitperfect {
+            self.local_bitperfect_status_summary().0
         } else {
             String::new()
         };
