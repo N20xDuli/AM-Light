@@ -11,7 +11,7 @@
 //!   192 kHz / 16-bit / 2-channel `WAVEFORMATEXTENSIBLE_IEC61937` exclusive link.
 
 use super::*;
-use crate::ogg_decoder::{BuiltinAudioReader, OggReadChunk};
+use crate::ogg_decoder::{BufferedBuiltinReader, BuiltinAudioReader, OggReadChunk};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use windows::core::{HRESULT, PCWSTR};
@@ -1463,6 +1463,8 @@ unsafe fn run_spatial_bed(
             return Err(device_error(err));
         }
     };
+    let reader = BufferedBuiltinReader::spawn(Box::new(reader), 24_576, "am-dolby-spatial-decode")
+        .map_err(WorkerError::from)?;
 
     run_spatial_bed_inner(
         reader,
@@ -1482,7 +1484,7 @@ unsafe fn run_spatial_bed(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_spatial_bed_inner(
-    mut reader: crate::dolby_binaural::DolbyBinauralReader,
+    mut reader: BufferedBuiltinReader,
     enumerator: IMMDeviceEnumerator,
     initial_sink: SpatialAudioSink,
     dur: f64,
@@ -1824,6 +1826,9 @@ unsafe fn run_speaker(
         }
         d
     };
+    let mut reader =
+        BufferedBuiltinReader::spawn(Box::new(reader), 24_576, "am-dolby-speaker-decode")
+            .map_err(WorkerError::from)?;
     super::publish_decoded_specs(
         gen,
         stream,
@@ -2025,7 +2030,7 @@ unsafe fn run_speaker(
         let out_rate = s.link_rate;
 
         let pull_frames = |want: usize,
-                           reader: &mut crate::dolby_binaural::DolbyBinauralReader,
+                           reader: &mut BufferedBuiltinReader,
                            pending: &mut Vec<f32>,
                            pending_pos: &mut usize,
                            rq: &mut VecDeque<[f32; SPEAKER_CHANNELS]>,

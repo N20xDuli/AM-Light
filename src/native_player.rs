@@ -21,8 +21,9 @@ use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Media::Audio::{
     eConsole, eMultimedia, eRender, IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEXTENSIBLE,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_BUFFER_TOO_LARGE,
+    AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    DEVICE_STATE_ACTIVE, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFSourceReader, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
@@ -8285,7 +8286,7 @@ fn pack_f32_to_out_bytes(src: &[f32], fmt: bitperfect::OutFormat, dst: &mut Vec<
             dst.reserve(src.len() * 4);
             let mask = if fmt.valid_bits <= 24 { !0xFF } else { !0 };
             for &v in src {
-                let s = ((v.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32) & mask;
+                let s = ((f64::from(v.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32) & mask;
                 dst.extend_from_slice(&s.to_le_bytes());
             }
         }
@@ -8579,6 +8580,17 @@ impl AudioSourceReader {
         }
     }
 
+    fn try_read_builtin_f32(
+        &mut self,
+        out: &mut Vec<f32>,
+    ) -> Option<Result<crate::ogg_decoder::OggReadChunk, String>> {
+        match self {
+            Self::Builtin(reader) => reader.try_read_interleaved_f32(out),
+            Self::WavBuiltIn(wav) => Some(wav.read_interleaved_f32(out)),
+            Self::MediaFoundation(_) => unreachable!(),
+        }
+    }
+
     unsafe fn seek_to(&mut self, clamped_sec: f64) -> Result<(), String> {
         match self {
             Self::MediaFoundation(reader) => {
@@ -8645,8 +8657,13 @@ fn open_builtin_ogg_reader(
     let native_ch = ogg.native_ch;
     let native_bps = ogg.native_bps;
     let file_dur_sec = ogg.file_dur_sec;
+    let buffered = crate::ogg_decoder::BufferedBuiltinReader::spawn(
+        Box::new(ogg),
+        48_000,
+        "am-audio-decode",
+    )?;
     Ok(OpenedMfReader {
-        reader: AudioSourceReader::Builtin(Box::new(ogg)),
+        reader: AudioSourceReader::Builtin(Box::new(buffered)),
         src_sr,
         src_ch,
         ch_positions,
@@ -8672,8 +8689,15 @@ fn open_builtin_eac3_reader(
     let native_ch = reader.native_ch;
     let native_bps = reader.native_bps;
     let file_dur_sec = reader.file_dur_sec;
+    // Run heavy OpenJOC E-AC-3/JOC + KU100 SOFA HRTF rendering on its own background thread
+    // (~512 ms buffer ahead) so 20 ms WASAPI Exclusive callbacks never stall on DSP or disk I/O.
+    let buffered = crate::ogg_decoder::BufferedBuiltinReader::spawn(
+        Box::new(reader),
+        24_576,
+        "am-dolby-decode",
+    )?;
     Ok(OpenedMfReader {
-        reader: AudioSourceReader::Builtin(Box::new(reader)),
+        reader: AudioSourceReader::Builtin(Box::new(buffered)),
         src_sr,
         src_ch,
         ch_positions,
@@ -10111,10 +10135,11 @@ fn render_audio_source_pass(
                 eff_step,
             )
             .max(if wasapi.as_ref().is_some_and(|s| s.is_exclusive) {
-                // Keep >= 250 ms decoded cushion in exclusive mode so Step 2 never runs
-                // synchronously right after a hardware event fires.
+                // Keep >= 2 hardware buffers (~40 ms) as the synchronous emergency floor; Step 3
+                // continuously tops up `pcm_stereo` non-blockingly from `BufferedBuiltinReader`
+                // toward `refill_target` (500 ms) without ever stalling an exclusive event.
                 let bf = wasapi.as_ref().map(|s| s.buf_frames as usize).unwrap_or(0);
-                (src_sr as usize / 4).max(bf.saturating_mul(4))
+                bf.saturating_mul(2)
             } else {
                 0
             })
@@ -10941,7 +10966,12 @@ fn render_audio_source_pass(
                             {
                                 break;
                             }
-                            match reader.read_builtin_f32(&mut ogg_pcm_buf) {
+                            let Some(chunk_res) = reader.try_read_builtin_f32(&mut ogg_pcm_buf) else {
+                                // Background decoder is busy rendering the next block; don't stall
+                                // the WASAPI render thread while `pcm_stereo` still has buffered PCM.
+                                break;
+                            };
+                            match chunk_res {
                                 Ok(crate::ogg_decoder::OggReadChunk::EndOfStream) => {
                                     eof = true;
                                     break;
@@ -11099,19 +11129,33 @@ fn render_audio_source_pass(
                 continue;
             }
             drain_stall_since = None;
-            let Ok(ptr) = s.render.GetBuffer(avail) else {
-                let _ = s.client.Stop();
-                played_src_frames = subtract_discarded_padding_from_played_frames(
-                    played_src_frames,
-                    padding,
-                    step_src_per_out,
-                );
-                wasapi = None;
-                client_running = false;
-                started_at = None;
-                frames_written_since_start = 0;
-                clock_start_ticks = None;
-                continue;
+            let ptr = match s.render.GetBuffer(avail) {
+                Ok(p) => p,
+                Err(e)
+                    if s.is_exclusive
+                        && (e.code() == AUDCLNT_E_BUFFER_TOO_LARGE
+                            || e.code() == AUDCLNT_E_BUFFER_ERROR) =>
+                {
+                    // Transient not-ready on event-driven exclusive streams: wait for the next
+                    // hardware event instead of tearing down and reopening the DAC.
+                    s.asked = false;
+                    s.wait(25);
+                    continue;
+                }
+                Err(_) => {
+                    let _ = s.client.Stop();
+                    played_src_frames = subtract_discarded_padding_from_played_frames(
+                        played_src_frames,
+                        padding,
+                        step_src_per_out,
+                    );
+                    wasapi = None;
+                    client_running = false;
+                    started_at = None;
+                    frames_written_since_start = 0;
+                    clock_start_ticks = None;
+                    continue;
+                }
             };
             let out_ch = s.out_ch;
             let is_f32_native = s.sample_fmt.is_float && s.sample_fmt.container_bytes == 4;
