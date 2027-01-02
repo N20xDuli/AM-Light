@@ -1463,7 +1463,8 @@ unsafe fn run_spatial_bed(
             return Err(device_error(err));
         }
     };
-    let reader = BufferedBuiltinReader::spawn(Box::new(reader), 24_576, "am-dolby-spatial-decode")
+    reader.set_defer_visual_publish(true);
+    let reader = BufferedBuiltinReader::spawn(Box::new(reader), 12_288, "am-dolby-spatial-decode")
         .map_err(WorkerError::from)?;
 
     run_spatial_bed_inner(
@@ -1826,8 +1827,9 @@ unsafe fn run_speaker(
         }
         d
     };
+    reader.set_defer_visual_publish(true);
     let mut reader =
-        BufferedBuiltinReader::spawn(Box::new(reader), 24_576, "am-dolby-speaker-decode")
+        BufferedBuiltinReader::spawn(Box::new(reader), 12_288, "am-dolby-speaker-decode")
             .map_err(WorkerError::from)?;
     super::publish_decoded_specs(
         gen,

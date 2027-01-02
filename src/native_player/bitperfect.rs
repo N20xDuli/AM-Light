@@ -2622,13 +2622,17 @@ impl Drop for MmcssGuard {
 /// Sends a copy of what goes to the device to the visualizer, which cannot hear an exclusive
 /// stream through its usual loopback capture. Analysis runs on its own thread; batches are
 /// dropped rather than queued if it falls behind, so the device path never waits for it.
-struct VizFeed {
+pub(super) struct VizFeed {
     tx: Option<std::sync::mpsc::SyncSender<Vec<[f32; 2]>>>,
     lease: Option<audio_viz::SyntheticModeLease>,
 }
 
 impl VizFeed {
     fn new(sr: u32, bits: u32) -> Self {
+        Self::new_with_label("Bit-perfect", sr, bits)
+    }
+
+    pub(super) fn new_with_label(label: &'static str, sr: u32, bits: u32) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<[f32; 2]>>(16);
         let bits = bits.min(u32::from(u16::MAX)) as u16;
         let spawned = thread::Builder::new()
@@ -2636,7 +2640,7 @@ impl VizFeed {
             .spawn(move || {
                 let mut reset = true;
                 while let Ok(batch) = rx.recv() {
-                    audio_viz::push_playback_audio_batch("Bit-perfect", sr, bits, &batch, reset);
+                    audio_viz::push_playback_audio_batch(label, sr, bits, &batch, reset);
                     reset = false;
                 }
             })
@@ -2649,7 +2653,7 @@ impl VizFeed {
 
     /// Feeds the visualizer while audio is running; while paused or stopped the loopback
     /// capture takes over again and shows the silence.
-    fn set_running(&mut self, on: bool) {
+    pub(super) fn set_running(&mut self, on: bool) {
         if self.tx.is_none() {
             return;
         }
@@ -2674,6 +2678,24 @@ impl VizFeed {
             .map(|f| {
                 let l = f[0] as f32 / FULL_SCALE;
                 let r = f.get(1).map_or(l, |r| *r as f32 / FULL_SCALE);
+                [l, r]
+            })
+            .collect();
+        let _ = tx.try_send(batch);
+    }
+
+    pub(super) fn push_f32(&self, samples: &[f32], ch: usize) {
+        let (Some(tx), true) = (&self.tx, self.lease.is_some()) else {
+            return;
+        };
+        if ch == 0 || samples.is_empty() || !audio_viz::is_viz_subscribed() {
+            return;
+        }
+        let batch: Vec<[f32; 2]> = samples
+            .chunks_exact(ch)
+            .map(|f| {
+                let l = f[0];
+                let r = f.get(1).map_or(l, |r| *r);
                 [l, r]
             })
             .collect();

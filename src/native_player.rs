@@ -8177,6 +8177,64 @@ fn pause_at(gen: u64, pos_sec: f64) -> bool {
     true
 }
 
+struct ExclLoopDiag {
+    last_write_at: Option<Instant>,
+    writes: u64,
+    not_ready: u64,
+    wait_timeouts: u64,
+    wait_wakes: u64,
+    pcm_short_asked: u64,
+    step2_blocks: u64,
+    dt_anomalies: u64,
+    min_pcm_stereo: usize,
+    max_dt_ms: f64,
+    min_dt_ms: f64,
+    max_step4_ms: f64,
+    trace_stderr: bool,
+}
+
+impl ExclLoopDiag {
+    fn new() -> Self {
+        Self {
+            last_write_at: None,
+            writes: 0,
+            not_ready: 0,
+            wait_timeouts: 0,
+            wait_wakes: 0,
+            pcm_short_asked: 0,
+            step2_blocks: 0,
+            dt_anomalies: 0,
+            min_pcm_stereo: usize::MAX,
+            max_dt_ms: 0.0,
+            min_dt_ms: f64::MAX,
+            max_step4_ms: 0.0,
+            trace_stderr: std::env::var_os("AM_LIGHT_EXCL_TRACE").is_some(),
+        }
+    }
+
+    fn log_summary(&self, buf_frames: u32, out_sr: u32) {
+        if self.writes == 0 && self.not_ready == 0 && self.wait_timeouts == 0 {
+            return;
+        }
+        let min_dt = if self.min_dt_ms < f64::MAX { self.min_dt_ms } else { 0.0 };
+        let min_pcm = if self.min_pcm_stereo < usize::MAX { self.min_pcm_stereo } else { 0 };
+        let msg = format!(
+            "decoded exclusive summary (buf={buf_frames}@{out_sr}Hz): writes={} not_ready={} timeouts={} wakes={} pcm_short={} step2_blocks={} dt_anom={} dt=[{min_dt:.2}..{:.2}]ms min_pcm={} max_step4={:.2}ms",
+            self.writes, self.not_ready, self.wait_timeouts, self.wait_wakes,
+            self.pcm_short_asked, self.step2_blocks, self.dt_anomalies,
+            self.max_dt_ms, min_pcm, self.max_step4_ms,
+        );
+        if self.trace_stderr {
+            eprintln!("[EXCL_DIAG] {msg}");
+        }
+        if self.not_ready > 0 || self.pcm_short_asked > 0 || self.dt_anomalies > 2 || self.wait_timeouts > 0 {
+            crate::logger::warn("native_player", &msg);
+        } else {
+            crate::logger::info("native_player", &msg);
+        }
+    }
+}
+
 struct WasapiRenderSession {
     active_device_id: String,
     client: IAudioClient,
@@ -8193,9 +8251,22 @@ struct WasapiRenderSession {
     wake_guard: Option<EventHandleGuard>,
     /// Event-driven exclusive stream only: the device wants a buffer and has not been given it.
     asked: bool,
+    viz_feed: Option<bitperfect::VizFeed>,
+    diag: ExclLoopDiag,
     _mmcss: Option<bitperfect::MmcssGuard>,
     _viz_lease: Option<audio_viz::SyntheticModeLease>,
     _exclusive_guard: Option<ExclusiveClientGuard>,
+}
+
+impl Drop for WasapiRenderSession {
+    fn drop(&mut self) {
+        if let Some(ref mut vf) = self.viz_feed {
+            vf.set_running(false);
+        }
+        if self.is_exclusive {
+            self.diag.log_summary(self.buf_frames, self.out_sr);
+        }
+    }
 }
 
 impl WasapiRenderSession {
@@ -8230,7 +8301,18 @@ impl WasapiRenderSession {
         match (&self.evt_guard, &self.wake_guard) {
             (Some(evt), Some(wake)) => {
                 let by = WaitForMultipleObjects(&[evt.handle, wake.handle], false, timeout_ms);
-                self.asked |= by == WAIT_OBJECT_0;
+                if by == WAIT_OBJECT_0 {
+                    self.asked = true;
+                } else if timeout_ms > 0 {
+                    if by.0 == WAIT_OBJECT_0.0 + 1 {
+                        self.diag.wait_wakes += 1;
+                    } else if by.0 == 258 {
+                        self.diag.wait_timeouts += 1;
+                        if self.diag.trace_stderr && self.diag.wait_timeouts <= 10 {
+                            eprintln!("[EXCL_DIAG] WAIT_TIMEOUT ({timeout_ms}ms) writes={}", self.diag.writes);
+                        }
+                    }
+                }
             }
             (Some(evt), None) if self.use_event_callback => {
                 let _ = WaitForSingleObject(evt.handle, timeout_ms);
@@ -8391,6 +8473,15 @@ unsafe fn open_wasapi_render_session_ex(
                         use_event_callback,
                     ),
                 );
+                let viz_feed = Some(bitperfect::VizFeed::new_with_label(
+                    if is_binaural {
+                        "Dolby Binaural"
+                    } else {
+                        "Exclusive"
+                    },
+                    out_sr,
+                    u32::from(sample_fmt.valid_bits),
+                ));
                 return Ok(WasapiRenderSession {
                     active_device_id,
                     client,
@@ -8405,6 +8496,8 @@ unsafe fn open_wasapi_render_session_ex(
                     is_exclusive: true,
                     wake_guard,
                     asked: false,
+                    viz_feed,
+                    diag: ExclLoopDiag::new(),
                     _mmcss: Some(bitperfect::MmcssGuard::join_pro_audio()),
                     _viz_lease: Some(viz_lease),
                     _exclusive_guard: Some(ExclusiveClientGuard::acquire()),
@@ -8542,6 +8635,8 @@ unsafe fn open_wasapi_render_session_ex(
         is_exclusive: false,
         wake_guard: None,
         asked: false,
+        viz_feed: None,
+        diag: ExclLoopDiag::new(),
         _mmcss: None,
         _viz_lease: None,
         _exclusive_guard: None,
@@ -8558,6 +8653,18 @@ impl AudioSourceReader {
     #[inline]
     fn is_builtin(&self) -> bool {
         matches!(self, Self::Builtin(_) | Self::WavBuiltIn(_))
+    }
+
+    #[inline]
+    fn is_async_buffered(&self) -> bool {
+        matches!(self, Self::Builtin(_))
+    }
+
+    fn take_builtin_visual_hook(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        match self {
+            Self::Builtin(reader) => reader.take_visual_hook(),
+            Self::WavBuiltIn(_) | Self::MediaFoundation(_) => None,
+        }
     }
 
     #[inline]
@@ -8659,7 +8766,7 @@ fn open_builtin_ogg_reader(
     let file_dur_sec = ogg.file_dur_sec;
     let buffered = crate::ogg_decoder::BufferedBuiltinReader::spawn(
         Box::new(ogg),
-        48_000,
+        24_576,
         "am-audio-decode",
     )?;
     Ok(OpenedMfReader {
@@ -8690,10 +8797,12 @@ fn open_builtin_eac3_reader(
     let native_bps = reader.native_bps;
     let file_dur_sec = reader.file_dur_sec;
     // Run heavy OpenJOC E-AC-3/JOC + KU100 SOFA HRTF rendering on its own background thread
-    // (~512 ms buffer ahead) so 20 ms WASAPI Exclusive callbacks never stall on DSP or disk I/O.
-    let buffered = crate::ogg_decoder::BufferedBuiltinReader::spawn(
+    // (~256 ms = 8 AUs ahead) and defer visual publication until frames actually drain to WASAPI
+    // so both Shared and Exclusive modes animate smoothly without 180 ms bursts.
+    reader.set_defer_visual_publish(true);
+    let buffered = crate::ogg_decoder::BufferedBuiltinReader::spawn_deferred_visual(
         Box::new(reader),
-        24_576,
+        12_288,
         "am-dolby-decode",
     )?;
     Ok(OpenedMfReader {
@@ -9591,6 +9700,9 @@ fn render_audio_source_pass(
 
         // Decoded stereo f32 ring buffer at `src_sr`
         let mut pcm_stereo: VecDeque<[f32; 2]> = VecDeque::with_capacity(src_sr as usize);
+        let mut pending_visual_hooks: VecDeque<(u64, Box<dyn FnOnce() + Send>)> = VecDeque::new();
+        let mut visual_frames_pushed: u64 = 0;
+        let mut visual_frames_popped: u64 = 0;
         let mut tempo_ola = AudioTempoOla::new();
         let mut ogg_pcm_buf: Vec<f32> = Vec::new();
         let mut eof = false;
@@ -9726,6 +9838,9 @@ fn render_audio_source_pass(
                 };
                 if seek_ok {
                     pcm_stereo.clear();
+                    pending_visual_hooks.clear();
+                    visual_frames_pushed = 0;
+                    visual_frames_popped = 0;
                     tempo_ola.reset();
                     eof = false;
                     resampler.reset();
@@ -9837,7 +9952,10 @@ fn render_audio_source_pass(
                 output_tries = 0;
                 if client_running {
                     let mut exact_pause_pos: Option<f64> = None;
-                    if let Some(ref s) = wasapi {
+                    if let Some(ref mut s) = wasapi {
+                        if let Some(ref mut vf) = s.viz_feed {
+                            vf.set_running(false);
+                        }
                         if let Err(e) = s.client.Stop() {
                             crate::logger::warn(
                                 "native_player",
@@ -10124,11 +10242,23 @@ fn render_audio_source_pass(
                 resampler.reset();
             }
             let eff_step = step_src_per_out * cur_rate;
-            let refill_target = compute_wasapi_refill_target(
-                src_sr,
-                wasapi.as_ref().map(|s| s.buf_frames),
-                eff_step,
-            )
+            let min_wasapi_src = wasapi
+                .as_ref()
+                .map(|s| ((s.buf_frames as f64) * eff_step.max(0.01)).ceil() as usize)
+                .unwrap_or(0)
+                + sinc_half(eff_step) * 8;
+            let refill_target = if reader.is_async_buffered() {
+                let bf = wasapi.as_ref().map(|s| s.buf_frames as usize).unwrap_or(0);
+                (src_sr as usize / 6)
+                    .max(min_wasapi_src)
+                    .max(bf.saturating_mul(4))
+            } else {
+                compute_wasapi_refill_target(
+                    src_sr,
+                    wasapi.as_ref().map(|s| s.buf_frames),
+                    eff_step,
+                )
+            }
             .max(if rate_active { AudioTempoOla::GRAIN * 3 } else { 0 });
             let urgent_min = compute_wasapi_urgent_min(
                 wasapi.as_ref().map(|s| s.buf_frames),
@@ -10153,6 +10283,13 @@ fn render_audio_source_pass(
             let mut refill_stall_marked = false;
             let mut aborted_for_transport = false;
             while !eof && pcm_stereo.len() < pre_write_target {
+                if client_running {
+                    if let Some(ref mut s) = wasapi {
+                        if s.is_exclusive {
+                            s.diag.step2_blocks += 1;
+                        }
+                    }
+                }
                 if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
                     break;
                 }
@@ -10200,6 +10337,9 @@ fn render_audio_source_pass(
                                 );
                                 played_src_frames = 0.0;
                                 pcm_stereo.clear();
+                                pending_visual_hooks.clear();
+                                visual_frames_pushed = 0;
+                                visual_frames_popped = 0;
                                 resampler.reset();
                                 src_sr = new_sr;
                                 src_ch = new_ch;
@@ -10277,6 +10417,7 @@ fn render_audio_source_pass(
                                 align_keeps_clock = false;
                             }
                             if discarded_preroll {
+                                let _ = reader.take_builtin_visual_hook();
                                 empty_reads = 0;
                                 consecutive_stream_ticks = 0;
                                 continue;
@@ -10288,6 +10429,8 @@ fn render_audio_source_pass(
                             if downmix.channels != src_ch {
                                 downmix = StereoDownmix::new(src_ch, reader.src_ch_positions());
                             }
+                            let chunk_hook = reader.take_builtin_visual_hook();
+                            let chunk_start_frame = visual_frames_pushed;
                             for f in start_frame..frames {
                                 let Some(lr) =
                                     stereo_frame(&ogg_pcm_buf, f * src_ch, src_ch, &downmix)
@@ -10295,6 +10438,13 @@ fn render_audio_source_pass(
                                     break;
                                 };
                                 pcm_stereo.push_back(lr);
+                            }
+                            let pushed = pcm_stereo.len().saturating_sub(before_len) as u64;
+                            if pushed > 0 {
+                                if let Some(hook) = chunk_hook {
+                                    pending_visual_hooks.push_back((chunk_start_frame, hook));
+                                }
+                                visual_frames_pushed = visual_frames_pushed.saturating_add(pushed);
                             }
                             if pcm_stereo.len() > before_len {
                                 empty_reads = 0;
@@ -10431,6 +10581,9 @@ fn render_audio_source_pass(
                                     );
                                     played_src_frames = 0.0;
                                     pcm_stereo.clear();
+                                    pending_visual_hooks.clear();
+                                    visual_frames_pushed = 0;
+                                    visual_frames_popped = 0;
                                     resampler.reset();
                                     src_sr = new_sr;
                                     src_ch = new_ch;
@@ -10495,6 +10648,9 @@ fn render_audio_source_pass(
                             align_keeps_clock = false;
                             played_src_frames = 0.0;
                             pcm_stereo.clear();
+                            pending_visual_hooks.clear();
+                            visual_frames_pushed = 0;
+                            visual_frames_popped = 0;
                             src_sr = reopened.src_sr;
                             src_ch = reopened.src_ch;
                             if let Some(ref s) = wasapi {
@@ -10735,7 +10891,9 @@ fn render_audio_source_pass(
                     }
                     if resume_ok {
                         let init_pad = s.client.GetCurrentPadding().unwrap_or(0);
-                        if init_pad == 0 && !pcm_stereo.is_empty() {
+                        let should_prefill =
+                            !pcm_stereo.is_empty() && (init_pad == 0 || s.takes_whole_buffers());
+                        if should_prefill {
                             let silence = silence.unwrap_or(0).min(s.buf_frames / 2);
                             let prefill = clamp_wasapi_write_avail(
                                 s.buf_frames - silence,
@@ -10753,78 +10911,129 @@ fn render_audio_source_pass(
                                 // empty buffer; loop back to decode enough frames for one full period.
                                 continue;
                             }
+                            let starts_song =
+                                seek_base_sec + played_src_frames / f64::from(src_sr.max(1)) < 0.05;
+                            gain_ramp.restart(declick::volume_gain(vol), starts_song, s.out_sr);
                             if prefill >= 64 {
-                                let is_f32_native = s.sample_fmt.is_float && s.sample_fmt.container_bytes == 4;
-                                if let Ok(ptr) = s.render.GetBuffer(silence + prefill) {
-                                    let out_ch = s.out_ch;
-                                    let frames_before_buf = played_src_frames;
-                                    let starts_song = seek_base_sec + played_src_frames
-                                        / f64::from(src_sr.max(1))
-                                        < 0.05;
-                                    gain_ramp.restart(
-                                        declick::volume_gain(vol),
-                                        starts_song,
-                                        s.out_sr,
-                                    );
-                                    if is_f32_native {
-                                        let (before, out_slice) = std::slice::from_raw_parts_mut(
-                                            ptr as *mut f32,
-                                            (silence + prefill) as usize * out_ch,
-                                        )
-                                        .split_at_mut(silence as usize * out_ch);
-                                        before.fill(0.0);
-                                        declick::render_frames(
-                                            out_slice,
-                                            out_ch,
-                                            &mut gain_ramp,
-                                            || {
-                                                resampler.next_output(
-                                                    &mut pcm_stereo,
-                                                    &mut played_src_frames,
+                                let is_f32_native =
+                                    s.sample_fmt.is_float && s.sample_fmt.container_bytes == 4;
+                                match s.render.GetBuffer(silence + prefill) {
+                                    Ok(ptr) => {
+                                        let out_ch = s.out_ch;
+                                        let frames_before_buf = played_src_frames;
+                                        let pcm_before = pcm_stereo.len();
+                                        let mut viz_snapshot_len = 0usize;
+                                        if is_f32_native {
+                                            let (before, out_slice) =
+                                                std::slice::from_raw_parts_mut(
+                                                    ptr as *mut f32,
+                                                    (silence + prefill) as usize * out_ch,
                                                 )
-                                            },
-                                        );
-                                        if crate::plugins::audio_dsp::is_chain_active() {
-                                            crate::plugins::audio_dsp::process_native_pcm(
-                                                out_slice, s.out_sr, out_ch,
+                                                .split_at_mut(silence as usize * out_ch);
+                                            before.fill(0.0);
+                                            declick::render_frames(
+                                                out_slice,
+                                                out_ch,
+                                                &mut gain_ramp,
+                                                || {
+                                                    resampler.next_output(
+                                                        &mut pcm_stereo,
+                                                        &mut played_src_frames,
+                                                    )
+                                                },
+                                            );
+                                            if crate::plugins::audio_dsp::is_chain_active() {
+                                                crate::plugins::audio_dsp::process_native_pcm(
+                                                    out_slice, s.out_sr, out_ch,
+                                                );
+                                            }
+                                            if s.viz_feed.is_some() {
+                                                excl_float_buf.clear();
+                                                excl_float_buf.extend_from_slice(out_slice);
+                                                viz_snapshot_len = excl_float_buf.len();
+                                            }
+                                        } else {
+                                            excl_float_buf
+                                                .resize((silence + prefill) as usize * out_ch, 0.0);
+                                            excl_float_buf[..silence as usize * out_ch].fill(0.0);
+                                            let out_slice =
+                                                &mut excl_float_buf[silence as usize * out_ch..];
+                                            declick::render_frames(
+                                                out_slice,
+                                                out_ch,
+                                                &mut gain_ramp,
+                                                || {
+                                                    resampler.next_output(
+                                                        &mut pcm_stereo,
+                                                        &mut played_src_frames,
+                                                    )
+                                                },
+                                            );
+                                            if crate::plugins::audio_dsp::is_chain_active() {
+                                                crate::plugins::audio_dsp::process_native_pcm(
+                                                    out_slice, s.out_sr, out_ch,
+                                                );
+                                            }
+                                            viz_snapshot_len = out_slice.len();
+                                            pack_f32_to_out_bytes(
+                                                &excl_float_buf,
+                                                s.sample_fmt,
+                                                &mut excl_bytes_buf,
+                                            );
+                                            std::ptr::copy_nonoverlapping(
+                                                excl_bytes_buf.as_ptr(),
+                                                ptr,
+                                                excl_bytes_buf.len(),
                                             );
                                         }
-                                    } else {
-                                        excl_float_buf.resize((silence + prefill) as usize * out_ch, 0.0);
-                                        excl_float_buf[..silence as usize * out_ch].fill(0.0);
-                                        let out_slice = &mut excl_float_buf[silence as usize * out_ch..];
-                                        declick::render_frames(
-                                            out_slice,
-                                            out_ch,
-                                            &mut gain_ramp,
-                                            || {
-                                                resampler.next_output(
-                                                    &mut pcm_stereo,
-                                                    &mut played_src_frames,
-                                                )
-                                            },
-                                        );
-                                        if crate::plugins::audio_dsp::is_chain_active() {
-                                            crate::plugins::audio_dsp::process_native_pcm(
-                                                out_slice, s.out_sr, out_ch,
-                                            );
+                                        if s.render.ReleaseBuffer(silence + prefill, 0).is_ok() {
+                                            prefilled_frames = u64::from(silence + prefill);
+                                            behind_silence = silence > 0;
+                                            let consumed =
+                                                pcm_before.saturating_sub(pcm_stereo.len()) as u64;
+                                            visual_frames_popped =
+                                                visual_frames_popped.saturating_add(consumed);
+                                            while pending_visual_hooks
+                                                .front()
+                                                .is_some_and(|(f, _)| *f <= visual_frames_popped)
+                                            {
+                                                if let Some((_, hook)) =
+                                                    pending_visual_hooks.pop_front()
+                                                {
+                                                    hook();
+                                                }
+                                            }
+                                            if let Some(ref vf) = s.viz_feed {
+                                                if viz_snapshot_len > 0 {
+                                                    let start = if is_f32_native {
+                                                        0
+                                                    } else {
+                                                        silence as usize * out_ch
+                                                    };
+                                                    vf.push_f32(
+                                                        &excl_float_buf
+                                                            [start..start + viz_snapshot_len],
+                                                        out_ch,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            played_src_frames = frames_before_buf;
+                                            resume_ok = false;
                                         }
-                                        pack_f32_to_out_bytes(&excl_float_buf, s.sample_fmt, &mut excl_bytes_buf);
-                                        std::ptr::copy_nonoverlapping(
-                                            excl_bytes_buf.as_ptr(),
-                                            ptr,
-                                            excl_bytes_buf.len(),
-                                        );
                                     }
-                                    if s.render.ReleaseBuffer(silence + prefill, 0).is_ok() {
-                                        prefilled_frames = u64::from(silence + prefill);
-                                        behind_silence = silence > 0;
-                                    } else {
-                                        played_src_frames = frames_before_buf;
+                                    Err(e)
+                                        if s.takes_whole_buffers()
+                                            && (e.code() == AUDCLNT_E_BUFFER_TOO_LARGE
+                                                || e.code() == AUDCLNT_E_BUFFER_ERROR) =>
+                                    {
+                                        // Tolerate drivers that report not-ready on pre-Start
+                                        // `GetBuffer`; still proceed to `Start()`.
+                                        s.diag.not_ready += 1;
+                                    }
+                                    Err(_) => {
                                         resume_ok = false;
                                     }
-                                } else {
-                                    resume_ok = false;
                                 }
                             }
                         }
@@ -10840,8 +11049,15 @@ fn render_audio_source_pass(
                         s.forget_request();
                         match s.client.Start() {
                             Ok(()) => {
+                                if let Some(ref mut vf) = s.viz_feed {
+                                    vf.set_running(true);
+                                }
                                 start_clock_ticks = query_wasapi_clock_ticks(s);
-                                let cur_padding = s.client.GetCurrentPadding().unwrap_or(0);
+                                let cur_padding = if s.takes_whole_buffers() {
+                                    s.buf_frames
+                                } else {
+                                    s.client.GetCurrentPadding().unwrap_or(0)
+                                };
                                 resume_pos = Some(compute_audible_position_sec(
                                     seek_base_sec,
                                     played_src_frames,
@@ -10896,17 +11112,6 @@ fn render_audio_source_pass(
             let Some(ref mut s) = wasapi else {
                 continue;
             };
-            let Ok(padding) = s.client.GetCurrentPadding() else {
-                let _ = s.client.Stop();
-                unheard_out_frames = s.buf_frames;
-                wasapi = None;
-                client_running = false;
-                started_at = None;
-                frames_written_since_start = 0;
-                clock_start_ticks = None;
-                continue;
-            };
-            let raw_avail = s.room(padding);
             let cur_rate = get_playback_rate();
             let rate_active = (cur_rate - 1.0).abs() >= 0.01;
             if !rate_active && tempo_ola.active {
@@ -10914,147 +11119,112 @@ fn render_audio_source_pass(
                 resampler.reset();
             }
             let eff_step = step_src_per_out * cur_rate;
-            let avail = if rate_active {
-                let want_stretched =
-                    ((raw_avail as f64) * step_src_per_out).ceil() as usize
-                        + sinc_half(step_src_per_out) * 4;
-                tempo_ola.refill(&mut pcm_stereo, cur_rate, want_stretched, eof);
-                clamp_wasapi_write_avail(raw_avail, tempo_ola.out_q.len(), step_src_per_out, eof)
-            } else {
-                clamp_wasapi_write_avail(raw_avail, pcm_stereo.len(), step_src_per_out, eof)
-            };
-            let avail = if s.takes_whole_buffers() {
-                whole_buffer_or_nothing(avail.min(raw_avail), s.buf_frames, eof)
-            } else {
-                avail
-            };
-            if avail < 64 {
-                if client_running && !paused && !eof {
-                    let stalled_at = *drain_stall_since.get_or_insert_with(Instant::now);
-                    if stalled_at.elapsed() >= Duration::from_millis(1500) {
-                        drain_stall_since = None;
-                        mark_live_audio_clock_uncalibrated(gen);
-                        need_resume_wake = true;
-                        crate::logger::warn(
-                            "native_player",
-                            "WASAPI padding failed to drain for >1500ms while playing; forcing device rebind",
-                        );
-                        force_rebind = true;
-                        continue;
-                    }
-                } else {
-                    drain_stall_since = None;
-                }
-                // Hardware WASAPI ring is full: opportunistically top up `pcm_stereo` toward 0.50s
-                // in small steps (checking pause/seek/stop and exclusive device events between packets)
-                // before sleeping!
-                if s.takes_whole_buffers() && s.asked && !eof {
-                    // The exclusive DAC already requested a full buffer, and `avail` was 0 only
-                    // because `pcm_stereo` was short of `buf_frames`: never sleep 25 ms here —
-                    // jump straight back to Step 2 to decode!
-                    continue;
-                }
-                if !eof && pcm_stereo.len() < refill_target && pending_seek_align.is_none() {
-                    if reader.is_builtin() {
-                        for _ in 0..4 {
-                            if pcm_stereo.len() >= refill_target
-                                || s.poll_asked()
+            let (padding, raw_avail) = if s.takes_whole_buffers() {
+                // Event-driven exclusive streams take one whole buffer per device event; avoid
+                // redundant `GetCurrentPadding()` COM calls and wait cleanly on `[evt, wake]`.
+                if !s.asked {
+                    if !eof && pcm_stereo.len() < refill_target && pending_seek_align.is_none() {
+                        if reader.is_builtin() {
+                            for _ in 0..4 {
+                                if pcm_stereo.len() >= refill_target
+                                    || s.poll_asked()
+                                    || stop.load(Ordering::Acquire)
+                                    || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                                    || NATIVE_PAUSED.load(Ordering::Acquire)
+                                    || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                let Some(chunk_res) = reader.try_read_builtin_f32(&mut ogg_pcm_buf)
+                                else {
+                                    break;
+                                };
+                                match chunk_res {
+                                    Ok(crate::ogg_decoder::OggReadChunk::EndOfStream) => {
+                                        eof = true;
+                                        break;
+                                    }
+                                    Ok(crate::ogg_decoder::OggReadChunk::Data {
+                                        frames,
+                                        src_sr: buf_sr,
+                                        src_ch: buf_ch,
+                                        ..
+                                    }) => {
+                                        if buf_sr != src_sr || buf_ch != src_ch {
+                                            src_sr = buf_sr;
+                                            src_ch = buf_ch;
+                                            step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                            resampler.reconfigure(src_sr, s.out_sr);
+                                            force_rebind = true;
+                                            break;
+                                        }
+                                        if downmix.channels != src_ch {
+                                            downmix =
+                                                StereoDownmix::new(src_ch, reader.src_ch_positions());
+                                        }
+                                        let chunk_hook = reader.take_builtin_visual_hook();
+                                        let chunk_start_frame = visual_frames_pushed;
+                                        let before_push = pcm_stereo.len();
+                                        for f in 0..frames {
+                                            let Some(lr) = stereo_frame(
+                                                &ogg_pcm_buf,
+                                                f * src_ch,
+                                                src_ch,
+                                                &downmix,
+                                            ) else {
+                                                break;
+                                            };
+                                            pcm_stereo.push_back(lr);
+                                        }
+                                        let pushed =
+                                            pcm_stereo.len().saturating_sub(before_push) as u64;
+                                        if pushed > 0 {
+                                            if let Some(hook) = chunk_hook {
+                                                pending_visual_hooks
+                                                    .push_back((chunk_start_frame, hook));
+                                            }
+                                            visual_frames_pushed =
+                                                visual_frames_pushed.saturating_add(pushed);
+                                        }
+                                    }
+                                    Ok(crate::ogg_decoder::OggReadChunk::FormatChanged {
+                                        src_sr: new_sr,
+                                        src_ch: new_ch,
+                                    }) => {
+                                        if new_sr != src_sr || new_ch != src_ch {
+                                            seek_base_sec = compute_audible_position_sec(
+                                                seek_base_sec,
+                                                played_src_frames,
+                                                s.buf_frames,
+                                                step_src_per_out,
+                                                src_sr,
+                                            );
+                                            played_src_frames = 0.0;
+                                            pcm_stereo.clear();
+                                            pending_visual_hooks.clear();
+                                            visual_frames_pushed = 0;
+                                            visual_frames_popped = 0;
+                                            resampler.reset();
+                                            src_sr = new_sr;
+                                            src_ch = new_ch;
+                                            step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                            resampler.reconfigure(src_sr, s.out_sr);
+                                            force_rebind = true;
+                                        }
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if force_rebind
                                 || stop.load(Ordering::Acquire)
                                 || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
                                 || NATIVE_PAUSED.load(Ordering::Acquire)
                                 || PENDING_SEEK_ARMED.load(Ordering::Acquire)
                             {
-                                break;
-                            }
-                            let Some(chunk_res) = reader.try_read_builtin_f32(&mut ogg_pcm_buf) else {
-                                // Background decoder is busy rendering the next block; don't stall
-                                // the WASAPI render thread while `pcm_stereo` still has buffered PCM.
-                                break;
-                            };
-                            match chunk_res {
-                                Ok(crate::ogg_decoder::OggReadChunk::EndOfStream) => {
-                                    eof = true;
-                                    break;
-                                }
-                                Ok(crate::ogg_decoder::OggReadChunk::Data {
-                                    frames,
-                                    src_sr: buf_sr,
-                                    src_ch: buf_ch,
-                                    ..
-                                }) => {
-                                    if buf_sr != src_sr || buf_ch != src_ch {
-                                        src_sr = buf_sr;
-                                        src_ch = buf_ch;
-                                        step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
-                                        resampler.reconfigure(src_sr, s.out_sr);
-                                        force_rebind = true;
-                                        break;
-                                    }
-                                    if downmix.channels != src_ch {
-                                        downmix = StereoDownmix::new(src_ch, reader.src_ch_positions());
-                                    }
-                                    for f in 0..frames {
-                                        let Some(lr) = stereo_frame(
-                                            &ogg_pcm_buf,
-                                            f * src_ch,
-                                            src_ch,
-                                            &downmix,
-                                        ) else {
-                                            break;
-                                        };
-                                        pcm_stereo.push_back(lr);
-                                    }
-                                }
-                                Ok(crate::ogg_decoder::OggReadChunk::FormatChanged {
-                                    src_sr: new_sr,
-                                    src_ch: new_ch,
-                                }) => {
-                                    if new_sr != src_sr || new_ch != src_ch {
-                                        let cur_padding =
-                                            s.client.GetCurrentPadding().unwrap_or(0);
-                                        seek_base_sec = compute_audible_position_sec(
-                                            seek_base_sec,
-                                            played_src_frames,
-                                            cur_padding,
-                                            step_src_per_out,
-                                            src_sr,
-                                        );
-                                        played_src_frames = 0.0;
-                                        pcm_stereo.clear();
-                                        resampler.reset();
-                                        src_sr = new_sr;
-                                        src_ch = new_ch;
-                                        step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
-                                        resampler.reconfigure(src_sr, s.out_sr);
-                                        force_rebind = true;
-                                    }
-                                    break;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        if force_rebind {
-                            continue;
-                        }
-                        if stop.load(Ordering::Acquire)
-                            || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
-                            || NATIVE_PAUSED.load(Ordering::Acquire)
-                            || PENDING_SEEK_ARMED.load(Ordering::Acquire)
-                        {
-                            continue;
-                        }
-                        // Re-check hardware padding right after opportunistic top-up; avoid sleeping
-                        // if WASAPI drained while we decoded.
-                        if let Ok(new_pad) = s.client.GetCurrentPadding() {
-                            if s.room(new_pad) >= 64 {
-                                drain_stall_since = None;
                                 continue;
                             }
-                        }
-                    } else if s.is_exclusive {
-                        // Also top up MediaFoundation readers opportunistically during the idle
-                        // window between exclusive hardware events so Step 2 never stalls a callback.
-                        if let AudioSourceReader::MediaFoundation(ref mf_reader) = reader {
+                        } else if let AudioSourceReader::MediaFoundation(ref mf_reader) = reader {
                             for _ in 0..2 {
                                 if pcm_stereo.len() >= refill_target
                                     || s.poll_asked()
@@ -11105,9 +11275,12 @@ fn render_audio_source_pass(
                                                 downmix = StereoDownmix::new(src_ch, &[]);
                                             }
                                             for f in 0..frames {
-                                                if let Some(lr) =
-                                                    stereo_frame(floats, f * src_ch, src_ch, &downmix)
-                                                {
+                                                if let Some(lr) = stereo_frame(
+                                                    floats,
+                                                    f * src_ch,
+                                                    src_ch,
+                                                    &downmix,
+                                                ) {
                                                     pcm_stereo.push_back(lr);
                                                 } else {
                                                     break;
@@ -11118,7 +11291,215 @@ fn render_audio_source_pass(
                                     }
                                 }
                             }
-                            if s.poll_asked() {
+                            if stop.load(Ordering::Acquire)
+                                || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                                || NATIVE_PAUSED.load(Ordering::Acquire)
+                                || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    if !s.asked {
+                        s.wait(200);
+                    }
+                    if !s.asked {
+                        if client_running && !paused && !eof {
+                            let stalled_at = *drain_stall_since.get_or_insert_with(Instant::now);
+                            if stalled_at.elapsed() >= Duration::from_millis(1500) {
+                                drain_stall_since = None;
+                                mark_live_audio_clock_uncalibrated(gen);
+                                need_resume_wake = true;
+                                crate::logger::warn(
+                                    "native_player",
+                                    "WASAPI exclusive event stalled for >1500ms while playing; forcing device rebind",
+                                );
+                                force_rebind = true;
+                            }
+                        } else {
+                            drain_stall_since = None;
+                        }
+                        continue;
+                    }
+                }
+                if stop.load(Ordering::Acquire)
+                    || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                    || NATIVE_PAUSED.load(Ordering::Acquire)
+                    || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                (s.buf_frames, s.buf_frames)
+            } else {
+                let Ok(padding) = s.client.GetCurrentPadding() else {
+                    let _ = s.client.Stop();
+                    unheard_out_frames = s.buf_frames;
+                    wasapi = None;
+                    client_running = false;
+                    started_at = None;
+                    frames_written_since_start = 0;
+                    clock_start_ticks = None;
+                    continue;
+                };
+                let raw_avail = s.room(padding);
+                (padding, raw_avail)
+            };
+            let avail = if rate_active {
+                let want_stretched =
+                    ((raw_avail as f64) * step_src_per_out).ceil() as usize
+                        + sinc_half(step_src_per_out) * 4;
+                tempo_ola.refill(&mut pcm_stereo, cur_rate, want_stretched, eof);
+                clamp_wasapi_write_avail(raw_avail, tempo_ola.out_q.len(), step_src_per_out, eof)
+            } else {
+                clamp_wasapi_write_avail(raw_avail, pcm_stereo.len(), step_src_per_out, eof)
+            };
+            let avail = if s.takes_whole_buffers() {
+                whole_buffer_or_nothing(avail.min(raw_avail), s.buf_frames, eof)
+            } else {
+                avail
+            };
+            if avail < 64 {
+                if s.takes_whole_buffers() {
+                    if !eof {
+                        // The exclusive DAC already requested a full buffer, and `avail` was 0
+                        // only because `pcm_stereo` was short of `buf_frames`: jump straight back
+                        // to Step 2 to decode without sleeping!
+                        s.diag.pcm_short_asked += 1;
+                        if s.diag.trace_stderr && s.diag.pcm_short_asked <= 10 {
+                            eprintln!(
+                                "[EXCL_DIAG] pcm_short_asked pcm_len={} buf={}",
+                                pcm_stereo.len(),
+                                s.buf_frames
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if client_running && !paused && !eof {
+                    let stalled_at = *drain_stall_since.get_or_insert_with(Instant::now);
+                    if stalled_at.elapsed() >= Duration::from_millis(1500) {
+                        drain_stall_since = None;
+                        mark_live_audio_clock_uncalibrated(gen);
+                        need_resume_wake = true;
+                        crate::logger::warn(
+                            "native_player",
+                            "WASAPI padding failed to drain for >1500ms while playing; forcing device rebind",
+                        );
+                        force_rebind = true;
+                        continue;
+                    }
+                } else {
+                    drain_stall_since = None;
+                }
+                // Hardware WASAPI ring is full: opportunistically top up `pcm_stereo`
+                // in small steps (checking pause/seek/stop between packets) before sleeping!
+                if !eof && pcm_stereo.len() < refill_target && pending_seek_align.is_none() {
+                    if reader.is_builtin() {
+                        for _ in 0..4 {
+                            if pcm_stereo.len() >= refill_target
+                                || stop.load(Ordering::Acquire)
+                                || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                                || NATIVE_PAUSED.load(Ordering::Acquire)
+                                || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            let Some(chunk_res) = reader.try_read_builtin_f32(&mut ogg_pcm_buf) else {
+                                break;
+                            };
+                            match chunk_res {
+                                Ok(crate::ogg_decoder::OggReadChunk::EndOfStream) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(crate::ogg_decoder::OggReadChunk::Data {
+                                    frames,
+                                    src_sr: buf_sr,
+                                    src_ch: buf_ch,
+                                    ..
+                                }) => {
+                                    if buf_sr != src_sr || buf_ch != src_ch {
+                                        src_sr = buf_sr;
+                                        src_ch = buf_ch;
+                                        step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                        resampler.reconfigure(src_sr, s.out_sr);
+                                        force_rebind = true;
+                                        break;
+                                    }
+                                    if downmix.channels != src_ch {
+                                        downmix =
+                                            StereoDownmix::new(src_ch, reader.src_ch_positions());
+                                    }
+                                    let chunk_hook = reader.take_builtin_visual_hook();
+                                    let chunk_start_frame = visual_frames_pushed;
+                                    let before_push = pcm_stereo.len();
+                                    for f in 0..frames {
+                                        let Some(lr) = stereo_frame(
+                                            &ogg_pcm_buf,
+                                            f * src_ch,
+                                            src_ch,
+                                            &downmix,
+                                        ) else {
+                                            break;
+                                        };
+                                        pcm_stereo.push_back(lr);
+                                    }
+                                    let pushed =
+                                        pcm_stereo.len().saturating_sub(before_push) as u64;
+                                    if pushed > 0 {
+                                        if let Some(hook) = chunk_hook {
+                                            pending_visual_hooks
+                                                .push_back((chunk_start_frame, hook));
+                                        }
+                                        visual_frames_pushed =
+                                            visual_frames_pushed.saturating_add(pushed);
+                                    }
+                                }
+                                Ok(crate::ogg_decoder::OggReadChunk::FormatChanged {
+                                    src_sr: new_sr,
+                                    src_ch: new_ch,
+                                }) => {
+                                    if new_sr != src_sr || new_ch != src_ch {
+                                        let cur_padding =
+                                            s.client.GetCurrentPadding().unwrap_or(0);
+                                        seek_base_sec = compute_audible_position_sec(
+                                            seek_base_sec,
+                                            played_src_frames,
+                                            cur_padding,
+                                            step_src_per_out,
+                                            src_sr,
+                                        );
+                                        played_src_frames = 0.0;
+                                        pcm_stereo.clear();
+                                        pending_visual_hooks.clear();
+                                        visual_frames_pushed = 0;
+                                        visual_frames_popped = 0;
+                                        resampler.reset();
+                                        src_sr = new_sr;
+                                        src_ch = new_ch;
+                                        step_src_per_out = (src_sr as f64) / (s.out_sr as f64);
+                                        resampler.reconfigure(src_sr, s.out_sr);
+                                        force_rebind = true;
+                                    }
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if force_rebind {
+                            continue;
+                        }
+                        if stop.load(Ordering::Acquire)
+                            || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                            || NATIVE_PAUSED.load(Ordering::Acquire)
+                            || PENDING_SEEK_ARMED.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        // Re-check hardware padding right after opportunistic top-up; avoid sleeping
+                        // if WASAPI drained while we decoded.
+                        if let Ok(new_pad) = s.client.GetCurrentPadding() {
+                            if s.room(new_pad) >= 64 {
                                 drain_stall_since = None;
                                 continue;
                             }
@@ -11129,6 +11510,30 @@ fn render_audio_source_pass(
                 continue;
             }
             drain_stall_since = None;
+            if s.is_exclusive {
+                let now = Instant::now();
+                if let Some(prev) = s.diag.last_write_at {
+                    let dt = now.duration_since(prev).as_secs_f64() * 1000.0;
+                    if s.diag.writes >= 4 {
+                        if dt > s.diag.max_dt_ms { s.diag.max_dt_ms = dt; }
+                        if dt < s.diag.min_dt_ms { s.diag.min_dt_ms = dt; }
+                        let expected_ms = f64::from(s.buf_frames) * 1000.0 / f64::from(s.out_sr.max(1));
+                        if dt > expected_ms * 1.35 || dt < expected_ms * 0.65 {
+                            s.diag.dt_anomalies += 1;
+                            if s.diag.trace_stderr && s.diag.dt_anomalies <= 20 {
+                                eprintln!(
+                                    "[EXCL_DIAG] dt_anom write#{} dt={dt:.2}ms (exp={expected_ms:.1}ms) pcm_len={} pad={padding}",
+                                    s.diag.writes, pcm_stereo.len()
+                                );
+                            }
+                        }
+                    }
+                }
+                s.diag.last_write_at = Some(now);
+                if pcm_stereo.len() < s.diag.min_pcm_stereo {
+                    s.diag.min_pcm_stereo = pcm_stereo.len();
+                }
+            }
             let ptr = match s.render.GetBuffer(avail) {
                 Ok(p) => p,
                 Err(e)
@@ -11138,6 +11543,10 @@ fn render_audio_source_pass(
                 {
                     // Transient not-ready on event-driven exclusive streams: wait for the next
                     // hardware event instead of tearing down and reopening the DAC.
+                    s.diag.not_ready += 1;
+                    if s.diag.trace_stderr && s.diag.not_ready <= 20 {
+                        eprintln!("[EXCL_DIAG] GetBuffer({avail}) NOT_READY hr=0x{:08x} writes={}", e.code().0 as u32, s.diag.writes);
+                    }
                     s.asked = false;
                     s.wait(25);
                     continue;
@@ -11160,9 +11569,11 @@ fn render_audio_source_pass(
             let out_ch = s.out_ch;
             let is_f32_native = s.sample_fmt.is_float && s.sample_fmt.container_bytes == 4;
             let frames_before_buf = played_src_frames;
+            let pcm_before = pcm_stereo.len();
             silent_tail = silent_frames(avail, pcm_stereo.len(), step_src_per_out);
 
             gain_ramp.set_target(declick::volume_gain(vol), s.out_sr);
+            let mut viz_snapshot_len = 0usize;
             if is_f32_native {
                 let out_slice =
                     std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * out_ch);
@@ -11179,6 +11590,11 @@ fn render_audio_source_pass(
                 }
                 if crate::plugins::audio_dsp::is_chain_active() {
                     crate::plugins::audio_dsp::process_native_pcm(out_slice, s.out_sr, out_ch);
+                }
+                if s.viz_feed.is_some() {
+                    excl_float_buf.clear();
+                    excl_float_buf.extend_from_slice(out_slice);
+                    viz_snapshot_len = excl_float_buf.len();
                 }
             } else {
                 excl_float_buf.resize(avail as usize * out_ch, 0.0);
@@ -11197,6 +11613,7 @@ fn render_audio_source_pass(
                 if crate::plugins::audio_dsp::is_chain_active() {
                     crate::plugins::audio_dsp::process_native_pcm(out_slice, s.out_sr, out_ch);
                 }
+                viz_snapshot_len = out_slice.len();
                 pack_f32_to_out_bytes(out_slice, s.sample_fmt, &mut excl_bytes_buf);
                 std::ptr::copy_nonoverlapping(excl_bytes_buf.as_ptr(), ptr, excl_bytes_buf.len());
             }
@@ -11215,19 +11632,41 @@ fn render_audio_source_pass(
                 continue;
             }
             s.asked = false;
+            if s.is_exclusive {
+                s.diag.writes += 1;
+            }
             frames_written_since_start = frames_written_since_start.saturating_add(avail as u64);
             output_tries = 0;
+            let consumed = pcm_before.saturating_sub(pcm_stereo.len()) as u64;
+            visual_frames_popped = visual_frames_popped.saturating_add(consumed);
+            while pending_visual_hooks
+                .front()
+                .is_some_and(|(f, _)| *f <= visual_frames_popped)
+            {
+                if let Some((_, hook)) = pending_visual_hooks.pop_front() {
+                    hook();
+                }
+            }
+            if let Some(ref vf) = s.viz_feed {
+                if viz_snapshot_len > 0 {
+                    vf.push_f32(&excl_float_buf[..viz_snapshot_len], out_ch);
+                }
+            }
 
             // 4. Sync exact audible playhead (subtracting WASAPI hardware buffer padding) every ~45ms
             //    (or immediately once the first audible frames > 1ms drain through WASAPI after Start/Reset!)
+            let step4_t0 = s.is_exclusive.then(Instant::now);
             if need_resume_wake
                 || awaiting_audible_onset
                 || last_state_sync.elapsed() >= Duration::from_millis(45)
             {
-                let cur_padding = s
-                    .client
-                    .GetCurrentPadding()
-                    .unwrap_or(padding.saturating_add(avail));
+                let cur_padding = if s.takes_whole_buffers() {
+                    s.buf_frames
+                } else {
+                    s.client
+                        .GetCurrentPadding()
+                        .unwrap_or(padding.saturating_add(avail))
+                };
                 let raw_pos_sec = compute_audible_position_sec(
                     seek_base_sec,
                     played_src_frames,
@@ -11268,6 +11707,12 @@ fn render_audio_source_pass(
                         awaiting_audible_onset = false;
                         need_resume_wake = false;
                     }
+                }
+            }
+            if let Some(t0) = step4_t0 {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if ms > s.diag.max_step4_ms {
+                    s.diag.max_step4_ms = ms;
                 }
             }
 
