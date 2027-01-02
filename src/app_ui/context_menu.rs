@@ -3026,7 +3026,9 @@ impl AppUi {
                         toggle_state: Some(self.settings.local_bitperfect_enabled),
                         disabled: false,
                     });
-                    if self.settings.local_bitperfect_enabled {
+                    if self.settings.local_bitperfect_enabled
+                        || crate::native_player::is_dolby_exclusive_active()
+                    {
                         let (st_lbl, st_col) = self.local_bitperfect_status_summary();
                         if !st_lbl.is_empty() {
                             items.push(CtxMenuItem::StatusInfo {

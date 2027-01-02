@@ -12,9 +12,9 @@
 //!     `AMExclusive` broker already owns `\\.\pipe\AppleMusicExclusive.v1.<UserSID>`.
 
 use once_cell::sync::Lazy;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const IPC_MAGIC: u32 = 0x5049_4D41; // "AMIP" little-endian
@@ -90,6 +90,57 @@ pub const WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT: u16 = 25;
 
 const MAX_PENDING_TRANSPORT_EVENTS: usize = 64;
 const DISABLE_PENDING_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_CONSECUTIVE_REARMS: u32 = 4;
+
+/// Returns `true` when an Agent `AttemptFailed` category is transient/recoverable and warrants a
+/// bounded automatic re-arm (e.g. DAC temporarily busy during handover or endpoint drain timeout).
+pub(crate) fn is_recoverable_attempt_error(err: u16) -> bool {
+    !matches!(
+        err,
+        WIRE_ERR_PROTOCOL_VERSION_MISMATCH
+            | WIRE_ERR_ACCESS_DENIED
+            | WIRE_ERR_UI_VERSION_UNSUPPORTED
+            | WIRE_ERR_HOOK_LOAD_FAILED
+            | WIRE_ERR_FORMAT_UNSUPPORTED
+            | WIRE_ERR_EXCLUSIVE_NOT_ALLOWED
+            | WIRE_ERR_UNSUPPORTED_LOCAL_INT32
+            | WIRE_ERR_BIT_PERFECT_FORMAT_UNAVAILABLE
+            | WIRE_ERR_EXCLUSIVE_FORMAT_UNAVAILABLE
+    )
+}
+
+/// Returns `true` when switching to a different track should clear a previous error and re-arm.
+fn is_track_change_rearmable_error(err: u16) -> bool {
+    !matches!(
+        err,
+        WIRE_ERR_PROTOCOL_VERSION_MISMATCH
+            | WIRE_ERR_ACCESS_DENIED
+            | WIRE_ERR_UI_VERSION_UNSUPPORTED
+            | WIRE_ERR_HOOK_LOAD_FAILED
+            | WIRE_ERR_EXCLUSIVE_NOT_ALLOWED
+    )
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Deterministic content-hashed DLL filename so hook updates never fail on an in-use file lock.
+pub(crate) fn hashed_hook_dll_filename(bytes: &[u8]) -> String {
+    format!("am_exclusive_hook_{:08x}.dll", fnv1a_32(bytes))
+}
+
+/// SDDL for the exclusive IPC pipe: grants SYSTEM and current user full access, AppContainer
+/// read/write, and sets Medium Mandatory Label (`ME`) so a Medium-IL `AMPLibraryAgent.exe` can
+/// connect even when AM-Light runs elevated (High-IL Administrator).
+pub(crate) fn pipe_sddl_for_user_sid(sid: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})(A;;GRGW;;;AC)S:(ML;;NW;;;ME)")
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -500,6 +551,9 @@ struct ExclusiveStateMachine {
     pending_arm_epoch: Option<u64>,
     active_seek_epoch: u64,
     disable_pending_since: Option<Instant>,
+    rearm_at: Option<Instant>,
+    consecutive_rearm_attempts: u32,
+    last_observed_queue_item: u64,
     config_dirty_for_agent: bool,
     pending_controller_buffer_push: bool,
     pending_controller_resampling_push: bool,
@@ -518,12 +572,24 @@ impl ExclusiveStateMachine {
             pending_arm_epoch: None,
             active_seek_epoch: 0,
             disable_pending_since: None,
+            rearm_at: None,
+            consecutive_rearm_attempts: 0,
+            last_observed_queue_item: 0,
             config_dirty_for_agent: false,
             pending_controller_buffer_push: false,
             pending_controller_resampling_push: false,
             pending_controller_enabled_push: false,
             pending_transport: VecDeque::new(),
         }
+    }
+
+    fn is_exclusive_released(&self) -> bool {
+        matches!(
+            self.snapshot.phase,
+            ExclusiveRuntimePhase::Off
+                | ExclusiveRuntimePhase::FailedOff
+                | ExclusiveRuntimePhase::WaitingForAgent
+        )
     }
 
     fn snapshot(&self) -> ExclusiveStatusSnapshot {
@@ -556,6 +622,8 @@ impl ExclusiveStateMachine {
         self.snapshot.desired_enabled = effective_enabled;
         self.snapshot.hardware_buffer_ms = clamped_ms;
         self.snapshot.allow_resampling = allow_resampling;
+        self.rearm_at = None;
+        self.consecutive_rearm_attempts = 0;
 
         if enabled_changed {
             self.current_intent_token = if rotated_token.is_zero() {
@@ -601,6 +669,23 @@ impl ExclusiveStateMachine {
                     self.disable_pending_since = None;
                 }
             }
+        } else if effective_enabled
+            && (buffer_changed || resampling_changed)
+            && self.snapshot.last_error_code != WIRE_ERR_NONE
+        {
+            // Changing buffer or resampling policy (e.g. turning on "允许兼容转换") should
+            // immediately clear the previous failure and re-arm the Agent with a fresh token.
+            self.current_intent_token = if rotated_token.is_zero() {
+                fallback_non_zero_guid()
+            } else {
+                rotated_token
+            };
+            self.snapshot.last_error_code = WIRE_ERR_NONE;
+            self.snapshot.last_hresult = 0;
+            self.snapshot.last_error_text.clear();
+            if self.snapshot.connected_agent_pid.is_some() {
+                self.snapshot.phase = ExclusiveRuntimePhase::WaitingForStream;
+            }
         }
 
         if !sandbox {
@@ -639,6 +724,8 @@ impl ExclusiveStateMachine {
         self.snapshot.last_hresult = 0;
         self.snapshot.last_error_text.clear();
         self.disable_pending_since = None;
+        self.rearm_at = None;
+        self.consecutive_rearm_attempts = 0;
         self.snapshot.phase = if self.snapshot.desired_enabled {
             ExclusiveRuntimePhase::WaitingForStream
         } else {
@@ -652,6 +739,8 @@ impl ExclusiveStateMachine {
         self.snapshot.format_text.clear();
         self.snapshot.mode_detail.clear();
         self.disable_pending_since = None;
+        self.rearm_at = None;
+        self.consecutive_rearm_attempts = 0;
         self.config_dirty_for_agent = false;
         if self.snapshot.desired_enabled {
             self.snapshot.phase = ExclusiveRuntimePhase::WaitingForAgent;
@@ -691,9 +780,37 @@ impl ExclusiveStateMachine {
         msg
     }
 
+    /// Triggers a scheduled re-arm after a recoverable `AttemptFailed` once its backoff expires.
+    fn trigger_rearm_if_due(&mut self, now: Instant, rotated_token: WireGuid) -> bool {
+        if !self.snapshot.desired_enabled || self.snapshot.connected_agent_pid.is_none() {
+            self.rearm_at = None;
+            return false;
+        }
+        let Some(due) = self.rearm_at else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        self.rearm_at = None;
+        self.consecutive_rearm_attempts = self.consecutive_rearm_attempts.saturating_add(1);
+        self.current_intent_token = if rotated_token.is_zero() {
+            fallback_non_zero_guid()
+        } else {
+            rotated_token
+        };
+        self.snapshot.phase = ExclusiveRuntimePhase::WaitingForStream;
+        self.config_dirty_for_agent = true;
+        true
+    }
+
     /// Applies an incoming message from a verified `Role::Agent` in Embedded Broker mode.
     /// Returns `true` if the user-visible [`ExclusiveStatusSnapshot`] changed.
     fn on_agent_message(&mut self, msg: &WireIpcMessage) -> bool {
+        self.on_agent_message_at(msg, Instant::now())
+    }
+
+    fn on_agent_message_at(&mut self, msg: &WireIpcMessage, now: Instant) -> bool {
         if !msg.is_valid() {
             return false;
         }
@@ -726,6 +843,8 @@ impl ExclusiveStateMachine {
                 match next_phase {
                     ExclusiveRuntimePhase::Active => {
                         self.disable_pending_since = None;
+                        self.rearm_at = None;
+                        self.consecutive_rearm_attempts = 0;
                         self.snapshot.format_text = fmt_text;
                         self.snapshot.mode_detail = detail_text;
                         self.snapshot.last_error_code = WIRE_ERR_NONE;
@@ -734,6 +853,7 @@ impl ExclusiveStateMachine {
                     }
                     ExclusiveRuntimePhase::Off => {
                         self.disable_pending_since = None;
+                        self.rearm_at = None;
                         self.snapshot.format_text.clear();
                         self.snapshot.mode_detail.clear();
                         if wire_err == WIRE_ERR_NONE && wire_hr >= 0 {
@@ -773,6 +893,17 @@ impl ExclusiveStateMachine {
                 self.snapshot.last_error_code = wire_err;
                 self.snapshot.last_hresult = wire_hr;
                 self.snapshot.last_error_text = logged_error_text(wire_err, wire_hr);
+                // The Agent hook disarms its local intent on `AttemptFailed`; schedule a bounded
+                // re-arm with a fresh intent token for transient errors so playback recovers
+                // automatically instead of staying permanently disarmed.
+                if is_recoverable_attempt_error(wire_err)
+                    && self.consecutive_rearm_attempts < MAX_CONSECUTIVE_REARMS
+                {
+                    let backoff_ms = 800u64 << self.consecutive_rearm_attempts.min(3);
+                    self.rearm_at = Some(now + Duration::from_millis(backoff_ms));
+                } else {
+                    self.rearm_at = None;
+                }
             }
             _ => {}
         }
@@ -964,7 +1095,44 @@ impl ExclusiveStateMachine {
         }
     }
 
-    fn enqueue_transport(&mut self, ev: ExclusiveTransportEvent) -> u64 {
+    fn enqueue_transport(&mut self, ev: ExclusiveTransportEvent, rotated_token: WireGuid) -> u64 {
+        let is_new_track_start = match ev {
+            ExclusiveTransportEvent::SelectionArm | ExclusiveTransportEvent::Skip => true,
+            ExclusiveTransportEvent::PlaybackState {
+                playing: true,
+                queue_item,
+            } => {
+                let changed = queue_item != 0 && queue_item != self.last_observed_queue_item;
+                if queue_item != 0 {
+                    self.last_observed_queue_item = queue_item;
+                }
+                changed
+            }
+            _ => false,
+        };
+        if is_new_track_start
+            && self.snapshot.desired_enabled
+            && self.snapshot.connected_agent_pid.is_some()
+            && self.snapshot.last_error_code != WIRE_ERR_NONE
+            && is_track_change_rearmable_error(self.snapshot.last_error_code)
+            && matches!(
+                self.snapshot.phase,
+                ExclusiveRuntimePhase::FailedOff | ExclusiveRuntimePhase::WaitingForStream
+            )
+        {
+            self.rearm_at = None;
+            self.consecutive_rearm_attempts = 0;
+            self.current_intent_token = if rotated_token.is_zero() {
+                fallback_non_zero_guid()
+            } else {
+                rotated_token
+            };
+            self.snapshot.last_error_code = WIRE_ERR_NONE;
+            self.snapshot.last_hresult = 0;
+            self.snapshot.last_error_text.clear();
+            self.snapshot.phase = ExclusiveRuntimePhase::WaitingForStream;
+            self.config_dirty_for_agent = true;
+        }
         let gen = self.allocate_transport_generation(ev);
         if self.pending_transport.len() >= MAX_PENDING_TRANSPORT_EVENTS {
             // Drop oldest non-SeekCommit entry if saturated.
@@ -1073,10 +1241,60 @@ fn fallback_non_zero_guid() -> WireGuid {
 
 static ENGINE_STATE: Lazy<Mutex<ExclusiveStateMachine>> =
     Lazy::new(|| Mutex::new(ExclusiveStateMachine::new()));
+static RELEASE_COND: Lazy<(Mutex<bool>, Condvar)> = Lazy::new(|| (Mutex::new(true), Condvar::new()));
 static STATE_REV: AtomicU64 = AtomicU64::new(1);
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static EFFECTIVE_ENABLED: AtomicBool = AtomicBool::new(false);
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn update_release_signal_from_state(released: bool) {
+    let (lock, cvar) = &*RELEASE_COND;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *g != released {
+        *g = released;
+        if released {
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Blocks until Apple Music Official exclusive mode has released the DAC (or `timeout` elapses).
+/// Instantaneous no-op when AM-Exclusive has never started or is already Off/FailedOff.
+pub fn wait_until_released(timeout: Duration) -> bool {
+    if !WORKER_STARTED.load(Ordering::Acquire) || crate::paths::is_test_sandbox() {
+        return true;
+    }
+    let (lock, cvar) = &*RELEASE_COND;
+    let deadline = Instant::now() + timeout;
+    let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*released {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let (next, res) = cvar
+            .wait_timeout(released, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        released = next;
+        if res.timed_out() && !*released {
+            return false;
+        }
+    }
+    true
+}
+
+/// Wakes the hook-injection watcher immediately when `am_agent` starts or connects to
+/// `AMPLibraryAgent.exe`, avoiding a 1.5–10 s poll backoff delay on fresh launch.
+pub fn notify_agent_launched() {
+    if !EFFECTIVE_ENABLED.load(Ordering::Acquire) || !WORKER_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    if crate::paths::is_test_sandbox() {
+        return;
+    }
+    win_runtime::signal_watcher_only();
+}
 
 #[inline]
 fn bump_state_rev() {
@@ -1135,16 +1353,18 @@ pub fn sync_config(
     EFFECTIVE_ENABLED.store(effective_enabled, Ordering::Release);
 
     let rotated_token = win_runtime::new_non_zero_guid();
-    let diff = {
+    let (diff, released) = {
         let mut st = lock_state();
-        st.apply_config(
+        let diff = st.apply_config(
             effective_enabled,
             clamped_ms,
             allow_resampling,
             rotated_token,
             sandbox,
-        )
+        );
+        (diff, st.is_exclusive_released())
     };
+    update_release_signal_from_state(released);
 
     if diff.changed {
         bump_state_rev();
@@ -1178,9 +1398,19 @@ pub fn notify_transport(ev: ExclusiveTransportEvent) {
     if crate::paths::is_test_sandbox() {
         return;
     }
-    {
+    let rotated = win_runtime::new_non_zero_guid();
+    let (rearmed, released) = {
         let mut st = lock_state();
-        st.enqueue_transport(ev);
+        let prev_phase = st.snapshot.phase;
+        let prev_err = st.snapshot.last_error_code;
+        st.enqueue_transport(ev, rotated);
+        let rearmed = st.snapshot.phase != prev_phase || st.snapshot.last_error_code != prev_err;
+        (rearmed, st.is_exclusive_released())
+    };
+    update_release_signal_from_state(released);
+    if rearmed {
+        bump_state_rev();
+        wake_ui();
     }
     win_runtime::signal_runtime_wake();
 }
@@ -1213,7 +1443,6 @@ mod win_runtime {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::Condvar;
     use std::thread;
 
     const AM_EXCLUSIVE_HOOK_DLL_BYTES: &[u8] = include_bytes!("../c_proxy/am_exclusive_hook.dll");
@@ -1242,6 +1471,7 @@ mod win_runtime {
     const ERROR_PIPE_BUSY: u32 = 231;
     const ERROR_NO_DATA: u32 = 232;
     const ERROR_MORE_DATA: u32 = 234;
+    const ERROR_PARTIAL_COPY: u32 = 299;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_IO_PENDING: u32 = 997;
 
@@ -1529,14 +1759,14 @@ mod win_runtime {
         }
     }
 
-    struct PipeSecurity {
+    pub(super) struct PipeSecurity {
         sd: *mut c_void,
         attrs: SecurityAttributes,
     }
 
     impl PipeSecurity {
-        fn for_current_user_sid(sid: &str) -> Option<Self> {
-            let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})");
+        pub(super) fn for_current_user_sid(sid: &str) -> Option<Self> {
+            let sddl = pipe_sddl_for_user_sid(sid);
             let sddl_w = to_wide_nul(&sddl);
             let mut sd: *mut c_void = null_mut();
             let ok = unsafe {
@@ -1591,6 +1821,10 @@ mod win_runtime {
 
     static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static WAKE_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static STOP_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    static VIZ_LEASE: Lazy<Mutex<Option<crate::audio_viz::SyntheticModeLease>>> =
+        Lazy::new(|| Mutex::new(None));
     static ACL_APPLIED: AtomicBool = AtomicBool::new(false);
     static ACL_FAIL_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static LAST_WRITTEN_INI: Lazy<Mutex<Option<(bool, u32, bool)>>> = Lazy::new(|| Mutex::new(None));
@@ -1602,6 +1836,33 @@ mod win_runtime {
     static BROKER_EXITED: Lazy<(Mutex<bool>, Condvar)> =
         Lazy::new(|| (Mutex::new(false), Condvar::new()));
     static START_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    fn set_viz_lease_active(active: bool) {
+        if active {
+            let already = VIZ_LEASE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if !already {
+                let lease =
+                    crate::audio_viz::acquire_synthetic_mode_lease_synced(Duration::from_millis(250));
+                let mut g = VIZ_LEASE.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(lease);
+                }
+            }
+        } else {
+            let _old = VIZ_LEASE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+
+    fn sync_release_and_viz_from_state() {
+        let released = lock_state().is_exclusive_released();
+        update_release_signal_from_state(released);
+        if released {
+            set_viz_lease_active(false);
+        }
+    }
 
     /// Zero-allocation case-insensitive ASCII comparison against a NUL-terminated UTF-16 buffer.
     #[inline]
@@ -1616,10 +1877,24 @@ mod win_runtime {
             .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
     }
 
+    pub(super) fn is_hook_dll_module_name(buf: &[u16]) -> bool {
+        if utf16_eq_ascii_ignore_case(buf, b"am_exclusive_hook.dll")
+            || utf16_eq_ascii_ignore_case(buf, b"am-exclusive-hook.dll")
+        {
+            return true;
+        }
+        let name = decode_utf16_fixed_buf(buf).to_ascii_lowercase();
+        name.starts_with("am_exclusive_hook_") && name.ends_with(".dll")
+    }
+
     #[inline]
     fn broker_wait_timeout_ms() -> u32 {
-        let needs_timer = lock_state().disable_pending_since.is_some();
-        if needs_timer { 250 } else { INFINITE_MS }
+        let st = lock_state();
+        if st.disable_pending_since.is_some() || st.rearm_at.is_some() {
+            250
+        } else {
+            INFINITE_MS
+        }
     }
 
     fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -1716,7 +1991,13 @@ mod win_runtime {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
+        let pid = unsafe { GetCurrentProcessId() };
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tmp");
+        let tmp = path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
         fs::write(&tmp, data)?;
         match fs::rename(&tmp, path) {
             Ok(()) => Ok(()),
@@ -1735,8 +2016,15 @@ mod win_runtime {
             }
         }
         let ini_path = dir.join("am-exclusive.ini");
-        let rendered = render_exclusive_ini(enabled, hardware_buffer_ms, allow_resampling);
+        let mut rendered = render_exclusive_ini(enabled, hardware_buffer_ms, allow_resampling);
         if let Ok(existing) = fs::read_to_string(&ini_path) {
+            if let Some(trace_line) = existing
+                .lines()
+                .find(|l| l.trim_start().starts_with("native_trace="))
+            {
+                rendered.push_str(trace_line.trim());
+                rendered.push('\n');
+            }
             if existing == rendered {
                 if let Ok(mut last) = LAST_WRITTEN_INI.lock() {
                     *last = Some(key);
@@ -1818,7 +2106,8 @@ mod win_runtime {
             return Err((WIRE_ERR_HOOK_LOAD_FAILED, hr));
         }
 
-        let dll_path = dir.join("am_exclusive_hook.dll");
+        let dll_name = hashed_hook_dll_filename(AM_EXCLUSIVE_HOOK_DLL_BYTES);
+        let dll_path = dir.join(&dll_name);
         let needs_extract = match fs::metadata(&dll_path) {
             Ok(meta) if meta.len() == AM_EXCLUSIVE_HOOK_DLL_BYTES.len() as u64 => {
                 fs::read(&dll_path).map_or(true, |cur| cur.as_slice() != AM_EXCLUSIVE_HOOK_DLL_BYTES)
@@ -1832,7 +2121,8 @@ mod win_runtime {
                     crate::logger::warn(
                         "am_exclusive",
                         &format!(
-                            "Hook DLL appears locked in-use during update ({err}); reusing existing file"
+                            "Hook DLL {} appears locked in-use ({err}); reusing existing file",
+                            dll_name
                         ),
                     );
                 } else {
@@ -1841,6 +2131,21 @@ mod win_runtime {
                 }
             } else {
                 extracted = true;
+            }
+        }
+
+        // Best-effort cleanup of outdated hook DLL revisions no longer locked by AMPLibraryAgent.
+        if extracted {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name != dll_name
+                        && (name == "am_exclusive_hook.dll"
+                            || (name.starts_with("am_exclusive_hook_") && name.ends_with(".dll")))
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
             }
         }
 
@@ -2019,11 +2324,12 @@ mod win_runtime {
 
     fn is_hook_dll_loaded_in_process(pid: u32) -> Option<bool> {
         unsafe {
-            for _ in 0..4 {
+            for _ in 0..10 {
                 let raw = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
                 if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-                    if GetLastError() == ERROR_BAD_LENGTH {
-                        thread::sleep(Duration::from_millis(15));
+                    let gle = GetLastError();
+                    if gle == ERROR_BAD_LENGTH || gle == ERROR_PARTIAL_COPY {
+                        thread::sleep(Duration::from_millis(25));
                         continue;
                     }
                     return None;
@@ -2035,9 +2341,7 @@ mod win_runtime {
                     return Some(false);
                 }
                 loop {
-                    if utf16_eq_ascii_ignore_case(&me.sz_module, b"am_exclusive_hook.dll")
-                        || utf16_eq_ascii_ignore_case(&me.sz_module, b"am-exclusive-hook.dll")
-                    {
+                    if is_hook_dll_module_name(&me.sz_module) {
                         return Some(true);
                     }
                     if Module32NextW(raw, &mut me) == 0 {
@@ -2197,7 +2501,7 @@ mod win_runtime {
     fn read_message_overlapped_timeout(
         pipe: Handle,
         read_ev: Handle,
-        wake_ev: Handle,
+        stop_ev: Handle,
         timeout_ms: u32,
     ) -> Option<WireIpcMessage> {
         let mut raw = [0u8; 1680];
@@ -2223,7 +2527,9 @@ mod win_runtime {
             if gle != ERROR_IO_PENDING {
                 return None;
             }
-            let handles = [read_ev, wake_ev];
+            // Wait only on [read_ev, stop_ev]: never wake_ev, which may already be signaled by
+            // `sync_config` before `Hello` / `HelloAck` completes.
+            let handles = [read_ev, stop_ev];
             let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms);
             if wait == WAIT_OBJECT_0 {
                 if GetOverlappedResult(pipe, &mut ov, &mut bytes_read, 0) != 0
@@ -2271,6 +2577,12 @@ mod win_runtime {
         }
 
         if let Some((mut msg, enabled, buf_ms, allow_res)) = status_to_send {
+            if enabled {
+                // Ensure any outgoing native_player exclusive stream and audio_viz loopback capture
+                // have fully closed BEFORE commanding AMPLibraryAgent to open the DAC exclusively.
+                let _ = crate::native_player::wait_until_exclusive_released(Duration::from_millis(1200));
+                set_viz_lease_active(true);
+            }
             msg.timestamp_utc = current_filetime();
             let dir = crate::paths::am_exclusive_dir();
             if dir.is_dir() {
@@ -2303,6 +2615,7 @@ mod win_runtime {
         read_ev: Handle,
         write_ev: Handle,
         wake_ev: Handle,
+        stop_ev: Handle,
         user_sid: &str,
     ) {
         let mut client_pid: u32 = 0;
@@ -2315,7 +2628,7 @@ mod win_runtime {
             return;
         }
 
-        let Some(hello) = read_message_overlapped_timeout(pipe, read_ev, wake_ev, 2_000) else {
+        let Some(hello) = read_message_overlapped_timeout(pipe, read_ev, stop_ev, 2_000) else {
             return;
         };
         let hello_type = hello.msg_type;
@@ -2347,6 +2660,7 @@ mod win_runtime {
             let mut st = lock_state();
             st.on_agent_connected(client_pid, new_non_zero_guid());
         }
+        sync_release_and_viz_from_state();
         bump_state_rev();
         wake_ui();
         crate::logger::info(
@@ -2357,6 +2671,8 @@ mod win_runtime {
         if !flush_embedded_broker_outbound(pipe, write_ev, user_sid) {
             let mut st = lock_state();
             st.on_agent_disconnected();
+            drop(st);
+            sync_release_and_viz_from_state();
             bump_state_rev();
             wake_ui();
             return;
@@ -2392,6 +2708,7 @@ mod win_runtime {
                                     break;
                                 }
                                 let changed = lock_state().on_agent_message(&incoming);
+                                sync_release_and_viz_from_state();
                                 if changed {
                                     bump_state_rev();
                                     wake_ui();
@@ -2432,6 +2749,7 @@ mod win_runtime {
                             break;
                         }
                         let changed = lock_state().on_agent_message(&incoming);
+                        sync_release_and_viz_from_state();
                         if changed {
                             bump_state_rev();
                             wake_ui();
@@ -2450,11 +2768,19 @@ mod win_runtime {
                     }
                 }
                 WAIT_TIMEOUT => {
+                    let rearmed = lock_state()
+                        .trigger_rearm_if_due(Instant::now(), new_non_zero_guid());
+                    if rearmed {
+                        sync_release_and_viz_from_state();
+                        bump_state_rev();
+                        wake_ui();
+                    }
                     if !flush_embedded_broker_outbound(pipe, write_ev, user_sid) {
                         break;
                     }
                     let settled = lock_state().settle_disable_pending_if_expired(Instant::now());
                     if settled {
+                        sync_release_and_viz_from_state();
                         bump_state_rev();
                         wake_ui();
                     }
@@ -2493,6 +2819,7 @@ mod win_runtime {
             let mut st = lock_state();
             st.on_agent_disconnected();
         }
+        sync_release_and_viz_from_state();
         bump_state_rev();
         wake_ui();
         notify_watcher();
@@ -2504,6 +2831,7 @@ mod win_runtime {
         read_ev: Handle,
         write_ev: Handle,
         wake_ev: Handle,
+        stop_ev: Handle,
         user_sid: &str,
     ) {
         while !STOP_REQUESTED.load(Ordering::Acquire) {
@@ -2559,12 +2887,14 @@ mod win_runtime {
                             if dir.is_dir() {
                                 sync_ini_file(&dir, enabled, buf_ms, allow_res);
                             }
+                            sync_release_and_viz_from_state();
                             notify_watcher();
                         }
                         WAIT_TIMEOUT => {
                             let settled =
                                 lock_state().settle_disable_pending_if_expired(Instant::now());
                             if settled {
+                                sync_release_and_viz_from_state();
                                 bump_state_rev();
                                 wake_ui();
                             }
@@ -2580,7 +2910,7 @@ mod win_runtime {
                 }
             }
 
-            run_embedded_agent_session(pipe.raw(), read_ev, write_ev, wake_ev, user_sid);
+            run_embedded_agent_session(pipe.raw(), read_ev, write_ev, wake_ev, stop_ev, user_sid);
             unsafe {
                 let _ = DisconnectNamedPipe(pipe.raw());
             }
@@ -2609,6 +2939,10 @@ mod win_runtime {
         };
 
         let my_pid = unsafe { GetCurrentProcessId() };
+        if push_en && enabled {
+            let _ = crate::native_player::wait_until_exclusive_released(Duration::from_millis(1200));
+            set_viz_lease_active(true);
+        }
         if push_buf {
             let mut msg = make_timestamped_message(
                 WIRE_MSG_SET_HARDWARE_BUFFER,
@@ -2668,6 +3002,7 @@ mod win_runtime {
         read_ev: Handle,
         write_ev: Handle,
         wake_ev: Handle,
+        stop_ev: Handle,
     ) -> bool {
         let Some(pipe) = OwnedHandle::new(unsafe {
             CreateFileW(
@@ -2698,7 +3033,7 @@ mod win_runtime {
         if !write_message_overlapped(pipe.raw(), &hello, write_ev, 1_000) {
             return false;
         }
-        let Some(ack) = read_message_overlapped_timeout(pipe.raw(), read_ev, wake_ev, 2_000) else {
+        let Some(ack) = read_message_overlapped_timeout(pipe.raw(), read_ev, stop_ev, 2_000) else {
             return false;
         };
         let ack_type = ack.msg_type;
@@ -2711,6 +3046,7 @@ mod win_runtime {
             bump_state_rev();
             wake_ui();
         }
+        sync_release_and_viz_from_state();
         crate::logger::info(
             "am_exclusive",
             "Attached as Role::Controller to external standalone AMExclusive broker",
@@ -2721,6 +3057,7 @@ mod win_runtime {
                 bump_state_rev();
                 wake_ui();
             }
+            sync_release_and_viz_from_state();
             return true;
         }
         let mut get_status = make_timestamped_message(
@@ -2763,6 +3100,7 @@ mod win_runtime {
                                     bump_state_rev();
                                     wake_ui();
                                 }
+                                sync_release_and_viz_from_state();
                             }
                             continue;
                         } else {
@@ -2805,6 +3143,7 @@ mod win_runtime {
                             bump_state_rev();
                             wake_ui();
                         }
+                        sync_release_and_viz_from_state();
                     }
                 }
                 w if w == WAIT_OBJECT_0 + 1 => {
@@ -2826,6 +3165,7 @@ mod win_runtime {
                         bump_state_rev();
                         wake_ui();
                     }
+                    sync_release_and_viz_from_state();
                 }
                 _ => break,
             }
@@ -2860,6 +3200,7 @@ mod win_runtime {
             bump_state_rev();
             wake_ui();
         }
+        sync_release_and_viz_from_state();
         true
     }
 
@@ -2874,6 +3215,7 @@ mod win_runtime {
                 bump_state_rev();
                 wake_ui();
             }
+            sync_release_and_viz_from_state();
             crate::logger::error("am_exclusive", "Failed to resolve current user SID");
             return;
         };
@@ -2892,7 +3234,8 @@ mod win_runtime {
             return;
         };
         let wake_ev = WAKE_EVENT_HANDLE.load(Ordering::Acquire) as Handle;
-        if wake_ev.is_null() {
+        let stop_ev = STOP_EVENT_HANDLE.load(Ordering::Acquire) as Handle;
+        if wake_ev.is_null() || stop_ev.is_null() {
             return;
         }
 
@@ -2906,6 +3249,7 @@ mod win_runtime {
                     bump_state_rev();
                     wake_ui();
                 }
+                sync_release_and_viz_from_state();
                 thread::sleep(Duration::from_secs(2));
                 continue;
             };
@@ -2934,6 +3278,7 @@ mod win_runtime {
                     read_ev.raw(),
                     write_ev.raw(),
                     wake_ev,
+                    stop_ev,
                     &sid,
                 );
                 continue;
@@ -2944,8 +3289,13 @@ mod win_runtime {
                 || gle == ERROR_PIPE_BUSY
                 || unsafe { WaitNamedPipeW(pipe_name_w.as_ptr(), 150) != 0 };
             if external_detected {
-                if !run_external_controller_session(&pipe_name_w, read_ev.raw(), write_ev.raw(), wake_ev)
-                {
+                if !run_external_controller_session(
+                    &pipe_name_w,
+                    read_ev.raw(),
+                    write_ev.raw(),
+                    wake_ev,
+                    stop_ev,
+                ) {
                     thread::sleep(Duration::from_millis(500));
                 }
             } else {
@@ -2957,6 +3307,7 @@ mod win_runtime {
                     bump_state_rev();
                     wake_ui();
                 }
+                sync_release_and_viz_from_state();
                 thread::sleep(Duration::from_millis(1_000));
             }
         }
@@ -2966,6 +3317,8 @@ mod win_runtime {
 
     impl Drop for BrokerExitSignal {
         fn drop(&mut self) {
+            set_viz_lease_active(false);
+            update_release_signal_from_state(true);
             let (lock, cvar) = &*BROKER_EXITED;
             let mut exited = lock.lock().unwrap_or_else(|p| p.into_inner());
             *exited = true;
@@ -2975,7 +3328,7 @@ mod win_runtime {
 
     fn watcher_thread_main() {
         let user_sid = current_user_sid();
-        let mut last_attempt: Option<(u32, Instant)> = None;
+        let mut attempts: HashMap<u32, (Instant, u32)> = HashMap::new();
         let mut poll_backoff_ms: u64 = 1_500;
         let mut last_wake_seq: u64 = 0;
 
@@ -2996,6 +3349,7 @@ mod win_runtime {
                 match ensure_hook_dll_and_config(true, buf_ms, allow_res, user_sid.as_deref()) {
                     Ok(dll_path) => {
                         let pids = find_verified_agent_pids();
+                        attempts.retain(|pid, _| pids.contains(pid));
                         found_candidate = !pids.is_empty();
                         for pid in pids {
                             if STOP_REQUESTED.load(Ordering::Acquire)
@@ -3003,27 +3357,46 @@ mod win_runtime {
                             {
                                 break;
                             }
-                            if is_hook_dll_loaded_in_process(pid) != Some(false) {
-                                continue;
+                            match is_hook_dll_loaded_in_process(pid) {
+                                Some(true) => continue,
+                                Some(false) => {}
+                                None => {
+                                    crate::logger::warn(
+                                        "am_exclusive",
+                                        &format!(
+                                            "Module snapshot unavailable for AMPLibraryAgent pid={pid}; proceeding with direct injection attempt"
+                                        ),
+                                    );
+                                }
                             }
-                            if let Some((prev_pid, at)) = last_attempt {
-                                if prev_pid == pid && at.elapsed() < Duration::from_secs(3) {
+                            if let Some(&(at, tries)) = attempts.get(&pid) {
+                                let cooldown_secs = (3u64 << tries.saturating_sub(1).min(3)).min(20);
+                                if at.elapsed() < Duration::from_secs(cooldown_secs) {
                                     continue;
                                 }
                             }
-                            last_attempt = Some((pid, Instant::now()));
+                            let next_tries = attempts
+                                .get(&pid)
+                                .map_or(1, |&(_, t)| t.saturating_add(1));
+                            attempts.insert(pid, (Instant::now(), next_tries));
                             match inject_hook_dll(pid, &dll_path) {
                                 Ok(()) => {
                                     crate::logger::info(
                                         "am_exclusive",
-                                        &format!("Injected am_exclusive_hook.dll into AMPLibraryAgent pid={pid}"),
+                                        &format!(
+                                            "Injected {} into AMPLibraryAgent pid={pid}",
+                                            dll_path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("am_exclusive_hook.dll")
+                                        ),
                                     );
                                 }
                                 Err((err_code, hr)) => {
                                     crate::logger::warn(
                                         "am_exclusive",
                                         &format!(
-                                            "Failed to inject am_exclusive_hook.dll into pid={pid}: err={err_code} hr=0x{:08X}",
+                                            "Failed to inject hook DLL into pid={pid}: err={err_code} hr=0x{:08X}",
                                             hr as u32
                                         ),
                                     );
@@ -3055,10 +3428,11 @@ mod win_runtime {
                             bump_state_rev();
                             wake_ui();
                         }
+                        sync_release_and_viz_from_state();
                     }
                 }
             } else {
-                last_attempt = None;
+                attempts.clear();
                 poll_backoff_ms = 1_500;
             }
 
@@ -3098,6 +3472,10 @@ mod win_runtime {
         cvar.notify_all();
     }
 
+    pub(super) fn signal_watcher_only() {
+        notify_watcher();
+    }
+
     pub(super) fn signal_runtime_wake() {
         let h = WAKE_EVENT_HANDLE.load(Ordering::Acquire) as Handle;
         if !h.is_null() {
@@ -3127,7 +3505,16 @@ mod win_runtime {
             crate::logger::error("am_exclusive", "Failed to create broker wake event");
             return;
         }
+        let stop_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if stop_ev.is_null() {
+            unsafe {
+                let _ = CloseHandle(wake_ev);
+            }
+            crate::logger::error("am_exclusive", "Failed to create broker stop event");
+            return;
+        }
         WAKE_EVENT_HANDLE.store(wake_ev as usize, Ordering::Release);
+        STOP_EVENT_HANDLE.store(stop_ev as usize, Ordering::Release);
         WORKER_STARTED.store(true, Ordering::Release);
 
         if let Err(err) = thread::Builder::new()
@@ -3141,8 +3528,10 @@ mod win_runtime {
             WORKER_STARTED.store(false, Ordering::Release);
             unsafe {
                 let _ = CloseHandle(wake_ev);
+                let _ = CloseHandle(stop_ev);
             }
             WAKE_EVENT_HANDLE.store(0, Ordering::Release);
+            STOP_EVENT_HANDLE.store(0, Ordering::Release);
             return;
         }
 
@@ -3159,6 +3548,12 @@ mod win_runtime {
 
     pub(super) fn shutdown_runtime() {
         STOP_REQUESTED.store(true, Ordering::Release);
+        let stop_h = STOP_EVENT_HANDLE.load(Ordering::Acquire) as Handle;
+        if !stop_h.is_null() {
+            unsafe {
+                let _ = SetEvent(stop_h);
+            }
+        }
         signal_runtime_wake();
 
         let (lock, cvar) = &*BROKER_EXITED;
@@ -3177,6 +3572,8 @@ mod win_runtime {
                 break;
             }
         }
+        set_viz_lease_active(false);
+        update_release_signal_from_state(true);
     }
 }
 
@@ -3191,6 +3588,8 @@ mod win_runtime {
     pub(super) fn post_wake_message(_hwnd: usize) {}
 
     pub(super) fn ensure_runtime_started() {}
+
+    pub(super) fn signal_watcher_only() {}
 
     pub(super) fn signal_runtime_wake() {}
 
@@ -3592,5 +3991,89 @@ mod tests {
         shutdown();
         assert!(!WORKER_STARTED.load(Ordering::Acquire));
         assert_eq!(status_snapshot().phase, ExclusiveRuntimePhase::Off);
+    }
+
+    #[test]
+    fn recoverable_attempt_failed_schedules_bounded_rearm_and_track_change_rearms_immediately() {
+        let mut sm = ExclusiveStateMachine::new();
+        let tok1 = WireGuid { data1: 11, data2: 1, data3: 1, data4: [1; 8] };
+        let tok2 = WireGuid { data1: 22, data2: 2, data3: 2, data4: [2; 8] };
+        let tok3 = WireGuid { data1: 33, data2: 3, data3: 3, data4: [3; 8] };
+        let tok4 = WireGuid { data1: 44, data2: 4, data3: 4, data4: [4; 8] };
+        let t0 = Instant::now();
+
+        sm.apply_config(true, 20, false, tok1, false);
+        sm.on_agent_connected(9001, tok1);
+        let _ = sm.build_broker_status_message(100);
+
+        // Recoverable error (`DEVICE_IN_USE`) schedules a re-arm after 800ms.
+        let mut fail = WireIpcMessage::new(WIRE_MSG_ATTEMPT_FAILED, WIRE_ROLE_AGENT, 9001, tok1);
+        fail.state = WIRE_STATE_FAILED_OFF;
+        fail.error = WIRE_ERR_DEVICE_IN_USE;
+        fail.hresult = 0x8889_000Au32 as i32;
+        assert!(sm.on_agent_message_at(&fail, t0));
+        assert_eq!(sm.snapshot().phase, ExclusiveRuntimePhase::FailedOff);
+        assert!(sm.rearm_at.is_some());
+        assert!(!sm.trigger_rearm_if_due(t0 + Duration::from_millis(200), tok2));
+        assert!(sm.trigger_rearm_if_due(t0 + Duration::from_millis(900), tok2));
+        assert_eq!(sm.snapshot().phase, ExclusiveRuntimePhase::WaitingForStream);
+        assert!(sm.config_dirty_for_agent);
+        let rearm_msg = sm.build_broker_status_message(100);
+        let rearm_tok = rearm_msg.request_id;
+        assert_eq!(rearm_tok, tok2);
+
+        // Format error (`BIT_PERFECT_FORMAT_UNAVAILABLE`) does NOT spin-retry on same track,
+        // but switching to the next track (`Skip`) or enabling `allow_resampling` re-arms immediately.
+        let mut fmt_fail = WireIpcMessage::new(WIRE_MSG_ATTEMPT_FAILED, WIRE_ROLE_AGENT, 9001, tok2);
+        fmt_fail.state = WIRE_STATE_FAILED_OFF;
+        fmt_fail.error = WIRE_ERR_BIT_PERFECT_FORMAT_UNAVAILABLE;
+        assert!(sm.on_agent_message_at(&fmt_fail, t0 + Duration::from_secs(1)));
+        assert!(sm.rearm_at.is_none(), "format mismatch must not spin-retry same track");
+
+        sm.enqueue_transport(ExclusiveTransportEvent::Skip, tok3);
+        assert!(sm.config_dirty_for_agent, "track skip must re-arm Agent");
+        assert_eq!(sm.snapshot().phase, ExclusiveRuntimePhase::WaitingForStream);
+        assert_eq!(sm.snapshot().last_error_code, WIRE_ERR_NONE);
+        let skip_msg = sm.build_broker_status_message(100);
+        let skip_tok = skip_msg.request_id;
+        assert_eq!(skip_tok, tok3);
+
+        // Non-recoverable policy error (`EXCLUSIVE_NOT_ALLOWED`) must never auto-rearm.
+        let mut policy_fail = WireIpcMessage::new(WIRE_MSG_ATTEMPT_FAILED, WIRE_ROLE_AGENT, 9001, tok3);
+        policy_fail.state = WIRE_STATE_FAILED_OFF;
+        policy_fail.error = WIRE_ERR_EXCLUSIVE_NOT_ALLOWED;
+        assert!(sm.on_agent_message_at(&policy_fail, t0 + Duration::from_secs(2)));
+        assert!(sm.rearm_at.is_none());
+        sm.enqueue_transport(ExclusiveTransportEvent::Skip, tok4);
+        assert!(!sm.config_dirty_for_agent, "policy error must not auto-rearm on skip");
+    }
+
+    #[test]
+    fn pipe_sddl_and_hashed_hook_dll_naming_are_valid() {
+        let sddl = pipe_sddl_for_user_sid("S-1-5-21-100-200-300-1001");
+        assert!(sddl.contains("(A;;GRGW;;;AC)"));
+        assert!(sddl.contains("S:(ML;;NW;;;ME)"));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                win_runtime::PipeSecurity::for_current_user_sid("S-1-5-21-100-200-300-1001")
+                    .is_some(),
+                "Windows ConvertStringSecurityDescriptorToSecurityDescriptorW must accept SDDL"
+            );
+            let hashed = hashed_hook_dll_filename(b"dummy-dll-payload");
+            assert!(hashed.starts_with("am_exclusive_hook_") && hashed.ends_with(".dll"));
+            let wide: Vec<u16> = hashed.encode_utf16().chain(std::iter::once(0)).collect();
+            assert!(win_runtime::is_hook_dll_module_name(&wide));
+            let legacy: Vec<u16> = "AM_EXCLUSIVE_HOOK.DLL"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            assert!(win_runtime::is_hook_dll_module_name(&legacy));
+            let other: Vec<u16> = "kernel32.dll"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            assert!(!win_runtime::is_hook_dll_module_name(&other));
+        }
     }
 }

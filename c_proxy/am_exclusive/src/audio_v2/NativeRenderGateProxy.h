@@ -2,6 +2,7 @@
 
 #include <audioclient.h>
 #include <audiopolicy.h>
+#include <mmdeviceapi.h>
 
 #include <algorithm>
 #include <array>
@@ -57,9 +58,13 @@ struct NativeAudioCallbacks final {
                       HRESULT result) noexcept{};
     std::uint32_t (*pumpPeriodMs)(void* context) noexcept{};
     const WasapiClockFeed* (*clockFeed)(void* context) noexcept{};
+    void (*onDestroy)(void* context, void* client) noexcept{};
 };
 
 class NativeRenderGateProxy;
+class SwitchableAudioClockProxy;
+class SwitchableStreamVolumeProxy;
+class SwitchableSimpleAudioVolumeProxy;
 
 // The client proxy can outlive its IAudioClient inner object during the
 // endpoint handoff. Keep all render-service proxies in a shared registry so
@@ -71,6 +76,7 @@ public:
     void Remove(NativeRenderGateProxy* proxy) noexcept;
     void DetachAll() noexcept;
     void EnableShadowAll() noexcept;
+    void ReattachAll(IAudioRenderClient* newInner) noexcept;
 
 private:
     std::mutex mutex_;
@@ -210,6 +216,7 @@ public:
 
     void DetachInner() noexcept;
     void EnableShadowMode() noexcept;
+    void ReattachInner(IAudioRenderClient* newInner) noexcept;
 
 private:
     ~NativeRenderGateProxy() {
@@ -239,9 +246,11 @@ private:
 
 class NativeAudioClientProxy final : public IAudioClient3 {
 public:
-    NativeAudioClientProxy(IAudioClient* inner, NativeAudioCallbacks callbacks,
-                           std::wstring endpoint)
-        : inner_(inner), callbacks_(callbacks), endpoint_(std::move(endpoint)) {
+    NativeAudioClientProxy(IAudioClient* inner, IMMDevice* device,
+                           NativeAudioCallbacks callbacks, std::wstring endpoint)
+        : inner_(inner), device_(device), callbacks_(callbacks),
+          endpoint_(std::move(endpoint)) {
+        if (device_) device_->AddRef();
         if (inner_) {
             IAudioClient2* client2{};
             supports2_ = SUCCEEDED(inner_->QueryInterface(
@@ -304,12 +313,21 @@ public:
     // service is switched to a bounded no-endpoint pump surface.
     HRESULT PrepareForExclusiveHandoff() noexcept;
     void FinalizeExclusiveHandoff() noexcept;
+    // Re-activates a real Windows shared-mode IAudioClient and re-attaches
+    // child service proxies so audio resumes audibly after a failed exclusive
+    // open/start or when exclusive mode is disabled mid-track.
+    HRESULT RestoreNativeSharedMode() noexcept;
 
 private:
     ~NativeAudioClientProxy();
     void Trace(const wchar_t* method, HRESULT result) noexcept;
     void TraceService(REFIID iid, HRESULT result) noexcept;
     IAudioClient2* Inner2() const noexcept;
+    IAudioClient3* Inner3() const noexcept;
+    void SaveSharedInitParamsLocked(bool isClient3, DWORD flags, REFERENCE_TIME duration,
+                                    REFERENCE_TIME periodicity, UINT32 periodFrames,
+                                    const WAVEFORMATEX* format,
+                                    LPCGUID sessionGuid) noexcept;
     static DWORD WINAPI PumpThreadThunk(void* context) noexcept;
     HRESULT StartPumpThread() noexcept;
     void StopPumpThread() noexcept;
@@ -317,12 +335,23 @@ private:
     mutable std::mutex innerMutex_;
     std::mutex controlMutex_;
     IAudioClient* inner_{};
+    IMMDevice* device_{};
     NativeAudioCallbacks callbacks_{};
     std::wstring endpoint_;
     std::shared_ptr<NativeRenderGateState> renderState_ =
         std::make_shared<NativeRenderGateState>();
     bool supports2_{};
     bool supports3_{};
+    bool clientStarted_{};
+    bool savedInitValid_{};
+    bool savedIsClient3_{};
+    DWORD savedFlags_{};
+    REFERENCE_TIME savedDuration_{};
+    REFERENCE_TIME savedPeriodicity_{};
+    UINT32 savedPeriodFrames_{};
+    bool savedHasSessionGuid_{};
+    GUID savedSessionGuid_{};
+    std::vector<BYTE> savedFormatBytes_;
     std::atomic<UINT32> blockAlign_{};
     UINT32 pumpSampleRate_{};
     UINT32 pumpQuantumFrames_{};
@@ -331,8 +360,9 @@ private:
     bool pumpStarted_{};
     bool pumpEventDriven_{};
     std::shared_ptr<SoftwareRenderBuffer> softwareBuffer_;
-    IAudioClock* pumpClock_{};
-    IAudioStreamVolume* pumpVolume_{};
+    SwitchableAudioClockProxy* pumpClock_{};
+    SwitchableStreamVolumeProxy* pumpVolume_{};
+    SwitchableSimpleAudioVolumeProxy* pumpSimpleVolume_{};
     IAudioSessionControl2* pumpSession_{};
     std::atomic<HANDLE> pumpEvent_{};
     HANDLE pumpStopEvent_{};

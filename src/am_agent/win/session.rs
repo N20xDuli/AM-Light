@@ -132,6 +132,7 @@ impl AgentSession {
         }
         let lib = raw_lib as *mut IAMPLibrary;
         set_active_lib_ptr(lib);
+        crate::am_exclusive::notify_agent_launched();
 
         struct ConnectLibGuard {
             lib: *mut IAMPLibrary,

@@ -1545,6 +1545,24 @@ impl SoloJocRenderer {
     }
 }
 
+struct DolbyVisualFrame {
+    objects: Vec<DolbyVisualObject>,
+    overall_level: f32,
+    sample_rate: u32,
+    owner: u64,
+}
+
+impl DolbyVisualFrame {
+    fn publish(self) {
+        publish_dolby_visual(
+            &self.objects,
+            self.overall_level,
+            self.sample_rate,
+            self.owner,
+        );
+    }
+}
+
 /// Pure-Rust reader for Apple Music Web E-AC-3 fMP4 streams. It demuxes packets
 /// with Symphonia's MP4 reader and decodes/renders complete access units to
 /// interleaved stereo binaural PCM or 7.1.4 speaker PCM from the JOC/OAMD
@@ -1578,10 +1596,19 @@ pub struct DolbyBinauralReader {
     drained: bool,
     consecutive_errors: usize,
     visual_id: u64,
+    defer_visual_publish: bool,
+    pending_visual: Option<DolbyVisualFrame>,
+    published_initial_visual: bool,
 }
 
 impl DolbyBinauralReader {
     pub fn open(source_url_or_path: &str) -> Result<Self, String> {
+        Self::open_with_mode(source_url_or_path, dolby_output_mode())
+    }
+
+    /// Opens an E-AC-3 stream using an explicit [`DolbyOutputMode`] without mutating the global
+    /// output mode atomic.
+    pub fn open_with_mode(source_url_or_path: &str, mode: DolbyOutputMode) -> Result<Self, String> {
         clear_dolby_visual();
         reset_dolby_head_orientation();
         clear_dolby_solo_objects();
@@ -1658,7 +1685,7 @@ impl DolbyBinauralReader {
         } else {
             0.0
         };
-        let render_mode = match dolby_output_mode() {
+        let render_mode = match mode {
             DolbyOutputMode::Speaker => RenderModeKind::Speaker,
             DolbyOutputMode::Binaural
             | DolbyOutputMode::Passthrough
@@ -1698,7 +1725,14 @@ impl DolbyBinauralReader {
             drained: false,
             consecutive_errors: 0,
             visual_id: NEXT_VISUAL_OWNER.fetch_add(1, Ordering::AcqRel),
+            defer_visual_publish: false,
+            pending_visual: None,
+            published_initial_visual: false,
         })
+    }
+
+    pub fn set_defer_visual_publish(&mut self, defer: bool) {
+        self.defer_visual_publish = defer;
     }
 
     pub fn with_clip(mut self, clip: AudioClip) -> Result<Self, String> {
@@ -1734,6 +1768,8 @@ impl DolbyBinauralReader {
         self.eof = false;
         self.drained = false;
         self.consecutive_errors = 0;
+        self.pending_visual = None;
+        self.published_initial_visual = false;
         publish_dolby_visual(&[], 0.0, self.src_sr, self.visual_id);
     }
 
@@ -1861,6 +1897,24 @@ impl DolbyBinauralReader {
         }
     }
 
+    fn stage_or_publish_visual(&mut self) {
+        if !self.defer_visual_publish {
+            self.publish_visual();
+            return;
+        }
+        let objects: Vec<DolbyVisualObject> = self.objects.values().cloned().collect();
+        if !self.published_initial_visual && !objects.is_empty() {
+            publish_dolby_visual(&objects, self.overall_level, self.src_sr, self.visual_id);
+            self.published_initial_visual = true;
+        }
+        self.pending_visual = Some(DolbyVisualFrame {
+            objects,
+            overall_level: self.overall_level,
+            sample_rate: self.src_sr,
+            owner: self.visual_id,
+        });
+    }
+
     fn publish_visual(&self) {
         let objects: Vec<DolbyVisualObject> = self.objects.values().cloned().collect();
         publish_dolby_visual(
@@ -1924,7 +1978,7 @@ impl DolbyBinauralReader {
         self.apply_solo_visual_updates(&visual_updates);
         self.apply_object_levels(&level_updates);
         let produced = self.append_render_outputs(0, outputs)?;
-        self.publish_visual();
+        self.stage_or_publish_visual();
         Ok(produced)
     }
 
@@ -2040,7 +2094,7 @@ impl DolbyBinauralReader {
         let (outputs, level_updates) = self.renderer.finish()?;
         self.apply_object_levels(&level_updates);
         self.append_render_outputs(0, outputs)?;
-        self.publish_visual();
+        self.stage_or_publish_visual();
         Ok(())
     }
 
@@ -2130,6 +2184,12 @@ impl BuiltinAudioReader for DolbyBinauralReader {
             src_ch: out_ch,
             sample_start_sec: self.ready_start_sec,
         })
+    }
+
+    fn take_visual_hook(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.pending_visual
+            .take()
+            .map(|frame| Box::new(move || frame.publish()) as Box<dyn FnOnce() + Send>)
     }
 
     fn channel_positions(&self) -> &[u32] {

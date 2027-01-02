@@ -815,7 +815,7 @@ pub async fn resolve_track_stream(
             url: full_url,
             referer: String::new(),
             cookie: None,
-            file_ext: if ext.is_empty() { "mp3".to_string() } else { ext },
+            file_ext: ext,
             quality_label,
             nominal_bitrate_kbps: cached_rec.as_ref().map(|r| r.bitrate_kbps).unwrap_or(0),
             is_trial: false,
@@ -853,7 +853,7 @@ pub async fn resolve_track_stream(
             .as_ref()
             .map(|r| r.file_ext.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "mp3".to_string());
+            .unwrap_or_default();
         let codec = cached_rec
             .as_ref()
             .map(|r| r.codec.clone())

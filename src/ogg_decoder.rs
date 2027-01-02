@@ -705,9 +705,338 @@ impl MediaSource for LoopbackHttpRangeMediaSource {
 pub trait BuiltinAudioReader: Send {
     fn seek_to(&mut self, target_sec: f64) -> Result<(), String>;
     fn read_interleaved_f32(&mut self, out: &mut Vec<f32>) -> Result<OggReadChunk, String>;
+    /// Non-blocking read used during opportunistic refill on real-time WASAPI exclusive loops.
+    /// Asynchronous buffered readers return `None` when no decoded chunk is ready yet so the
+    /// hardware render thread never stalls waiting on heavy DSP (e.g. OpenJOC Dolby HRTF) or I/O.
+    fn try_read_interleaved_f32(
+        &mut self,
+        out: &mut Vec<f32>,
+    ) -> Option<Result<OggReadChunk, String>> {
+        Some(self.read_interleaved_f32(out))
+    }
+    /// Takes an optional visual-state publication callback produced alongside the most recently
+    /// returned audio chunk (used to synchronize Dolby Atmos object telemetry with actual playback
+    /// rather than background pre-decode bursts).
+    fn take_visual_hook(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
     /// Wave speaker mask of each output channel (empty when unknown).
     fn channel_positions(&self) -> &[u32];
     fn file_duration_sec(&self) -> f64;
+}
+
+enum BufferedChunk {
+    Data {
+        samples: Vec<f32>,
+        frames: usize,
+        src_sr: u32,
+        src_ch: usize,
+        sample_start_sec: f64,
+        visual_hook: Option<Box<dyn FnOnce() + Send>>,
+    },
+    FormatChanged {
+        src_sr: u32,
+        src_ch: usize,
+    },
+}
+
+struct BufferedDecState {
+    chunks: std::collections::VecDeque<BufferedChunk>,
+    queued_frames: usize,
+    max_frames: usize,
+    eof: bool,
+    error: Option<String>,
+    quit: bool,
+    epoch: u64,
+    seek_req: Option<(u64, f64)>,
+    seek_done: Option<(u64, Result<(), String>)>,
+}
+
+/// Asynchronous producer-consumer wrapper around any [`BuiltinAudioReader`].
+///
+/// Decouples heavy CPU decoding (OpenJOC E-AC-3/JOC + KU100 SOFA HRTF convolution) and
+/// growing-file / Range-proxy I/O onto a dedicated background thread so a 20 ms WASAPI
+/// Exclusive `"Pro Audio"` render thread only ever pops pre-decoded PCM chunks from memory.
+pub struct BufferedBuiltinReader {
+    shared: std::sync::Arc<(std::sync::Mutex<BufferedDecState>, std::sync::Condvar)>,
+    ch_positions: Vec<u32>,
+    file_dur_sec: f64,
+    defer_visual_hook: bool,
+    last_visual_hook: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl BufferedBuiltinReader {
+    pub fn spawn(
+        inner: Box<dyn BuiltinAudioReader>,
+        max_frames: usize,
+        thread_name: &str,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(inner, max_frames, thread_name, false)
+    }
+
+    pub fn spawn_deferred_visual(
+        inner: Box<dyn BuiltinAudioReader>,
+        max_frames: usize,
+        thread_name: &str,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(inner, max_frames, thread_name, true)
+    }
+
+    fn spawn_inner(
+        mut inner: Box<dyn BuiltinAudioReader>,
+        max_frames: usize,
+        thread_name: &str,
+        defer_visual_hook: bool,
+    ) -> Result<Self, String> {
+        let ch_positions = inner.channel_positions().to_vec();
+        let file_dur_sec = inner.file_duration_sec();
+        let cap = max_frames.max(4096);
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(BufferedDecState {
+                chunks: std::collections::VecDeque::new(),
+                queued_frames: 0,
+                max_frames: cap,
+                eof: false,
+                error: None,
+                quit: false,
+                epoch: 0,
+                seek_req: None,
+                seek_done: None,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                #[cfg(windows)]
+                let _prio_boost = unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                };
+                let (lock, cvar) = &*worker_shared;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if g.quit {
+                        return;
+                    }
+                    if let Some((epoch, target_sec)) = g.seek_req.take() {
+                        drop(g);
+                        let res = inner.seek_to(target_sec);
+                        g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.epoch == epoch {
+                            g.chunks.clear();
+                            g.queued_frames = 0;
+                            g.eof = false;
+                            g.error = None;
+                            g.seek_done = Some((epoch, res));
+                        }
+                        cvar.notify_all();
+                        continue;
+                    }
+                    if g.eof || g.error.is_some() || g.queued_frames >= g.max_frames {
+                        g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let epoch = g.epoch;
+                    drop(g);
+                    let mut samples = Vec::new();
+                    let read_res = inner.read_interleaved_f32(&mut samples);
+                    let visual_hook = inner.take_visual_hook();
+                    g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.quit {
+                        return;
+                    }
+                    if g.epoch != epoch || g.seek_req.is_some() {
+                        drop(visual_hook);
+                        continue;
+                    }
+                    match read_res {
+                        Ok(OggReadChunk::Data {
+                            frames,
+                            src_sr,
+                            src_ch,
+                            sample_start_sec,
+                        }) => {
+                            if frames > 0 {
+                                g.queued_frames = g.queued_frames.saturating_add(frames);
+                                g.chunks.push_back(BufferedChunk::Data {
+                                    samples,
+                                    frames,
+                                    src_sr,
+                                    src_ch,
+                                    sample_start_sec,
+                                    visual_hook,
+                                });
+                            }
+                        }
+                        Ok(OggReadChunk::FormatChanged { src_sr, src_ch }) => {
+                            g.chunks
+                                .push_back(BufferedChunk::FormatChanged { src_sr, src_ch });
+                        }
+                        Ok(OggReadChunk::EndOfStream) => {
+                            g.eof = true;
+                        }
+                        Err(e) => {
+                            g.error = Some(e);
+                        }
+                    }
+                    cvar.notify_all();
+                }
+            })
+            .map_err(|e| format!("无法启动后台音频解码线程 ({thread_name}): {e}"))?;
+
+        Ok(Self {
+            shared,
+            ch_positions,
+            file_dur_sec,
+            defer_visual_hook,
+            last_visual_hook: None,
+        })
+    }
+
+    fn pop_locked(
+        g: &mut BufferedDecState,
+        cvar: &std::sync::Condvar,
+        out: &mut Vec<f32>,
+    ) -> (
+        Option<Result<OggReadChunk, String>>,
+        Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        if let Some(chunk) = g.chunks.pop_front() {
+            match chunk {
+                BufferedChunk::Data {
+                    mut samples,
+                    frames,
+                    src_sr,
+                    src_ch,
+                    sample_start_sec,
+                    visual_hook,
+                } => {
+                    g.queued_frames = g.queued_frames.saturating_sub(frames);
+                    if g.queued_frames < g.max_frames {
+                        cvar.notify_all();
+                    }
+                    std::mem::swap(out, &mut samples);
+                    return (
+                        Some(Ok(OggReadChunk::Data {
+                            frames,
+                            src_sr,
+                            src_ch,
+                            sample_start_sec,
+                        })),
+                        visual_hook,
+                    );
+                }
+                BufferedChunk::FormatChanged { src_sr, src_ch } => {
+                    return (
+                        Some(Ok(OggReadChunk::FormatChanged { src_sr, src_ch })),
+                        None,
+                    );
+                }
+            }
+        }
+        if let Some(err) = g.error.take() {
+            return (Some(Err(err)), None);
+        }
+        if g.eof || g.quit {
+            return (Some(Ok(OggReadChunk::EndOfStream)), None);
+        }
+        (None, None)
+    }
+
+    fn deliver_visual_hook(&mut self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        if self.defer_visual_hook {
+            self.last_visual_hook = hook;
+        } else if let Some(f) = hook {
+            f();
+        }
+    }
+}
+
+impl Drop for BufferedBuiltinReader {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.quit = true;
+        cvar.notify_all();
+        drop(g);
+        crate::am_native::store_playback::bump_growing_io_epoch();
+    }
+}
+
+impl BuiltinAudioReader for BufferedBuiltinReader {
+    fn seek_to(&mut self, target_sec: f64) -> Result<(), String> {
+        self.last_visual_hook = None;
+        crate::am_native::store_playback::bump_growing_io_epoch();
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.epoch = g.epoch.saturating_add(1);
+        let epoch = g.epoch;
+        g.chunks.clear();
+        g.queued_frames = 0;
+        g.eof = false;
+        g.error = None;
+        g.seek_done = None;
+        g.seek_req = Some((epoch, target_sec));
+        cvar.notify_all();
+        loop {
+            if let Some((done_epoch, res)) = g.seek_done.take() {
+                if done_epoch == epoch {
+                    return res;
+                }
+            }
+            if g.quit {
+                return Err("音频解码线程已停止".to_string());
+            }
+            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn read_interleaved_f32(&mut self, out: &mut Vec<f32>) -> Result<OggReadChunk, String> {
+        let (res, hook) = {
+            let (lock, cvar) = &*self.shared;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let (opt, hook) = Self::pop_locked(&mut g, cvar, out);
+                if let Some(res) = opt {
+                    break (res, hook);
+                }
+                g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        self.deliver_visual_hook(hook);
+        res
+    }
+
+    fn try_read_interleaved_f32(
+        &mut self,
+        out: &mut Vec<f32>,
+    ) -> Option<Result<OggReadChunk, String>> {
+        let (opt, hook) = {
+            let (lock, cvar) = &*self.shared;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            Self::pop_locked(&mut g, cvar, out)
+        };
+        if opt.is_some() {
+            self.deliver_visual_hook(hook);
+        }
+        opt
+    }
+
+    fn take_visual_hook(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.last_visual_hook.take()
+    }
+
+    fn channel_positions(&self) -> &[u32] {
+        &self.ch_positions
+    }
+
+    fn file_duration_sec(&self) -> f64 {
+        self.file_dur_sec
+    }
 }
 
 /// Built-in pure-Rust OGG (Vorbis / Opus / FLAC-in-Ogg) reader feeding interleaved `f32` PCM
@@ -1721,5 +2050,170 @@ mod tests {
         let end = (cuts[2] * 44_100.0).round() as usize * 2;
         assert!(whole[..end].ends_with(&tail));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn buffered_builtin_reader_predecodes_nonblocking_and_discards_stale_chunks_on_seek() {
+        struct FakeSlowReader {
+            idx: usize,
+            delay_ms: u64,
+        }
+        impl BuiltinAudioReader for FakeSlowReader {
+            fn seek_to(&mut self, target_sec: f64) -> Result<(), String> {
+                self.idx = (target_sec.round() as usize) * 100;
+                Ok(())
+            }
+            fn read_interleaved_f32(&mut self, out: &mut Vec<f32>) -> Result<OggReadChunk, String> {
+                if self.delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+                }
+                if self.idx >= 1000 {
+                    return Ok(OggReadChunk::EndOfStream);
+                }
+                let tag = self.idx as f32;
+                self.idx += 1;
+                out.clear();
+                out.extend_from_slice(&[tag, tag, tag, tag]);
+                Ok(OggReadChunk::Data {
+                    frames: 2,
+                    src_sr: 48_000,
+                    src_ch: 2,
+                    sample_start_sec: f64::from(tag) * 0.01,
+                })
+            }
+            fn channel_positions(&self) -> &[u32] {
+                &[]
+            }
+            fn file_duration_sec(&self) -> f64 {
+                10.0
+            }
+        }
+
+        let mut reader = BufferedBuiltinReader::spawn(
+            Box::new(FakeSlowReader { idx: 0, delay_ms: 8 }),
+            64,
+            "am-test-buffered-dec",
+        )
+        .expect("spawn buffered reader");
+
+        // Immediately after spawn, try_read must return None without stalling if nothing ready yet,
+        // then return pre-decoded chunks once the background thread produces them.
+        let mut buf = Vec::new();
+        let _ = reader.try_read_interleaved_f32(&mut buf);
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        let first = reader
+            .try_read_interleaved_f32(&mut buf)
+            .expect("queued chunk ready")
+            .expect("chunk ok");
+        assert!(matches!(first, OggReadChunk::Data { frames: 2, .. }));
+        assert_eq!(buf[0], 0.0);
+
+        // Seek must discard all pre-buffered pre-seek chunks and deliver post-seek tag 500.
+        reader.seek_to(5.0).expect("seek ok");
+        let after = reader.read_interleaved_f32(&mut buf).expect("post-seek chunk");
+        assert!(matches!(after, OggReadChunk::Data { frames: 2, .. }));
+        assert_eq!(buf[0], 500.0);
+    }
+
+    #[test]
+    fn buffered_builtin_reader_refills_smoothly_and_syncs_visual_hooks() {
+        use std::sync::{Arc, Mutex};
+
+        struct HookReader {
+            idx: usize,
+            pending_hook_val: Option<usize>,
+        }
+        impl BuiltinAudioReader for HookReader {
+            fn seek_to(&mut self, target_sec: f64) -> Result<(), String> {
+                self.idx = target_sec.round() as usize;
+                self.pending_hook_val = None;
+                Ok(())
+            }
+            fn read_interleaved_f32(&mut self, out: &mut Vec<f32>) -> Result<OggReadChunk, String> {
+                let id = self.idx;
+                self.idx += 1;
+                self.pending_hook_val = Some(id);
+                out.clear();
+                out.resize(1536 * 2, id as f32);
+                Ok(OggReadChunk::Data {
+                    frames: 1536,
+                    src_sr: 48_000,
+                    src_ch: 2,
+                    sample_start_sec: id as f64 * 0.032,
+                })
+            }
+            fn take_visual_hook(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+                let id = self.pending_hook_val.take()?;
+                let log = Arc::clone(&LOG);
+                Some(Box::new(move || {
+                    log.lock().unwrap().push(id);
+                }))
+            }
+            fn channel_positions(&self) -> &[u32] {
+                &[]
+            }
+            fn file_duration_sec(&self) -> f64 {
+                10.0
+            }
+        }
+
+        static LOG: once_cell::sync::Lazy<Arc<Mutex<Vec<usize>>>> =
+            once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(Vec::new())));
+
+        // 1. Immediate mode: hooks fire strictly in order on pop (never during pre-decode fill).
+        LOG.lock().unwrap().clear();
+        let mut imm = BufferedBuiltinReader::spawn(
+            Box::new(HookReader {
+                idx: 0,
+                pending_hook_val: None,
+            }),
+            4096, // cap=4096 (3 chunks of 1536 = 4608 >= 4096)
+            "am-test-hook-imm",
+        )
+        .expect("spawn immediate hook reader");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            LOG.lock().unwrap().is_empty(),
+            "pre-decoding must not invoke visual hooks ahead of consumption"
+        );
+        let mut buf = Vec::new();
+        for expected in 0..5 {
+            let chunk = imm.read_interleaved_f32(&mut buf).expect("read imm");
+            assert!(matches!(chunk, OggReadChunk::Data { frames: 1536, .. }));
+            assert_eq!(buf[0], expected as f32);
+            // Smooth 1-for-1 refill: after popping a single chunk, worker immediately wakes and
+            // refills back up to `max_frames` without waiting for a 2/3 hysteresis drop.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let queued = imm.shared.0.lock().unwrap().queued_frames;
+            assert!(
+                queued >= 4096,
+                "expected smooth refill back to >=4096 after pop #{expected}, got {queued}"
+            );
+        }
+        assert_eq!(*LOG.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+
+        // 2. Deferred mode: hooks are returned via take_visual_hook() and discarded on seek_to.
+        LOG.lock().unwrap().clear();
+        let mut def = BufferedBuiltinReader::spawn_deferred_visual(
+            Box::new(HookReader {
+                idx: 10,
+                pending_hook_val: None,
+            }),
+            4096,
+            "am-test-hook-def",
+        )
+        .expect("spawn deferred hook reader");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = def.read_interleaved_f32(&mut buf).expect("read def 10");
+        assert!(LOG.lock().unwrap().is_empty());
+        let h10 = def.take_visual_hook().expect("hook for chunk 10");
+        let _ = def.read_interleaved_f32(&mut buf).expect("read def 11");
+        def.seek_to(50.0).expect("seek def");
+        assert!(def.take_visual_hook().is_none(), "seek must clear pending visual hook");
+        h10();
+        let _ = def.read_interleaved_f32(&mut buf).expect("read def 50");
+        assert_eq!(buf[0], 50.0);
+        def.take_visual_hook().expect("hook for chunk 50")();
+        assert_eq!(*LOG.lock().unwrap(), vec![10, 50]);
     }
 }

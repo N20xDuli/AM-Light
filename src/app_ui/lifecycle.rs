@@ -1332,6 +1332,13 @@ impl AppUi {
 
     /// What there is to say about the direct output, empty while it is off or simply works.
     pub fn local_bitperfect_status_summary(&self) -> (String, Color) {
+        if crate::native_player::is_dolby_exclusive_active() {
+            return (
+                crate::i18n::translate_ui_text("当前由杜比输出模式接管（仅对非杜比/双耳生效）")
+                    .into_owned(),
+                Theme::text_muted(),
+            );
+        }
         if !self.settings.local_bitperfect_enabled {
             return (String::new(), Theme::text_muted());
         }
@@ -1354,7 +1361,7 @@ impl AppUi {
     }
 
     pub fn sync_am_exclusive_config(&mut self) {
-        let is_am_native = self.is_am_exclusive_ui_eligible();
+        let is_am_native = self.effective_playing_backend() == PlaybackBackend::AppleMusicNative;
         crate::am_exclusive::sync_config(
             self.settings.am_exclusive_enabled,
             is_am_native,
@@ -1383,7 +1390,10 @@ impl AppUi {
                     } else {
                         "独占输出中".to_string()
                     }
-                } else if st.mode_detail.eq_ignore_ascii_case("compatible") {
+                } else if matches!(
+                    st.mode_detail.to_ascii_lowercase().as_str(),
+                    "compatible" | "converted" | "resampled" | "requantized" | "resampled-requantized"
+                ) {
                     format!("独占输出中 · {fmt}（已转换）")
                 } else {
                     format!("独占输出中 · {fmt}")

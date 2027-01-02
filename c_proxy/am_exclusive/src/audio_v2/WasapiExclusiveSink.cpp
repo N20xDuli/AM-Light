@@ -152,64 +152,124 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
         if (SUCCEEDED(client_->GetMixFormat(&mix)) && mix) deviceRateHint = mix->nSamplesPerSec;
         if (mix) CoTaskMemFree(mix);
     }
+    REFERENCE_TIME defaultPeriod{};
+    REFERENCE_TIME minPeriod{};
+    (void)client_->GetDevicePeriod(&defaultPeriod, &minPeriod);
     const auto candidates = SelectEndpointFormats(sourceFormat,
         config_.formatCandidateCount == 0 ? &sourceFormat : config_.formatCandidates.data(),
         candidateCount, config_.allowResampling, deviceRateHint, config_.fixedOutputDepth);
     // periodFrames belongs to the source format. Preserve its duration across
-    // output rates; alignment retries below use the negotiated endpoint rate.
-    const auto requested = config_.periodFrames
+    // output rates, clamped to the endpoint's minimum period so aggressive
+    // low-buffer settings never trigger AUDCLNT_E_INVALID_DEVICE_PERIOD.
+    REFERENCE_TIME requested = config_.periodFrames
         ? PeriodForFrames(config_.periodFrames, sourceFormat.sampleRate)
-        : kDefaultPeriod;
+        : (defaultPeriod > 0 ? defaultPeriod : kDefaultPeriod);
+    if (minPeriod > 0 && requested < minPeriod) requested = minPeriod;
+
+    auto isFormatOrPeriodReject = [](HRESULT hr) noexcept {
+        return hr == AUDCLNT_E_UNSUPPORTED_FORMAT ||
+            hr == E_INVALIDARG ||
+            hr == AUDCLNT_E_INVALID_DEVICE_PERIOD ||
+            hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+    };
+
+    timerDriven_ = false;
     bool initialized = false;
-    for (std::size_t candidateIndex = 0;
-         candidateIndex < candidates.count && !initialized; ++candidateIndex) {
-        config_.format = candidates.values[candidateIndex];
-        // Some stereo drivers accept only a legacy WAVEFORMATEX declaration.
-        // Probe alternative declarations only in compatibility mode, retaining
-        // the exact same PCM contract and exclusive initialization for each.
-        const auto declarations = WasapiDeclarationCount(config_.format, config_.allowResampling);
-        for (unsigned declaration = 0; declaration < declarations && !initialized; ++declaration) {
-            if (candidateIndex != 0 || declaration != 0) {
-                const HRESULT activate = ActivateClient();
-                if (FAILED(activate)) return finish(activate);
-            }
-            if (!MakeWasapiFormat(config_.format, waveFormat_, config_.allowResampling, declaration))
-                return finish(E_INVALIDARG);
-
-            REFERENCE_TIME period = requested;
-            bool unsupported = false;
-            for (std::uint32_t attempt = 0; attempt < attempts; ++attempt) {
-                HRESULT hr = client_->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE,
-                                                         &waveFormat_.Format, nullptr);
-                if (hr == S_FALSE) hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
-                if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT) {
-                    unsupported = true;
-                    break;
+    constexpr int kMaxBusyRetries = 10;
+    for (int busyTry = 0; busyTry <= kMaxBusyRetries && !initialized; ++busyTry) {
+        if (busyTry > 0) {
+            Sleep(50);
+            const HRESULT reactivate = ActivateClient();
+            if (FAILED(reactivate)) return finish(reactivate);
+        }
+        bool sawBusy = false;
+        for (std::size_t candidateIndex = 0;
+             candidateIndex < candidates.count && !initialized && !sawBusy; ++candidateIndex) {
+            config_.format = candidates.values[candidateIndex];
+            // Probe EXTENSIBLE+mask, EXTENSIBLE+mask=0, and (when packed) legacy WAVEFORMATEX.
+            const auto declarations = WasapiDeclarationCount(config_.format, config_.allowResampling);
+            for (unsigned declaration = 0;
+                 declaration < declarations && !initialized && !sawBusy; ++declaration) {
+                if (candidateIndex != 0 || declaration != 0) {
+                    const HRESULT activate = ActivateClient();
+                    if (FAILED(activate)) return finish(activate);
                 }
-                if (FAILED(hr)) return finish(hr);
+                if (!MakeWasapiFormat(config_.format, waveFormat_, config_.allowResampling, declaration))
+                    continue;
 
-                hr = client_->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
-                    period, period, &waveFormat_.Format, nullptr);
-                if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT) {
-                    unsupported = true;
-                    break;
-                }
-                if (hr != AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+                REFERENCE_TIME period = requested;
+                bool unsupported = false;
+                bool supportedByDriver = false;
+                for (std::uint32_t attempt = 0; attempt < attempts; ++attempt) {
+                    HRESULT hr = client_->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                                             &waveFormat_.Format, nullptr);
+                    if (hr == S_FALSE) hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+                    if (hr == AUDCLNT_E_DEVICE_IN_USE) {
+                        sawBusy = true;
+                        break;
+                    }
+                    if (isFormatOrPeriodReject(hr)) {
+                        unsupported = true;
+                        break;
+                    }
                     if (FAILED(hr)) return finish(hr);
-                    initialized = true;
-                    break;
-                }
+                    supportedByDriver = true;
 
-                UINT32 alignedFrames{};
-                hr = client_->GetBufferSize(&alignedFrames);
-                if (FAILED(hr) || alignedFrames == 0) return finish(FAILED(hr) ? hr : E_FAIL);
-                period = PeriodForFrames(alignedFrames, config_.format.sampleRate);
-                if (attempt + 1u >= attempts) return finish(AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED);
-                hr = ActivateClient();
-                if (FAILED(hr)) return finish(hr);
+                    hr = client_->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                        period, period, &waveFormat_.Format, nullptr);
+                    if (hr == AUDCLNT_E_DEVICE_IN_USE) {
+                        sawBusy = true;
+                        break;
+                    }
+                    if (isFormatOrPeriodReject(hr)) {
+                        unsupported = true;
+                        break;
+                    }
+                    if (hr != AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+                        if (FAILED(hr)) return finish(hr);
+                        initialized = true;
+                        timerDriven_ = false;
+                        break;
+                    }
+
+                    UINT32 alignedFrames{};
+                    hr = client_->GetBufferSize(&alignedFrames);
+                    if (FAILED(hr) || alignedFrames == 0) {
+                        unsupported = true;
+                        break;
+                    }
+                    period = PeriodForFrames(alignedFrames, config_.format.sampleRate);
+                    if (attempt + 1u >= attempts) {
+                        unsupported = true;
+                        break;
+                    }
+                    hr = ActivateClient();
+                    if (FAILED(hr)) return finish(hr);
+                }
+                // Timer-driven exclusive fallback when IsFormatSupported succeeded
+                // but the driver rejected EVENTCALLBACK/periodicity.
+                if (!initialized && !sawBusy && supportedByDriver && unsupported) {
+                    const HRESULT activate = ActivateClient();
+                    if (SUCCEEDED(activate)) {
+                        const REFERENCE_TIME timerBuf = std::max<REFERENCE_TIME>(requested, 400000);
+                        const HRESULT thr = client_->Initialize(
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            AUDCLNT_STREAMFLAGS_NOPERSIST,
+                            timerBuf, 0, &waveFormat_.Format, nullptr);
+                        if (SUCCEEDED(thr)) {
+                            initialized = true;
+                            timerDriven_ = true;
+                        } else if (thr == AUDCLNT_E_DEVICE_IN_USE) {
+                            sawBusy = true;
+                        }
+                    }
+                }
             }
-            if (unsupported) continue;
+        }
+        if (!initialized && !sawBusy) break;
+        if (!initialized && sawBusy && busyTry >= kMaxBusyRetries) {
+            return finish(AUDCLNT_E_DEVICE_IN_USE);
         }
     }
     if (!initialized) {
@@ -233,10 +293,12 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
 
     shutdownEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!shutdownEvent_) return finish(HRESULT_FROM_WIN32(GetLastError()));
-    audioEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!audioEvent_) return finish(HRESULT_FROM_WIN32(GetLastError()));
-    hr = client_->SetEventHandle(audioEvent_);
-    if (FAILED(hr)) return finish(hr);
+    if (!timerDriven_) {
+        audioEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!audioEvent_) return finish(HRESULT_FROM_WIN32(GetLastError()));
+        hr = client_->SetEventHandle(audioEvent_);
+        if (FAILED(hr)) return finish(hr);
+    }
     hr = client_->GetService(__uuidof(IAudioRenderClient),
                             reinterpret_cast<void**>(&render_));
     if (FAILED(hr)) return finish(hr);
@@ -384,16 +446,19 @@ HRESULT WasapiExclusiveSink::Start(IIntegerPcmSource& source) noexcept {
     return finish(S_OK);
 }
 
-HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
+HRESULT WasapiExclusiveSink::RenderOneBuffer(UINT32 requestedFrames) noexcept {
     if (!source_) return E_UNEXPECTED;
-    HRESULT prepared = source_->Prepare(bufferFrames_);
+    const UINT32 frames = (requestedFrames != 0 && requestedFrames <= bufferFrames_)
+        ? requestedFrames : bufferFrames_;
+    if (frames == 0) return S_OK;
+    HRESULT prepared = source_->Prepare(frames);
     if (prepared == kAudioSourceWouldBlock) {
         // Publish the waiting state before the second availability check. A
         // producer that races the first check will either be observed here or
         // see waitingForSource_ and signal sourceReadyEvent_, so no wakeup is
         // lost while healthy playback avoids producer-cadence event traffic.
         waitingForSource_.store(true, std::memory_order_release);
-        prepared = source_->Prepare(bufferFrames_);
+        prepared = source_->Prepare(frames);
         if (prepared == kAudioSourceWouldBlock) {
             sourceWaits_.fetch_add(1, std::memory_order_relaxed);
             if (client_) {
@@ -425,8 +490,8 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
         return CheckEndOfStreamDrain();
     }
     const auto limit = std::numeric_limits<std::uint64_t>::max();
-    if (clockSubmittedFrames_ > limit - bufferFrames_) return E_INVALIDARG;
-    const auto committedFrames = clockSubmittedFrames_ + bufferFrames_;
+    if (clockSubmittedFrames_ > limit - frames) return E_INVALIDARG;
+    const auto committedFrames = clockSubmittedFrames_ + frames;
     auto gap = clockGapTicks_;
     const auto previousEnd = clockTarget_.load(std::memory_order_relaxed);
     // Before the first IAudioClient::Start of this stream, the device clock
@@ -454,7 +519,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     target += gap;
 
     BYTE* data = nullptr;
-    HRESULT hr = render_->GetBuffer(bufferFrames_, &data);
+    HRESULT hr = render_->GetBuffer(frames, &data);
     if (FAILED(hr)) {
         getBufferFailures_.fetch_add(1, std::memory_order_relaxed);
         RecordError(hr);
@@ -470,14 +535,14 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     auto* canonical = directInteger32
         ? reinterpret_cast<std::int32_t*>(data) : canonicalBuffer_.data();
     if (silencePrime) {
-        std::memset(data, 0, static_cast<std::size_t>(bufferFrames_) *
+        std::memset(data, 0, static_cast<std::size_t>(frames) *
                              waveFormat_.Format.nBlockAlign);
-        written = bufferFrames_;
+        written = frames;
         flags = AUDCLNT_BUFFERFLAGS_SILENT;
     } else {
-        hr = source_->Fill(canonical, bufferFrames_, written, endOfStream);
+        hr = source_->Fill(canonical, frames, written, endOfStream);
     }
-    if (!silencePrime && SUCCEEDED(hr) && written <= bufferFrames_ && !directInteger32) {
+    if (!silencePrime && SUCCEEDED(hr) && written <= frames && !directInteger32) {
         const auto sampleCount = static_cast<std::size_t>(written) * config_.format.channels;
         if (!PackEndpointPcm32(canonical, data, sampleCount, config_.format)) {
             hr = E_INVALIDARG;
@@ -487,20 +552,20 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     // consumer. A second would-block here therefore indicates a broken source
     // contract rather than a network wait; let the normal fail-closed branch
     // retire the generation instead of fabricating a partial buffer.
-    if (FAILED(hr) || written > bufferFrames_ || written != bufferFrames_) {
-        if (SUCCEEDED(hr) && written <= bufferFrames_ && endOfStream && written < bufferFrames_) {
-            const auto remainder = static_cast<std::size_t>(bufferFrames_ - written) *
+    if (FAILED(hr) || written > frames || written != frames) {
+        if (SUCCEEDED(hr) && written <= frames && endOfStream && written < frames) {
+            const auto remainder = static_cast<std::size_t>(frames - written) *
                                    waveFormat_.Format.nBlockAlign;
             std::memset(data + static_cast<std::size_t>(written) * waveFormat_.Format.nBlockAlign,
                         0, remainder);
-            controlledSilenceFrames_.fetch_add(bufferFrames_ - written, std::memory_order_relaxed);
-            written = bufferFrames_;
+            controlledSilenceFrames_.fetch_add(frames - written, std::memory_order_relaxed);
+            written = frames;
         } else {
-            std::memset(data, 0, static_cast<std::size_t>(bufferFrames_) * waveFormat_.Format.nBlockAlign);
+            std::memset(data, 0, static_cast<std::size_t>(frames) * waveFormat_.Format.nBlockAlign);
             flags = AUDCLNT_BUFFERFLAGS_SILENT;
             underruns_.fetch_add(1, std::memory_order_relaxed);
             const HRESULT failure = FAILED(hr) ? hr : AUDCLNT_E_BUFFER_ERROR;
-            const HRESULT release = render_->ReleaseBuffer(bufferFrames_, flags);
+            const HRESULT release = render_->ReleaseBuffer(frames, flags);
             if (FAILED(release)) releaseBufferFailures_.fetch_add(1, std::memory_order_relaxed);
             RecordError(failure);
             stopRequested_.store(true, std::memory_order_release);
@@ -509,7 +574,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
         }
     }
 
-    hr = render_->ReleaseBuffer(bufferFrames_, flags);
+    hr = render_->ReleaseBuffer(frames, flags);
     if (FAILED(hr)) {
         releaseBufferFailures_.fetch_add(1, std::memory_order_relaxed);
         RecordError(hr);
@@ -517,11 +582,11 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
         state_.store(WasapiSinkState::Faulted, std::memory_order_release);
         return hr;
     }
-    submittedFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
+    submittedFrames_.fetch_add(frames, std::memory_order_relaxed);
     submittedBuffers_.fetch_add(1, std::memory_order_relaxed);
     if (silencePrime) {
-        controlledSilenceFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
-        leadingSilenceFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
+        controlledSilenceFrames_.fetch_add(frames, std::memory_order_relaxed);
+        leadingSilenceFrames_.fetch_add(frames, std::memory_order_relaxed);
         silencePrimePending_ = false;
     }
     clockSubmittedFrames_ = committedFrames;
@@ -704,12 +769,24 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
     if (mmcss) (void)AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_CRITICAL);
 
     if (SUCCEEDED(apartment) || apartment == RPC_E_CHANGED_MODE) {
-        HANDLE handles[3] = {shutdownEvent_, audioEvent_, config_.sourceReadyEvent};
-        const DWORD handleCount = config_.sourceReadyEvent ? 3u : 2u;
+        HANDLE handles[3]{};
+        DWORD handleCount = 0;
+        DWORD audioEventIndex = UINT32_MAX;
+        DWORD sourceEventIndex = UINT32_MAX;
+        handles[handleCount++] = shutdownEvent_;
+        if (!timerDriven_ && audioEvent_) {
+            audioEventIndex = handleCount;
+            handles[handleCount++] = audioEvent_;
+        }
+        if (config_.sourceReadyEvent) {
+            sourceEventIndex = handleCount;
+            handles[handleCount++] = config_.sourceReadyEvent;
+        }
         while (!stopRequested_.load(std::memory_order_acquire)) {
             const bool draining = clock_ && EndOfStreamSubmitted();
-            const DWORD waitTimeout = draining ? 20u : waitingForSource_.load(std::memory_order_acquire)
-                ? 50u
+            const DWORD waitTimeout = draining ? 20u
+                : waitingForSource_.load(std::memory_order_acquire) ? 50u
+                : timerDriven_ ? 5u
                 : (config_.sourceReadyEvent ? renderWatchdogMs_ : 20u);
             const DWORD wait = WaitForMultipleObjects(
                 handleCount, handles, FALSE, waitTimeout);
@@ -728,7 +805,7 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
             if (waitingForSource_.load(std::memory_order_acquire)) {
                 if (resumeBlocked_.load(std::memory_order_acquire)) continue;
                 const bool sourceSignal = config_.sourceReadyEvent
-                    ? wait == WAIT_OBJECT_0 + 2
+                    ? wait == WAIT_OBJECT_0 + sourceEventIndex
                     : wait == WAIT_TIMEOUT;
                 // A stopped exclusive client no longer produces audio events.
                 // Wait for the producer's P0 notification, or poll when a
@@ -736,14 +813,6 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                 if (!sourceSignal) continue;
                 if (!source_) continue;
 
-                // Restart the preserved endpoint queue before releasing a new
-                // packet. Some USB event-driven exclusive endpoints (observed on
-                // a C-Media device) lose their event/clock cycle when a packet
-                // is released into a stopped, previously run stream: IAudioClock
-                // parks and the later EOS drain target becomes unreachable.
-                // Prepare() confirms a full packet is available first, so the
-                // restarted stream is filled on the same wake and the source
-                // stream is preserved exactly as before.
                 const HRESULT ready = source_->Prepare(bufferFrames_);
                 if (ready == kAudioSourceWouldBlock) continue;
                 if (FAILED(ready)) {
@@ -752,10 +821,6 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                 }
                 if (ready == S_FALSE &&
                     submittedFrames_.load(std::memory_order_acquire) == 0) {
-                    // EOF sealed with nothing ever submitted: there is no
-                    // device tail to drain, so starting the endpoint would
-                    // only add a failure surface to a stream that is already
-                    // complete. RenderOneBuffer records the clean empty EOF.
                     const HRESULT sealed = RenderOneBuffer();
                     if (FAILED(sealed)) {
                         threadFailure = sealed;
@@ -763,10 +828,6 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                     }
                     continue;
                 }
-                // Start-before-fill is restart recovery for a stopped,
-                // PREVIOUSLY RUN stream (the parked event/clock cycle above).
-                // A client that has never started this stream keeps the
-                // documented first-start order: prime, then Start.
                 const bool firstStart =
                     clockStartGeneration_.load(std::memory_order_acquire) == 0;
                 if (!firstStart) {
@@ -784,9 +845,6 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                     threadFailure = fill;
                     break;
                 }
-                // The fill may have observed a racing empty seal and completed
-                // the stream with nothing submitted; only start an endpoint
-                // that actually holds frames.
                 if (firstStart &&
                     submittedFrames_.load(std::memory_order_acquire) != 0) {
                     const HRESULT first = client_ ? client_->Start() : E_UNEXPECTED;
@@ -799,16 +857,28 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                 if (stopRequested_.load(std::memory_order_acquire)) break;
                 continue;
             }
-            // A producer notification may race with a normal audio-event
-            // wake while the sink is already running. It is only meaningful
-            // in the waiting state; consume and ignore it here.
-            if (config_.sourceReadyEvent && wait == WAIT_OBJECT_0 + 2) continue;
+            if (config_.sourceReadyEvent && wait == WAIT_OBJECT_0 + sourceEventIndex) continue;
+            if (timerDriven_) {
+                UINT32 padding{};
+                const HRESULT padHr = client_ ? client_->GetCurrentPadding(&padding) : E_UNEXPECTED;
+                if (FAILED(padHr)) {
+                    threadFailure = padHr;
+                    break;
+                }
+                const UINT32 avail = bufferFrames_ > padding ? bufferFrames_ - padding : 0u;
+                const UINT32 minChunk = std::max<UINT32>(1u, bufferFrames_ / 4u);
+                if (avail >= minChunk) {
+                    const HRESULT render = RenderOneBuffer(avail);
+                    if (render == kAudioSourceWouldBlock) continue;
+                    if (FAILED(render)) {
+                        threadFailure = render;
+                        break;
+                    }
+                }
+                continue;
+            }
             if (wait == WAIT_TIMEOUT) {
                 if (config_.sourceReadyEvent && client_) {
-                    // Watchdog: no audio event for several device periods while
-                    // Running. Ask the client whether the endpoint still exists;
-                    // an invalidated device answers with a failure HRESULT, which
-                    // faults this generation instead of freezing it silently.
                     UINT32 padding{};
                     const HRESULT probe = client_->GetCurrentPadding(&padding);
                     if (FAILED(probe)) {
@@ -818,7 +888,7 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                 }
                 continue;
             }
-            if (wait != WAIT_OBJECT_0 + 1) {
+            if (wait != WAIT_OBJECT_0 + audioEventIndex) {
                 threadFailure = wait == WAIT_FAILED
                     ? HRESULT_FROM_WIN32(GetLastError()) : E_UNEXPECTED;
                 break;
@@ -947,6 +1017,7 @@ void WasapiExclusiveSink::ReleaseInterfaces() noexcept {
     drainWaitStartedTick_ = 0;
     drainPositionValid_ = false;
     pausedWithBuffer_ = false;
+    timerDriven_ = false;
     Release(render_);
     Release(client_);
     if (shutdownEvent_) {

@@ -134,3 +134,24 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# Enable SIMD auto-vectorization and loop unrolling for real-time Dolby Atmos DSP
+# (E-AC-3 / JOC QMF / KU100 SOFA HRIR convolution / FFT) without bloating the main binary.
+[profile.release.package.openjoc-eac3]
+opt-level = 3
+[profile.release.package.openjoc-joc]
+opt-level = 3
+[profile.release.package.openjoc-qmf]
+opt-level = 3
+[profile.release.package.openjoc-render]
+opt-level = 3
+[profile.release.package.openjoc-scene]
+opt-level = 3
+[profile.release.package.openjoc-oamd]
+opt-level = 3
+[profile.release.package.openjoc-sofa]
+opt-level = 3
+[profile.release.package.openjoc-emdf]
+opt-level = 3
+[profile.release.package.rustfft]
+opt-level = 3
