@@ -312,52 +312,56 @@ impl AppUi {
             return;
         }
         let has_track = !self.smtc.title.trim().is_empty();
-        let parsed_artists =
-            backends::split_artist_names(&self.smtc.artist, Some(&self.smtc.title));
-        let more_artist_submenu_items = if parsed_artists.len() >= 2 {
-            parsed_artists.clone()
-        } else {
+        let has_album = !self.smtc.album.trim().is_empty();
+        let parsed_artists = if self.smtc.artist.trim().is_empty() {
             Vec::new()
+        } else {
+            backends::split_artist_names(&self.smtc.artist, Some(&self.smtc.title))
         };
-        if more_artist_submenu_items.len() < 2 && !self.more_popover_submenu_devices {
-            self.more_popover_artist_submenu_open = false;
-        }
+        let np_tr = AgentTrackInput {
+            id: self.smtc.adam_id.clone().unwrap_or_default(),
+            catalog_id: self.smtc.adam_id.clone(),
+            kind: None,
+            name: self.smtc.title.clone(),
+            artist_name: self.smtc.artist.clone(),
+            album_name: self.smtc.album.clone(),
+            duration_sec: self.smtc.duration_sec,
+            artwork_url: self.smtc.artwork_url.clone(),
+            audio_traits: Vec::new(),
+        };
+        let np_add_to_lib_aid = self.smtc.adam_id.clone().filter(|aid| {
+            !aid.is_empty()
+                && !self.can_remove_song_from_library(aid)
+                && self.settings.playback_backend.is_apple_music()
+                && !Self::is_foreign_am_track_id(aid)
+        });
+        let can_goto = has_track || has_album || !parsed_artists.is_empty();
+        let can_like_now = self.can_like_current_netease_or_am_track();
+        let can_add_to = has_track
+            && (can_like_now || np_add_to_lib_aid.is_some() || !np_tr.id.trim().is_empty());
+
         self.more_popover_artist_row_rect = RectF::default();
         self.more_popover_devices_row_rect = RectF::default();
-        let has_album = !self.smtc.album.trim().is_empty();
+        self.more_popover_sleep_row_rect = RectF::default();
+        self.more_popover_add_to_row_rect = RectF::default();
+
         let mut content_w = 224.0f32;
-        let mut extra_items: Vec<(SfIcon, String, UiAction, bool)> = Vec::with_capacity(3);
-        if parsed_artists.len() == 1 {
-            let a = parsed_artists[0].clone();
-            let lbl = format!("前往艺人 · {a}");
-            content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 74.0);
+        let mut extra_items: Vec<(SfIcon, String, UiAction, Option<MorePopoverSubmenu>)> =
+            Vec::with_capacity(4);
+        if can_goto {
             extra_items.push((
-                SfIcon::Mic,
-                lbl,
-                UiAction::GoToArtistExact(a),
-                false,
-            ));
-        } else if parsed_artists.len() >= 2 {
-            let lbl = format!("前往艺人 ({} 位)", parsed_artists.len());
-            content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 88.0);
-            extra_items.push((
-                SfIcon::Mic,
-                lbl,
-                UiAction::ToggleMorePopoverArtistSubmenu,
-                true,
+                SfIcon::Share,
+                "前往".to_string(),
+                UiAction::ToggleMorePopoverGotoSubmenu,
+                Some(MorePopoverSubmenu::GoTo),
             ));
         }
-        if has_album {
-            let lbl = format!("前往专辑 · {}", self.smtc.album);
-            content_w = content_w.max(r.measure_single_line_text_width(&lbl, 13.0, 600).ceil() + 74.0);
+        if can_add_to {
             extra_items.push((
-                SfIcon::Albums,
-                lbl,
-                UiAction::GoToAlbumByName {
-                    album_name: self.smtc.album.clone(),
-                    artist_name: self.smtc.artist.clone(),
-                },
-                false,
+                SfIcon::PlaylistNote,
+                "添加到".to_string(),
+                UiAction::ToggleMorePopoverAddToSubmenu,
+                Some(MorePopoverSubmenu::AddTo),
             ));
         }
         if has_track {
@@ -370,36 +374,16 @@ impl AppUi {
                             id: aid,
                             title: self.smtc.title.clone(),
                         },
-                        false,
-                    ));
-                } else if self.settings.playback_backend.is_apple_music()
-                    && !Self::is_foreign_am_track_id(&aid)
-                {
-                    extra_items.push((
-                        SfIcon::Plus,
-                        "添加到资料库".to_string(),
-                        UiAction::AddSongToLibrary(aid),
-                        false,
+                        None,
                     ));
                 }
             }
-            let np_tr = AgentTrackInput {
-                id: self.smtc.adam_id.clone().unwrap_or_default(),
-                catalog_id: self.smtc.adam_id.clone(),
-                kind: None,
-                name: self.smtc.title.clone(),
-                artist_name: self.smtc.artist.clone(),
-                album_name: self.smtc.album.clone(),
-                duration_sec: self.smtc.duration_sec,
-                artwork_url: self.smtc.artwork_url.clone(),
-                audio_traits: Vec::new(),
-            };
             if self.is_track_downloadable(&np_tr) {
                 extra_items.push((
                     SfIcon::DownloadCircle,
                     "下载歌曲".to_string(),
-                    UiAction::DownloadTrack(np_tr),
-                    false,
+                    UiAction::DownloadTrack(np_tr.clone()),
+                    None,
                 ));
             }
         }
@@ -467,7 +451,9 @@ impl AppUi {
             0.0
         };
         let desktop_lyrics_sec_h = if dl_show_unlock { 36.0 + dl_sub_h } else { 44.0 };
-        let sleep_sec_h = 102.0;
+        let sleep_active = self.sleep_timer.is_active();
+        let sleep_row_h = if sleep_active { 46.0 } else { 38.0 };
+        let sleep_sec_h = sleep_row_h + 10.0;
         let extra_row_h = 38.0;
         let extra_sec_h = if extra_rows > 0 {
             (extra_rows as f32) * extra_row_h + 10.0
@@ -498,29 +484,23 @@ impl AppUi {
         let min_x = area.x + 24.0;
         let max_x = (area.right() - pop_w - 24.0).max(min_x);
         let mut pop_x = (anchor_hint.center_x() - pop_w * 0.5).clamp(min_x, max_x);
-        // Keep the cascading submenu on the right, matching its chevron, by moving the
+        // Keep cascading submenus on the right, matching their chevron, by moving the
         // main popover left until the submenu fits.
-        let artist_sub_w = if more_artist_submenu_items.len() >= 2 {
-            let mut w = 196.0f32;
-            for name in &more_artist_submenu_items {
-                let tw = r.measure_single_line_text_width(name, 13.0, 500).ceil();
-                w = w.max(16.0 + 36.0 + tw + 16.0);
-            }
-            (w + 8.0).clamp(168.0, 280.0)
-        } else {
-            0.0
-        };
-        let device_sub_w = if devices_h > 0.0 {
+        let mut sub_w_est = 212.0f32;
+        if devices_h > 0.0 {
             let mut w = 196.0f32;
             for name in std::iter::once("跟随系统默认").chain(self.devices.iter().map(|d| d.name.as_str())) {
                 let tw = r.measure_single_line_text_width(name, 13.0, 500).ceil();
                 w = w.max(16.0 + 36.0 + 20.0 + tw + 16.0);
             }
-            (w + 8.0).clamp(168.0, 280.0)
-        } else {
-            0.0
-        };
-        let sub_w_est = artist_sub_w.max(device_sub_w);
+            sub_w_est = sub_w_est.max((w + 8.0).clamp(168.0, 280.0));
+        }
+        if can_goto {
+            for name in &parsed_artists {
+                let tw = r.measure_single_line_text_width(name, 13.0, 500).ceil();
+                sub_w_est = sub_w_est.max((16.0 + 36.0 + tw + 24.0).clamp(168.0, 280.0));
+            }
+        }
         if sub_w_est > 0.0 {
             let right_limit = r.logical_width() - 12.0 - 4.0 - sub_w_est;
             pop_x = pop_x.min((right_limit - pop_w).max(min_x));
@@ -668,134 +648,109 @@ impl AppUi {
         }
         iy += 10.0 + devices_h;
 
-        // 5 (top): Sleep Timer (`定时关闭`)
+        // 5 (top): Sleep Timer (`定时关闭` folded into cascading submenu)
         r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
-        let sleep_accent = Theme::accent();
-        r.draw_icon(
-            SfIcon::Clock,
-            RectF::new(pop.x + 26.0, iy + 4.0, 16.0, 16.0),
-            Theme::text_primary().with_alpha(0.86),
-        );
-        r.draw_text(
-            "定时关闭",
-            RectF::new(pop.x + 50.0, iy + 3.0, 86.0, 18.0),
-            13.0,
-            500,
-            Theme::text_primary(),
-            TextAlign::Left,
-            true,
-            false,
-        );
-        if self.sleep_timer.is_active() {
-            let sleep_status = match self.sleep_timer {
-                SleepTimerMode::Off => unreachable!(),
-                SleepTimerMode::Minutes { .. } => {
-                    let rem = self.sleep_timer.remaining_sec().unwrap_or(0);
-                    format!("剩余 {:02}:{:02}", rem / 60, rem % 60)
-                }
-                SleepTimerMode::EndOfTrack { .. } => "播完当前曲目后暂停".to_string(),
-            };
-            r.draw_text(
-                &sleep_status,
-                RectF::new(pop.x + 136.0, iy + 3.0, pop.w - 154.0, 18.0),
-                11.4,
-                600,
-                sleep_accent,
-                TextAlign::Right,
-                true,
-                false,
+        {
+            let sleep_accent = Theme::accent();
+            let sleep_row = RectF::new(pop.x + 12.0, iy + 2.0, pop.w - 24.0, sleep_row_h);
+            self.more_popover_sleep_row_rect = sleep_row;
+            let sleep_open = self.more_popover_artist_submenu_open
+                && self.more_popover_submenu_kind == MorePopoverSubmenu::SleepTimer;
+            let sleep_hov = sleep_row.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let sleep_hov_t = self.eval_hover_alpha(
+                fnv1a_hover_key("more_lgd", "sleep_timer"),
+                sleep_hov || sleep_open,
             );
-        }
-        let pill_specs: [(&str, u32, bool); 6] = [
-            ("关闭", 0, matches!(self.sleep_timer, SleepTimerMode::Off)),
-            (
-                "15 分钟",
-                15,
-                matches!(self.sleep_timer, SleepTimerMode::Minutes { total_minutes: 15, .. }),
-            ),
-            (
-                "30 分钟",
-                30,
-                matches!(self.sleep_timer, SleepTimerMode::Minutes { total_minutes: 30, .. }),
-            ),
-            (
-                "45 分钟",
-                45,
-                matches!(self.sleep_timer, SleepTimerMode::Minutes { total_minutes: 45, .. }),
-            ),
-            (
-                "60 分钟",
-                60,
-                matches!(self.sleep_timer, SleepTimerMode::Minutes { total_minutes: 60, .. }),
-            ),
-            (
-                "播完后",
-                999,
-                matches!(self.sleep_timer, SleepTimerMode::EndOfTrack { .. }),
-            ),
-        ];
-        let pill_gap_x = 6.0f32;
-        let pill_gap_y = 6.0f32;
-        let inner_w = pop.w - 36.0;
-        let pill_w = (inner_w - pill_gap_x * 2.0) / 3.0;
-        let pill_y = iy + 28.0;
-        for (idx, (lbl, code, active)) in pill_specs.into_iter().enumerate() {
-            let col = idx % 3;
-            let row = idx / 3;
-            let pr = RectF::new(
-                pop.x + 18.0 + (col as f32) * (pill_w + pill_gap_x),
-                pill_y + (row as f32) * (26.0 + pill_gap_y),
-                pill_w,
-                26.0,
-            );
-            let phov = pr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let phov_t = self.eval_hover_alpha(
-                fnv1a_hover_key("more_sleep", lbl) ^ (code as u64),
-                !active && phov,
-            );
-            let bg = if active {
-                if code == 0 {
-                    Theme::control_fill_hover()
+            if sleep_hov_t > 0.005 {
+                r.fill_menu_row(sleep_row, lgd_hover_pill(sleep_hov_t));
+            }
+            r.draw_icon(
+                SfIcon::Clock,
+                RectF::new(sleep_row.x + 14.0, sleep_row.center_y() - 8.0, 16.0, 16.0),
+                if sleep_active {
+                    sleep_accent
                 } else {
-                    sleep_accent.with_alpha(0.90)
-                }
-            } else {
-                Theme::control_fill().lerp(Theme::control_fill_hover(), phov_t)
-            };
-            r.fill_rounded_rect(pr, 13.0, bg);
-            r.draw_text(
-                lbl,
-                pr.inset(2.0, 0.0),
-                10.8,
-                if active || phov_t > 0.5 { 600 } else { 500 },
-                if active && code != 0 {
-                    Theme::on_accent(sleep_accent)
-                } else {
-                    Theme::text_primary()
+                    Theme::text_primary().with_alpha(0.86)
                 },
-                TextAlign::Center,
-                true,
-                false,
+            );
+            let sleep_text_w = (sleep_row.w - 66.0).max(40.0);
+            if sleep_active {
+                let sleep_status = match self.sleep_timer {
+                    SleepTimerMode::Off => unreachable!(),
+                    SleepTimerMode::Minutes { .. } => {
+                        let rem = self.sleep_timer.remaining_sec().unwrap_or(0);
+                        format!("剩余 {:02}:{:02}", rem / 60, rem % 60)
+                    }
+                    SleepTimerMode::EndOfTrack { .. } => "播完当前曲目后暂停".to_string(),
+                };
+                r.draw_text(
+                    "定时关闭",
+                    RectF::new(sleep_row.x + 38.0, sleep_row.y + 5.0, sleep_text_w, 19.0),
+                    13.0,
+                    500,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_text(
+                    &sleep_status,
+                    RectF::new(sleep_row.x + 38.0, sleep_row.y + 24.0, sleep_text_w, 16.0),
+                    11.2,
+                    600,
+                    sleep_accent,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            } else {
+                r.draw_text(
+                    "定时关闭",
+                    RectF::new(sleep_row.x + 38.0, sleep_row.y, sleep_text_w, sleep_row.h),
+                    13.0,
+                    500,
+                    Theme::text_primary(),
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+            }
+            r.draw_icon(
+                SfIcon::ChevronRight,
+                RectF::new(
+                    sleep_row.right() - 22.0,
+                    sleep_row.center_y() - 5.5,
+                    11.0,
+                    11.0,
+                ),
+                if sleep_open || sleep_hov_t > 0.5 {
+                    Theme::text_primary().with_alpha(0.88)
+                } else {
+                    Theme::text_secondary().with_alpha(0.72)
+                },
             );
             self.hit_regions.push(HitRegion {
-                rect: pr,
-                action: UiAction::SetSleepTimer(code),
+                rect: sleep_row,
+                action: UiAction::ToggleMorePopoverSleepSubmenu,
             });
         }
         iy += sleep_sec_h;
 
-        // 4: Artist / Album / Library
+        // 4: Go To / Add To / Library / Download
         if !extra_items.is_empty() {
             r.draw_line(pop.x + 20.0, iy - 4.0, pop.right() - 20.0, iy - 4.0, lgd_div_col, 1.0);
             iy += 4.0;
-            for (icon, lbl, act, has_sub) in extra_items {
+            for (icon, lbl, act, sub_kind_opt) in extra_items {
                 let row = RectF::new(pop.x + 12.0, iy, pop.w - 24.0, 36.0);
-                if has_sub {
-                    self.more_popover_artist_row_rect = row;
+                match sub_kind_opt {
+                    Some(MorePopoverSubmenu::GoTo) => self.more_popover_artist_row_rect = row,
+                    Some(MorePopoverSubmenu::AddTo) => self.more_popover_add_to_row_rect = row,
+                    _ => {}
                 }
-                let sub_open = has_sub
-                    && self.more_popover_artist_submenu_open
-                    && !self.more_popover_submenu_devices;
+                let has_sub = sub_kind_opt.is_some();
+                let sub_open = sub_kind_opt.is_some_and(|k| {
+                    self.more_popover_artist_submenu_open && self.more_popover_submenu_kind == k
+                });
                 let hov = row.contains(self.mouse_pos.0, self.mouse_pos.1);
                 let hov_t = self.eval_hover_alpha(fnv1a_hover_key("more_row", &lbl), hov || sub_open);
                 if hov_t > 0.005 {
@@ -1028,13 +983,36 @@ impl AppUi {
             self.hit_regions.truncate(next);
         }
         Self::end_popover_morph_content(r, morph_guard);
-        let sub_devices = self.more_popover_submenu_devices;
-        let anchor_row = if sub_devices {
-            self.more_popover_devices_row_rect
-        } else {
-            self.more_popover_artist_row_rect
+        let sub_kind = self.more_popover_submenu_kind;
+        let (anchor_row, sub_key, has_sub_items, has_selection_gutter) = match sub_kind {
+            MorePopoverSubmenu::Devices => (
+                self.more_popover_devices_row_rect,
+                "more_dev_sub",
+                devices_h > 0.0,
+                false,
+            ),
+            MorePopoverSubmenu::SleepTimer => (
+                self.more_popover_sleep_row_rect,
+                "more_sleep_sub",
+                true,
+                true,
+            ),
+            MorePopoverSubmenu::GoTo => (
+                self.more_popover_artist_row_rect,
+                "more_goto_sub",
+                can_goto,
+                false,
+            ),
+            MorePopoverSubmenu::AddTo => (
+                self.more_popover_add_to_row_rect,
+                "more_add_sub",
+                can_add_to,
+                false,
+            ),
         };
-        let has_sub_items = sub_devices || more_artist_submenu_items.len() >= 2;
+        if !has_sub_items {
+            self.more_popover_artist_submenu_open = false;
+        }
         let sub_want = !is_closing && self.more_popover_artist_submenu_open && has_sub_items;
         let sub_spring = if self.settings.reduce_motion {
             if sub_want { 1.0 } else { 0.0 }
@@ -1047,17 +1025,18 @@ impl AppUi {
             sub_spring
         };
         if sub_t > 0.012 && has_sub_items && anchor_row.w > 1.0 {
-            let sub_items: Vec<CascadingSubmenuItem> = if sub_devices {
-                self.output_device_submenu_items()
-            } else {
-                more_artist_submenu_items
-                    .into_iter()
-                    .map(|name| CascadingSubmenuItem::Named {
-                        icon: SfIcon::Mic,
-                        label: name.clone(),
-                        action: UiAction::GoToArtistExact(name),
-                    })
-                    .collect()
+            let sub_items: Vec<CascadingSubmenuItem> = match sub_kind {
+                MorePopoverSubmenu::Devices => self.output_device_submenu_items(),
+                MorePopoverSubmenu::SleepTimer => self.sleep_timer_submenu_items(),
+                MorePopoverSubmenu::GoTo => self.build_now_playing_goto_submenu_items(
+                    self.more_popover_goto_artists_expanded,
+                    UiAction::ToggleMorePopoverGotoArtistsExpanded,
+                ),
+                MorePopoverSubmenu::AddTo => self.build_now_playing_add_to_submenu_items(
+                    (!np_tr.id.trim().is_empty()).then_some(&np_tr),
+                    np_add_to_lib_aid.as_deref(),
+                    true,
+                ),
             };
             let full_win = RectF::new(0.0, 0.0, r.logical_width(), r.logical_height());
             let mut sy = self.more_popover_submenu_scroll_y;
@@ -1067,8 +1046,8 @@ impl AppUi {
                 anchor_row,
                 full_win,
                 &sub_items,
-                false,
-                if sub_devices { "more_dev_sub" } else { "more_art_sub" },
+                has_selection_gutter,
+                sub_key,
                 sub_t,
                 !sub_want,
                 !is_closing && sub_want,
@@ -2868,7 +2847,9 @@ impl AppUi {
                         && self.settings.playback_backend.is_apple_music()
                         && !is_non_am_track_id(aid)
                 });
-                if self.can_like_current_netease_or_am_track() {
+                if self.can_like_current_netease_or_am_track()
+                    && !self.effective_playing_backend().is_apple_music()
+                {
                     let be = self.effective_playing_backend();
                     let liked = self.is_current_track_liked();
                     let use_star = be.is_apple_music() || self.settings.use_star_like_icon;
@@ -2901,7 +2882,9 @@ impl AppUi {
                         });
                         }
                 }
-                if playlist_track_opt.is_some() || add_to_lib_aid.is_some() {
+                let am_folded_fav = self.effective_playing_backend().is_apple_music()
+                    && self.can_like_current_netease_or_am_track();
+                if playlist_track_opt.is_some() || add_to_lib_aid.is_some() || am_folded_fav {
                     items.push(CtxMenuItem::IconAction {
                         icon: SfIcon::PlaylistNote,
                         label: "添加到…".to_string(),
@@ -3422,6 +3405,27 @@ impl AppUi {
                 }
             }
             if matches!(cm.target, ContextMenuTarget::NowPlaying) {
+                let mut added_head = false;
+                if self.effective_playing_backend().is_apple_music()
+                    && self.can_like_current_netease_or_am_track()
+                {
+                    let be = self.effective_playing_backend();
+                    let liked = self.is_current_track_liked();
+                    playlist_submenu_items.push(CascadingSubmenuItem::IconOption {
+                        icon: self.favorite_icon_for_backend(be, liked),
+                        label: if liked {
+                            "取消收藏".to_string()
+                        } else {
+                            "添加到收藏".to_string()
+                        },
+                        action: UiAction::LikeCurrentTrack,
+                        selected: liked,
+                        toggle_state: None,
+                        disabled: false,
+                        chevron: None,
+                    });
+                    added_head = true;
+                }
                 if let Some(aid) = add_to_lib_aid.clone() {
                     playlist_submenu_items.push(CascadingSubmenuItem::IconOption {
                         icon: SfIcon::Plus,
@@ -3432,9 +3436,10 @@ impl AppUi {
                         disabled: false,
                         chevron: None,
                     });
-                    if !target_playlists.is_empty() {
-                        playlist_submenu_items.push(CascadingSubmenuItem::Divider);
-                    }
+                    added_head = true;
+                }
+                if added_head && !target_playlists.is_empty() {
+                    playlist_submenu_items.push(CascadingSubmenuItem::Divider);
                 }
             }
             playlist_submenu_items.extend(target_playlists);
@@ -4639,18 +4644,270 @@ impl AppUi {
         (sub_r, max_scroll_y)
     }
 
-    /// Opens the artist or output device submenu of the more popover, also from the other one.
-    pub(in crate::app_ui) fn open_more_popover_submenu(&mut self, devices: bool) {
-        if self.more_popover_submenu_devices != devices {
+    /// Opens a cascading submenu of the bottom player bar `•••` popover.
+    pub(in crate::app_ui) fn open_more_popover_submenu_kind(&mut self, kind: MorePopoverSubmenu) {
+        if self.more_popover_submenu_kind != kind {
             self.more_popover_submenu_open_spring.snap(0.0);
         }
-        self.more_popover_submenu_devices = devices;
+        self.more_popover_submenu_kind = kind;
+        self.more_popover_submenu_devices = kind == MorePopoverSubmenu::Devices;
         self.more_popover_artist_submenu_open = true;
         self.more_popover_submenu_scroll_y = 0.0;
         Self::trigger_open_spring(
             &mut self.more_popover_submenu_open_spring,
             self.settings.reduce_motion,
         );
+    }
+
+    /// Legacy helper delegating to [`Self::open_more_popover_submenu_kind`].
+    #[allow(dead_code)]
+    pub(in crate::app_ui) fn open_more_popover_submenu(&mut self, devices: bool) {
+        self.open_more_popover_submenu_kind(if devices {
+            MorePopoverSubmenu::Devices
+        } else {
+            MorePopoverSubmenu::GoTo
+        });
+    }
+
+    fn build_now_playing_goto_submenu_items(
+        &self,
+        artists_expanded: bool,
+        toggle_expand_action: UiAction,
+    ) -> Vec<CascadingSubmenuItem> {
+        let mut out: Vec<CascadingSubmenuItem> = Vec::new();
+        let album_clean = self.smtc.album.trim();
+        let parsed_artists = if self.smtc.artist.trim().is_empty() {
+            Vec::new()
+        } else {
+            backends::split_artist_names(&self.smtc.artist, Some(&self.smtc.title))
+        };
+        if !album_clean.is_empty() {
+            out.push(CascadingSubmenuItem::IconOption {
+                icon: SfIcon::Albums,
+                label: format!("前往专辑 · {album_clean}"),
+                action: UiAction::GoToAlbumByName {
+                    album_name: self.smtc.album.clone(),
+                    artist_name: self.smtc.artist.clone(),
+                },
+                selected: false,
+                toggle_state: None,
+                disabled: false,
+                chevron: None,
+            });
+        }
+        if !album_clean.is_empty() && !parsed_artists.is_empty() {
+            out.push(CascadingSubmenuItem::Divider);
+        }
+        if parsed_artists.len() == 1 {
+            let a = parsed_artists[0].clone();
+            out.push(CascadingSubmenuItem::IconOption {
+                icon: SfIcon::Mic,
+                label: format!("前往艺人 · {a}"),
+                action: UiAction::GoToArtistExact(a),
+                selected: false,
+                toggle_state: None,
+                disabled: false,
+                chevron: None,
+            });
+        } else if parsed_artists.len() <= 10 {
+            for a in parsed_artists {
+                out.push(CascadingSubmenuItem::Named {
+                    icon: SfIcon::Mic,
+                    label: a.clone(),
+                    action: UiAction::GoToArtistExact(a),
+                });
+            }
+        } else {
+            let count = parsed_artists.len();
+            out.push(CascadingSubmenuItem::IconOption {
+                icon: SfIcon::Mic,
+                label: format!("前往艺人 ({count} 位)"),
+                action: toggle_expand_action,
+                selected: false,
+                toggle_state: None,
+                disabled: false,
+                chevron: Some(artists_expanded),
+            });
+            if artists_expanded {
+                for a in parsed_artists {
+                    out.push(CascadingSubmenuItem::Named {
+                        icon: SfIcon::Mic,
+                        label: a.clone(),
+                        action: UiAction::GoToArtistExact(a),
+                    });
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.push(CascadingSubmenuItem::Divider);
+        }
+        let pl_label = match self.playing_source_playlist.as_ref() {
+            Some((_, _, title, _)) if !title.trim().is_empty() => {
+                format!("前往播放列表 · {}", title.trim())
+            }
+            _ => "前往播放列表".to_string(),
+        };
+        out.push(CascadingSubmenuItem::IconOption {
+            icon: SfIcon::PlaylistNote,
+            label: pl_label,
+            action: UiAction::GoToPlayingSourcePlaylist,
+            selected: false,
+            toggle_state: None,
+            disabled: false,
+            chevron: None,
+        });
+        out
+    }
+
+    fn build_now_playing_add_to_submenu_items(
+        &self,
+        np_track: Option<&AgentTrackInput>,
+        add_to_lib_aid: Option<&str>,
+        include_favorite: bool,
+    ) -> Vec<CascadingSubmenuItem> {
+        let mut out: Vec<CascadingSubmenuItem> = Vec::new();
+        let mut added_head = false;
+        if include_favorite && self.can_like_current_netease_or_am_track() {
+            let be = self.effective_playing_backend();
+            let liked = self.is_current_track_liked();
+            out.push(CascadingSubmenuItem::IconOption {
+                icon: self.favorite_icon_for_backend(be, liked),
+                label: if liked {
+                    "取消收藏".to_string()
+                } else {
+                    "添加到收藏".to_string()
+                },
+                action: UiAction::LikeCurrentTrack,
+                selected: liked,
+                toggle_state: None,
+                disabled: false,
+                chevron: None,
+            });
+            added_head = true;
+        }
+        if let Some(aid) = add_to_lib_aid {
+            out.push(CascadingSubmenuItem::IconOption {
+                icon: SfIcon::Plus,
+                label: "添加到资料库".to_string(),
+                action: UiAction::AddSongToLibrary(aid.to_string()),
+                selected: false,
+                toggle_state: None,
+                disabled: false,
+                chevron: None,
+            });
+            added_head = true;
+        }
+        let mut target_playlists: Vec<CascadingSubmenuItem> = Vec::new();
+        if let Some(track) = np_track {
+            let add_to = |icon: SfIcon, id: String, title: String, shown: String| {
+                CascadingSubmenuItem::Named {
+                    icon,
+                    label: shown,
+                    action: UiAction::AddTrackToPlaylist {
+                        playlist_id: id,
+                        playlist_name: title,
+                        track: track.clone(),
+                    },
+                }
+            };
+            if ["local:", "webdav:", "subsonic:"]
+                .iter()
+                .any(|p| track.id.starts_with(p))
+            {
+                let new = "新建播放列表…";
+                target_playlists.push(add_to(
+                    SfIcon::Plus,
+                    NEW_LOCAL_PLAYLIST_ID.to_string(),
+                    new.to_string(),
+                    i18n::translate_ui_text(new).into_owned(),
+                ));
+                let own = Self::local_playlist_names();
+                if !own.is_empty() {
+                    target_playlists.push(CascadingSubmenuItem::Divider);
+                }
+                target_playlists.extend(own.into_iter().map(|(id, title)| {
+                    add_to(SfIcon::PlaylistNote, id, title.clone(), title)
+                }));
+            } else {
+                target_playlists.extend(
+                    Self::filter_writable_context_playlists(
+                        self.settings.playback_backend,
+                        self.sidebar_playlists_with_virtual(),
+                    )
+                    .into_iter()
+                    .map(|pl| add_to(SfIcon::PlaylistNote, pl.id, pl.title.clone(), pl.title)),
+                );
+            }
+        }
+        if added_head && !target_playlists.is_empty() {
+            out.push(CascadingSubmenuItem::Divider);
+        }
+        out.extend(target_playlists);
+        if out.is_empty() {
+            out.push(CascadingSubmenuItem::Note("没有可添加的歌单，请先登录"));
+        }
+        out
+    }
+
+    fn sleep_timer_submenu_items(&self) -> Vec<CascadingSubmenuItem> {
+        let opt = |label: &str, code: u32, selected: bool| CascadingSubmenuItem::Option {
+            label: label.to_string(),
+            action: UiAction::SetSleepTimer(code),
+            selected,
+        };
+        vec![
+            opt("关闭", 0, matches!(self.sleep_timer, SleepTimerMode::Off)),
+            CascadingSubmenuItem::Divider,
+            opt(
+                "15 分钟",
+                15,
+                matches!(
+                    self.sleep_timer,
+                    SleepTimerMode::Minutes {
+                        total_minutes: 15,
+                        ..
+                    }
+                ),
+            ),
+            opt(
+                "30 分钟",
+                30,
+                matches!(
+                    self.sleep_timer,
+                    SleepTimerMode::Minutes {
+                        total_minutes: 30,
+                        ..
+                    }
+                ),
+            ),
+            opt(
+                "45 分钟",
+                45,
+                matches!(
+                    self.sleep_timer,
+                    SleepTimerMode::Minutes {
+                        total_minutes: 45,
+                        ..
+                    }
+                ),
+            ),
+            opt(
+                "60 分钟",
+                60,
+                matches!(
+                    self.sleep_timer,
+                    SleepTimerMode::Minutes {
+                        total_minutes: 60,
+                        ..
+                    }
+                ),
+            ),
+            opt(
+                "播完当前曲目后暂停",
+                999,
+                matches!(self.sleep_timer, SleepTimerMode::EndOfTrack { .. }),
+            ),
+        ]
     }
 
     /// Icon and name of the device the music goes to.
@@ -4702,16 +4959,22 @@ impl AppUi {
             return;
         }
         if self.show_more_popover {
-            let (artists, devices) =
-                (self.more_popover_artist_row_rect, self.more_popover_devices_row_rect);
+            let rows = [
+                (MorePopoverSubmenu::Devices, self.more_popover_devices_row_rect),
+                (MorePopoverSubmenu::SleepTimer, self.more_popover_sleep_row_rect),
+                (MorePopoverSubmenu::GoTo, self.more_popover_artist_row_rect),
+                (MorePopoverSubmenu::AddTo, self.more_popover_add_to_row_rect),
+            ];
             let over = |row: RectF| row.w > 1.0 && row.contains(x, y);
-            let open_row = if self.more_popover_submenu_devices { devices } else { artists };
-            if over(artists) || over(devices) {
-                let wants_devices = over(devices);
+            let open_row = rows
+                .iter()
+                .find_map(|&(k, r)| (k == self.more_popover_submenu_kind).then_some(r))
+                .unwrap_or_default();
+            if let Some((hovered_kind, _)) = rows.iter().copied().find(|&(_, r)| over(r)) {
                 if !self.more_popover_artist_submenu_open
-                    || self.more_popover_submenu_devices != wants_devices
+                    || self.more_popover_submenu_kind != hovered_kind
                 {
-                    self.open_more_popover_submenu(wants_devices);
+                    self.open_more_popover_submenu_kind(hovered_kind);
                 }
             } else if self.more_popover_artist_submenu_open
                 && !is_in_submenu_hover_corridor((x, y), open_row, self.more_popover_submenu_rect)

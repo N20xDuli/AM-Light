@@ -669,10 +669,14 @@ impl AppUi {
                 self.add_to_library_async(kind, id);
             }
             UiAction::AddSongToLibrary(id) => {
+                self.show_more_popover = false;
+                self.more_popover_artist_submenu_open = false;
                 self.add_to_library_async("songs".to_string(), id);
             }
             UiAction::RemoveSongFromLibrary { id, title } => {
                 self.context_menu = None;
+                self.show_more_popover = false;
+                self.more_popover_artist_submenu_open = false;
                 self.remove_from_library_async("songs".to_string(), id, title);
             }
             UiAction::RemoveContainerFromLibrary { kind, id, title } => {
@@ -862,7 +866,9 @@ impl AppUi {
                 self.show_sidebar_footer_popover = false;
                 if self.show_more_popover {
                     self.more_popover_artist_submenu_open = false;
+                    self.more_popover_submenu_kind = MorePopoverSubmenu::GoTo;
                     self.more_popover_submenu_devices = false;
+                    self.more_popover_goto_artists_expanded = false;
                     self.more_popover_submenu_scroll_y = 0.0;
                     self.more_popover_submenu_open_spring.snap(0.0);
                     self.more_popover_anim_t = if self.settings.reduce_motion { 1.0 } else { 0.0 };
@@ -873,6 +879,7 @@ impl AppUi {
                     );
                 } else {
                     self.more_popover_artist_submenu_open = false;
+                    self.more_popover_goto_artists_expanded = false;
                 }
             }
             UiAction::JumpQueueIndex(idx) => {
@@ -1330,8 +1337,52 @@ impl AppUi {
                 self.save_settings();
                 self.set_banner(format!("自定义音源音质已设为：{}", q.label()), false);
             }
+            UiAction::SetDownloadQualitySettingsBackend(be) => {
+                self.download_quality_settings_backend = Some(if be.is_apple_music() {
+                    PlaybackBackend::AppleMusicNative
+                } else {
+                    be
+                });
+            }
+            UiAction::SetDownloadAppleMusicQuality(q) => {
+                self.settings.download_apple_music_quality = q;
+                self.save_settings();
+                self.set_banner(format!("下载音质已设为：{}", q.label()), false);
+            }
+            UiAction::SetDownloadNetEaseQuality(q) => {
+                self.settings.download_netease_quality = q;
+                self.save_settings();
+                self.set_banner(format!("下载音质已设为：{}", q.label()), false);
+            }
+            UiAction::SetDownloadQQQuality(q) => {
+                self.settings.download_qq_quality = q;
+                self.save_settings();
+                self.set_banner(format!("下载音质已设为：{}", q.label()), false);
+            }
+            UiAction::SetDownloadKuGouQuality(q) => {
+                self.settings.download_kugou_quality = q;
+                self.save_settings();
+                self.set_banner(format!("下载音质已设为：{}", q.label()), false);
+            }
+            UiAction::SetDownloadBiliQuality(q) => {
+                self.settings.download_bili_quality = q;
+                self.save_settings();
+                self.set_banner(format!("下载音质已设为：{}", q.label()), false);
+            }
+            UiAction::SetDownloadSpotifyQuality(q) => {
+                self.settings.download_spotify_quality = q;
+                self.save_settings();
+                self.set_banner(format!("下载音质已设为：{}", q.label()), false);
+            }
+            UiAction::SetDownloadCustomSourceQuality(q) => {
+                self.settings.download_custom_source_quality = q;
+                self.save_settings();
+                self.set_banner(format!("下载音质已设为：{}", q.label()), false);
+            }
             UiAction::DownloadTrack(tr) => {
                 self.context_menu = None;
+                self.show_more_popover = false;
+                self.more_popover_artist_submenu_open = false;
                 self.enqueue_track_download(tr);
             }
             UiAction::CancelDownloadTask(task_id) => {
@@ -5182,6 +5233,8 @@ impl AppUi {
             }
             UiAction::GoToPlayingSourcePlaylist => {
                 self.context_menu = None;
+                self.show_more_popover = false;
+                self.more_popover_artist_submenu_open = false;
                 self.show_lyrics_overlay = false;
                 if let Some((be, id, title, kind)) = self.playing_source_playlist.clone() {
                     if self.settings.playback_backend != be {
@@ -5198,15 +5251,25 @@ impl AppUi {
                     self.navigate_to(PageRoute::LibPlaylists);
                 }
             }
-            UiAction::ToggleMorePopoverArtistSubmenu | UiAction::ToggleMorePopoverDevicesSubmenu => {
-                let devices = matches!(act, UiAction::ToggleMorePopoverDevicesSubmenu);
-                if self.more_popover_artist_submenu_open
-                    && self.more_popover_submenu_devices == devices
-                {
+            UiAction::ToggleMorePopoverArtistSubmenu
+            | UiAction::ToggleMorePopoverGotoSubmenu
+            | UiAction::ToggleMorePopoverAddToSubmenu
+            | UiAction::ToggleMorePopoverSleepSubmenu
+            | UiAction::ToggleMorePopoverDevicesSubmenu => {
+                let kind = match act {
+                    UiAction::ToggleMorePopoverDevicesSubmenu => MorePopoverSubmenu::Devices,
+                    UiAction::ToggleMorePopoverSleepSubmenu => MorePopoverSubmenu::SleepTimer,
+                    UiAction::ToggleMorePopoverAddToSubmenu => MorePopoverSubmenu::AddTo,
+                    _ => MorePopoverSubmenu::GoTo,
+                };
+                if self.more_popover_artist_submenu_open && self.more_popover_submenu_kind == kind {
                     self.more_popover_artist_submenu_open = false;
                 } else {
-                    self.open_more_popover_submenu(devices);
+                    self.open_more_popover_submenu_kind(kind);
                 }
+            }
+            UiAction::ToggleMorePopoverGotoArtistsExpanded => {
+                self.more_popover_goto_artists_expanded = !self.more_popover_goto_artists_expanded;
             }
             UiAction::SetDetailSortField(field) => {
                 if self.detail_sort_mode.field != field {
@@ -5309,6 +5372,8 @@ impl AppUi {
                 playlist_name,
                 track,
             } => {
+                self.show_more_popover = false;
+                self.more_popover_artist_submenu_open = false;
                 self.handle_action_add_track_to_playlist(playlist_id, playlist_name, track);
             }
             UiAction::GoToArtistByName(artist_name) => {

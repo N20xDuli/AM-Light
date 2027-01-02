@@ -361,6 +361,15 @@ pub use scrollbar::*;
 pub use settings_model::*;
 pub use types::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MorePopoverSubmenu {
+    #[default]
+    GoTo,
+    AddTo,
+    SleepTimer,
+    Devices,
+}
+
 pub struct AppUi {
     pub settings: AppSettings,
     pub rt: ManagedRuntime,
@@ -1021,12 +1030,19 @@ pub struct AppUi {
     pub more_popover_artists_only: Vec<String>,
     /// Artist link rect of the bottom player bar: the anchor of the multi-artist menu.
     pub player_bar_artist_hit: RectF,
-    /// The open submenu lists output devices instead of artists.
+    /// The active cascading submenu of the bottom player bar `•••` popover.
+    pub more_popover_submenu_kind: MorePopoverSubmenu,
+    /// Legacy mirror (`true` when `more_popover_submenu_kind == Devices`), kept synced.
     pub more_popover_submenu_devices: bool,
+    pub more_popover_goto_artists_expanded: bool,
     pub more_popover_devices_row_rect: RectF,
+    pub more_popover_sleep_row_rect: RectF,
+    pub more_popover_add_to_row_rect: RectF,
     pub more_popover_submenu_rect: RectF,
     pub more_popover_submenu_scroll_y: f32,
     pub more_popover_submenu_max_scroll_y: f32,
+    /// Selected platform tab inside Settings > Library "下载音质" (`None` follows active backend).
+    pub download_quality_settings_backend: Option<PlaybackBackend>,
     pub lt_btn_anchor: RectF,
     pub context_menu_open_spring: lyrics::Spring1D,
     pub context_submenu_open_spring: lyrics::Spring1D,

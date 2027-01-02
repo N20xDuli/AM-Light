@@ -488,9 +488,9 @@ fn more_popover_centres_on_the_dots_and_opens_its_submenu_to_the_right() {
     let pop = ui.more_popover_rect;
     assert!(pop.center_x() <= more_btn.center_x() + 2.0);
     assert!(more_btn.center_x() - pop.center_x() <= pop.w);
-    hit(&ui, |a| matches!(a, UiAction::ToggleMorePopoverArtistSubmenu))
-        .expect("artist row");
-    ui.execute_action(UiAction::ToggleMorePopoverArtistSubmenu);
+    hit(&ui, |a| matches!(a, UiAction::ToggleMorePopoverGotoSubmenu))
+        .expect("go to row");
+    ui.execute_action(UiAction::ToggleMorePopoverGotoSubmenu);
     st.settle(&mut ui);
     st.keep("more_popover_centred");
     let sub = ui.more_popover_submenu_rect;
@@ -681,4 +681,122 @@ fn player_bar_masks_hover_on_underlying_cards_behind_it() {
     );
     assert!(hit(&ui, |a| matches!(a, UiAction::TogglePlayPause)).is_some());
     st.done();
+}
+
+#[test]
+fn apple_music_player_bar_hides_favorite_and_more_popover_folds_goto_addto_sleep() {
+    for backend in [PlaybackBackend::AppleMusicNative, PlaybackBackend::AppleMusicWeb] {
+        let (mut st, mut ui) = stage_with(false, 6);
+        ui.settings.playback_backend = backend;
+        ui.playing_backend = Some(backend);
+        ui.smtc.adam_id = Some("1440857781".to_string());
+        ui.smtc.title = "Night".to_string();
+        ui.smtc.artist = "周杰伦 & 温岚".to_string();
+        ui.smtc.album = "依然范特西".to_string();
+        ui.sidebar_playlists.push(MediaCardItem {
+            id: "p.demo1".to_string(),
+            kind: "library-playlists".to_string(),
+            title: "深夜循环".to_string(),
+            ..Default::default()
+        });
+        st.r.resize(1280, 760, 1.0);
+        st.settle(&mut ui);
+
+        // 1. Favorite button must be removed from the Apple Music bottom player bar.
+        assert!(
+            hit(&ui, |a| matches!(a, UiAction::LikeCurrentTrack)).is_none(),
+            "{backend:?} bottom player bar must not draw a direct favorite button"
+        );
+
+        // 2. Open More popover: Go To, Add To, and Sleep Timer are folded submenu rows.
+        ui.execute_action(UiAction::ToggleMorePopover);
+        st.settle(&mut ui);
+        assert!(hit(&ui, |a| matches!(a, UiAction::ToggleMorePopoverGotoSubmenu)).is_some());
+        assert!(hit(&ui, |a| matches!(a, UiAction::ToggleMorePopoverAddToSubmenu)).is_some());
+        assert!(hit(&ui, |a| matches!(a, UiAction::ToggleMorePopoverSleepSubmenu)).is_some());
+        assert!(
+            hit(&ui, |a| matches!(a, UiAction::SetSleepTimer(_))).is_none(),
+            "sleep timer durations must stay folded until SleepTimer submenu opens"
+        );
+
+        // 3. Go To submenu contains Album, Artists, and Playlist.
+        ui.execute_action(UiAction::ToggleMorePopoverGotoSubmenu);
+        st.settle(&mut ui);
+        assert!(hit(&ui, |a| matches!(a, UiAction::GoToAlbumByName { .. })).is_some());
+        assert!(hit(&ui, |a| matches!(a, UiAction::GoToArtistExact(n) if n == "周杰伦")).is_some());
+        assert!(hit(&ui, |a| matches!(a, UiAction::GoToPlayingSourcePlaylist)).is_some());
+
+        // 4. Add To submenu contains Favorite, Add to Library, and writable playlists.
+        ui.execute_action(UiAction::ToggleMorePopoverAddToSubmenu);
+        st.settle(&mut ui);
+        assert!(hit(&ui, |a| matches!(a, UiAction::LikeCurrentTrack)).is_some());
+        assert!(hit(&ui, |a| matches!(a, UiAction::AddSongToLibrary(id) if id == "1440857781")).is_some());
+        assert!(
+            hit(&ui, |a| matches!(a, UiAction::AddTrackToPlaylist { playlist_id, .. } if playlist_id == "p.demo1"))
+                .is_some()
+        );
+
+        // 5. Sleep Timer submenu exposes all presets.
+        ui.execute_action(UiAction::ToggleMorePopoverSleepSubmenu);
+        st.settle(&mut ui);
+        for code in [0u32, 15, 30, 45, 60, 999] {
+            assert!(
+                hit(&ui, |a| matches!(a, UiAction::SetSleepTimer(c) if *c == code)).is_some(),
+                "sleep timer submenu missing preset {code}"
+            );
+        }
+        st.done();
+    }
+
+    // NetEase still keeps its direct like button on the player bar.
+    let (mut st, mut ui) = stage_with(false, 6);
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.playing_backend = Some(PlaybackBackend::NetEase);
+    ui.smtc.adam_id = Some("ne:12345".to_string());
+    ui.smtc.title = "稻香".to_string();
+    st.r.resize(1280, 760, 1.0);
+    st.settle(&mut ui);
+    assert!(
+        hit(&ui, |a| matches!(a, UiAction::LikeCurrentTrack)).is_some(),
+        "NetEase bottom player bar keeps its direct heart button"
+    );
+    st.done();
+}
+
+#[test]
+fn per_platform_download_quality_settings_are_independent_and_persisted() {
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetDownloadAppleMusicQuality(
+        crate::backends::AppleMusicDownloadQuality::HiRes,
+    ));
+    ui.execute_action(UiAction::SetDownloadNetEaseQuality(NetEaseQuality::JyMaster));
+    ui.execute_action(UiAction::SetDownloadQQQuality(QQQuality::Master));
+    ui.execute_action(UiAction::SetDownloadKuGouQuality(KuGouQuality::HiRes));
+    ui.execute_action(UiAction::SetDownloadBiliQuality(BilibiliQuality::High192k));
+    ui.execute_action(UiAction::SetDownloadSpotifyQuality(SpotifyQuality::Standard128));
+    ui.execute_action(UiAction::SetDownloadCustomSourceQuality(
+        crate::custom_sources::CustomSourceQuality::Flac24Bit,
+    ));
+
+    // Changing streaming quality must not overwrite independent download quality.
+    ui.execute_action(UiAction::SetNetEaseQuality(NetEaseQuality::Standard));
+    ui.execute_action(UiAction::SetQQQuality(QQQuality::Mp3_128));
+
+    let json = serde_json::to_string(&ui.settings).expect("serialize settings");
+    let roundtrip: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+    assert_eq!(
+        roundtrip.download_apple_music_quality,
+        crate::backends::AppleMusicDownloadQuality::HiRes
+    );
+    assert_eq!(roundtrip.download_netease_quality, NetEaseQuality::JyMaster);
+    assert_eq!(roundtrip.download_qq_quality, QQQuality::Master);
+    assert_eq!(roundtrip.download_kugou_quality, KuGouQuality::HiRes);
+    assert_eq!(roundtrip.download_bili_quality, BilibiliQuality::High192k);
+    assert_eq!(roundtrip.download_spotify_quality, SpotifyQuality::Standard128);
+    assert_eq!(
+        roundtrip.download_custom_source_quality,
+        crate::custom_sources::CustomSourceQuality::Flac24Bit
+    );
+    assert_eq!(roundtrip.netease_quality, NetEaseQuality::Standard);
+    assert_eq!(roundtrip.qq_quality, QQQuality::Mp3_128);
 }

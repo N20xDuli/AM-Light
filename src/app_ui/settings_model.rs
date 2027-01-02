@@ -137,6 +137,27 @@ pub(in crate::app_ui) fn default_false() -> bool {
     false
 }
 
+pub(in crate::app_ui) fn default_download_netease_quality() -> NetEaseQuality {
+    NetEaseQuality::Lossless
+}
+
+pub(in crate::app_ui) fn default_download_qq_quality() -> QQQuality {
+    QQQuality::Flac
+}
+
+pub(in crate::app_ui) fn default_download_kugou_quality() -> KuGouQuality {
+    KuGouQuality::Flac
+}
+
+pub(in crate::app_ui) fn default_download_bili_quality() -> BilibiliQuality {
+    BilibiliQuality::HiResFlac
+}
+
+pub(in crate::app_ui) fn default_download_custom_source_quality(
+) -> crate::custom_sources::CustomSourceQuality {
+    crate::custom_sources::CustomSourceQuality::Flac
+}
+
 pub(in crate::app_ui) fn default_local_music_sort_mode() -> LocalMusicSortMode {
     LocalMusicSortMode::TitleAsc
 }
@@ -1534,6 +1555,21 @@ pub struct AppSettings {
     /// Also save a sidecar `.lrc` lyrics file alongside downloaded audio files.
     #[serde(default)]
     pub download_export_lrc: bool,
+    /// Per-platform download audio quality preferences (matching each platform's own quality tiers).
+    #[serde(default)]
+    pub download_apple_music_quality: crate::backends::AppleMusicDownloadQuality,
+    #[serde(default = "default_download_netease_quality")]
+    pub download_netease_quality: NetEaseQuality,
+    #[serde(default = "default_download_qq_quality")]
+    pub download_qq_quality: QQQuality,
+    #[serde(default = "default_download_kugou_quality")]
+    pub download_kugou_quality: KuGouQuality,
+    #[serde(default = "default_download_bili_quality")]
+    pub download_bili_quality: BilibiliQuality,
+    #[serde(default)]
+    pub download_spotify_quality: SpotifyQuality,
+    #[serde(default = "default_download_custom_source_quality")]
+    pub download_custom_source_quality: crate::custom_sources::CustomSourceQuality,
     /// Preferred audio quality for Custom Audio Sources (`128k` / `320k` / `flac` / `flac24bit`).
     #[serde(default)]
     pub custom_source_quality: crate::custom_sources::CustomSourceQuality,
@@ -1884,6 +1920,13 @@ impl Default for AppSettings {
             download_embed_tags: true,
             download_embed_lyrics: true,
             download_export_lrc: false,
+            download_apple_music_quality: crate::backends::AppleMusicDownloadQuality::Lossless,
+            download_netease_quality: default_download_netease_quality(),
+            download_qq_quality: default_download_qq_quality(),
+            download_kugou_quality: default_download_kugou_quality(),
+            download_bili_quality: default_download_bili_quality(),
+            download_spotify_quality: SpotifyQuality::High256,
+            download_custom_source_quality: default_download_custom_source_quality(),
             custom_source_quality: crate::custom_sources::CustomSourceQuality::K320,
             active_theme_pack_id: None,
             active_theme_pack_name: None,

@@ -2610,6 +2610,7 @@ impl AppUi {
     pub(in crate::app_ui) fn close_menus(&mut self) {
         self.show_more_popover = false;
         self.more_popover_artist_submenu_open = false;
+        self.more_popover_goto_artists_expanded = false;
         self.show_output_device_popover = false;
         self.show_sidebar_footer_popover = false;
         self.context_menu = None;

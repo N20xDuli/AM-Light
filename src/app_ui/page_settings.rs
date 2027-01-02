@@ -1708,6 +1708,7 @@ impl AppUi {
                 PlaybackBackend::NetEase | PlaybackBackend::QQMusic => 122.0,
                 _ => 54.0,
             };
+            let dl_quality_h = Self::source_download_quality_row_height(backend);
             let scrobble_h = if backend == PlaybackBackend::NetEase {
                 ROW_H
             } else {
@@ -1735,7 +1736,7 @@ impl AppUi {
             } else {
                 Self::settings_footer_height(r, footer, cw)
             };
-            let h = account_h + quality_h + scrobble_h;
+            let h = account_h + quality_h + dl_quality_h + scrobble_h;
             let group_h = group_height(header, h, footer_h);
             if on_screen(y, group_h, view_h) {
                 let cy = Self::draw_settings_card(r, cx, y, cw, header, h);
@@ -1743,6 +1744,9 @@ impl AppUi {
                 let mut next = row_cursor(cx, cy + account_h, cw);
                 if quality_h > 0.0 {
                     self.draw_source_quality_row(r, next(quality_h));
+                }
+                if dl_quality_h > 0.0 {
+                    self.draw_source_download_quality_row(r, next(dl_quality_h), backend);
                 }
                 if scrobble_h > 0.0 {
                     self.draw_settings_toggle_row(
@@ -1898,9 +1902,19 @@ impl AppUi {
         row: RectF,
         items: [(&'static str, bool, UiAction); 8],
     ) {
+        self.draw_two_line_quality_row_titled(r, row, "音质", items);
+    }
+
+    fn draw_two_line_quality_row_titled(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+        row_title: &'static str,
+        items: [(&'static str, bool, UiAction); 8],
+    ) {
         let title = RectF { h: 40.0, ..row };
-        let x = Self::draw_settings_row(r, title, RowKind::Next, "音质");
-        let left = Self::settings_row_label_right(r, x, RowKind::Next, "音质") + 16.0;
+        let x = Self::draw_settings_row(r, title, RowKind::Next, row_title);
+        let left = Self::settings_row_label_right(r, x, RowKind::Next, row_title) + 16.0;
         r.draw_text(
             "无对应规格时自动降级",
             RectF::new(left, title.y, (row.right() - 18.0 - left).max(60.0), title.h),
@@ -1917,6 +1931,269 @@ impl AppUi {
             let seg = RectF::new(row.x + 18.0, row.y + 38.0 + line as f32 * 38.0, row.w - 36.0, 32.0);
             self.draw_ipad_segmented(r, seg, four, 11.6, false);
         }
+    }
+
+    pub(in crate::app_ui) fn source_download_quality_row_height(backend: PlaybackBackend) -> f32 {
+        match backend {
+            PlaybackBackend::NetEase | PlaybackBackend::QQMusic => 122.0,
+            PlaybackBackend::AppleMusicNative
+            | PlaybackBackend::AppleMusicWeb
+            | PlaybackBackend::KuGou
+            | PlaybackBackend::Bilibili
+            | PlaybackBackend::Spotify
+            | PlaybackBackend::CustomSource => 54.0,
+            _ => 0.0,
+        }
+    }
+
+    pub(in crate::app_ui) fn draw_source_download_quality_row(
+        &mut self,
+        r: &mut D2DRenderer,
+        row: RectF,
+        backend: PlaybackBackend,
+    ) {
+        let s = &self.settings;
+        let kind = RowKind::Next;
+        match backend {
+            PlaybackBackend::NetEase => {
+                let cur = s.download_netease_quality;
+                let items = NetEaseQuality::ALL
+                    .map(|q| (q.label(), cur == q, UiAction::SetDownloadNetEaseQuality(q)));
+                self.draw_two_line_quality_row_titled(r, row, "下载音质", items);
+            }
+            PlaybackBackend::QQMusic => {
+                let cur = s.download_qq_quality;
+                let items = QQQuality::ALL
+                    .map(|q| (q.label(), cur == q, UiAction::SetDownloadQQQuality(q)));
+                self.draw_two_line_quality_row_titled(r, row, "下载音质", items);
+            }
+            PlaybackBackend::KuGou => {
+                let cur = s.download_kugou_quality;
+                let items = KuGouQuality::ALL
+                    .map(|q| (q.label(), cur == q, UiAction::SetDownloadKuGouQuality(q)));
+                self.draw_settings_segmented_row(r, row, kind, "下载音质", 440.0, items);
+            }
+            PlaybackBackend::Bilibili => {
+                let cur = s.download_bili_quality;
+                let items = BilibiliQuality::ALL
+                    .map(|q| (q.label(), cur == q, UiAction::SetDownloadBiliQuality(q)));
+                self.draw_settings_segmented_row(r, row, kind, "下载音质", 460.0, items);
+            }
+            PlaybackBackend::Spotify => {
+                let cur = s.download_spotify_quality;
+                let items = SpotifyQuality::ALL
+                    .map(|q| (q.label(), cur == q, UiAction::SetDownloadSpotifyQuality(q)));
+                self.draw_settings_segmented_row(r, row, kind, "下载音质", 300.0, items);
+            }
+            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+                let cur = s.download_apple_music_quality;
+                let items = crate::backends::AppleMusicDownloadQuality::ALL
+                    .map(|q| (q.label(), cur == q, UiAction::SetDownloadAppleMusicQuality(q)));
+                self.draw_settings_segmented_row(r, row, kind, "下载音质", 380.0, items);
+            }
+            PlaybackBackend::CustomSource => {
+                let cur = s.download_custom_source_quality;
+                let items = crate::custom_sources::CustomSourceQuality::ALL
+                    .map(|q| (q.label(), cur == q, UiAction::SetDownloadCustomSourceQuality(q)));
+                self.draw_settings_segmented_row(r, row, kind, "下载音质", 420.0, items);
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::app_ui) fn effective_download_quality_settings_backend(&self) -> PlaybackBackend {
+        let pick = self
+            .download_quality_settings_backend
+            .unwrap_or(self.settings.playback_backend);
+        match pick {
+            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+                PlaybackBackend::AppleMusicNative
+            }
+            PlaybackBackend::NetEase
+            | PlaybackBackend::QQMusic
+            | PlaybackBackend::KuGou
+            | PlaybackBackend::Bilibili
+            | PlaybackBackend::Spotify
+            | PlaybackBackend::CustomSource => pick,
+            _ => PlaybackBackend::AppleMusicNative,
+        }
+    }
+
+    /// Per-platform download quality selector card (Settings > Library and Custom Source Home).
+    pub(in crate::app_ui) fn draw_download_quality_card(
+        &mut self,
+        r: &mut D2DRenderer,
+        cx: f32,
+        y: f32,
+        cw: f32,
+        view_h: f32,
+    ) -> f32 {
+        const PLATFORMS_ROW1: [PlaybackBackend; 4] = [
+            PlaybackBackend::AppleMusicNative,
+            PlaybackBackend::NetEase,
+            PlaybackBackend::QQMusic,
+            PlaybackBackend::KuGou,
+        ];
+        const PLATFORMS_ROW2: [PlaybackBackend; 3] = [
+            PlaybackBackend::Bilibili,
+            PlaybackBackend::Spotify,
+            PlaybackBackend::CustomSource,
+        ];
+        let selected = self.effective_download_quality_settings_backend();
+        let tabs_h = 86.0f32;
+        let is_two_line = matches!(selected, PlaybackBackend::NetEase | PlaybackBackend::QQMusic);
+        let q_h = if is_two_line { 104.0 } else { 52.0 };
+        let h = tabs_h + q_h;
+        let total = group_height("下载音质", h, 0.0);
+        if on_screen(y, total, view_h) {
+            let cy = Self::draw_settings_card(r, cx, y, cw, "下载音质", h);
+            let row1 = PLATFORMS_ROW1.map(|be| {
+                (
+                    be.display_name(),
+                    selected == be,
+                    UiAction::SetDownloadQualitySettingsBackend(be),
+                )
+            });
+            let row2 = PLATFORMS_ROW2.map(|be| {
+                (
+                    be.display_name(),
+                    selected == be,
+                    UiAction::SetDownloadQualitySettingsBackend(be),
+                )
+            });
+            self.draw_ipad_segmented(
+                r,
+                RectF::new(cx + 18.0, cy + 10.0, cw - 36.0, 30.0),
+                row1,
+                11.6,
+                false,
+            );
+            self.draw_ipad_segmented(
+                r,
+                RectF::new(cx + 18.0, cy + 46.0, cw - 36.0, 30.0),
+                row2,
+                11.6,
+                false,
+            );
+            let qy = cy + tabs_h;
+            Self::draw_ipad_divider(r, cx, cw, qy);
+            let s = &self.settings;
+            match selected {
+                PlaybackBackend::NetEase => {
+                    let cur = s.download_netease_quality;
+                    let mut items = NetEaseQuality::ALL
+                        .map(|q| (q.label(), cur == q, UiAction::SetDownloadNetEaseQuality(q)))
+                        .into_iter();
+                    for line in 0..2 {
+                        let four: [_; 4] = std::array::from_fn(|_| items.next().expect("8 tiers"));
+                        self.draw_ipad_segmented(
+                            r,
+                            RectF::new(cx + 18.0, qy + 10.0 + line as f32 * 38.0, cw - 36.0, 32.0),
+                            four,
+                            11.6,
+                            false,
+                        );
+                    }
+                    r.draw_text(
+                        "无对应规格时自动降级",
+                        RectF::new(cx + 18.0, qy + 84.0, cw - 36.0, 16.0),
+                        11.2,
+                        400,
+                        Self::settings_note_color(),
+                        TextAlign::Right,
+                        true,
+                        false,
+                    );
+                }
+                PlaybackBackend::QQMusic => {
+                    let cur = s.download_qq_quality;
+                    let mut items = QQQuality::ALL
+                        .map(|q| (q.label(), cur == q, UiAction::SetDownloadQQQuality(q)))
+                        .into_iter();
+                    for line in 0..2 {
+                        let four: [_; 4] = std::array::from_fn(|_| items.next().expect("8 tiers"));
+                        self.draw_ipad_segmented(
+                            r,
+                            RectF::new(cx + 18.0, qy + 10.0 + line as f32 * 38.0, cw - 36.0, 32.0),
+                            four,
+                            11.6,
+                            false,
+                        );
+                    }
+                    r.draw_text(
+                        "无对应规格时自动降级",
+                        RectF::new(cx + 18.0, qy + 84.0, cw - 36.0, 16.0),
+                        11.2,
+                        400,
+                        Self::settings_note_color(),
+                        TextAlign::Right,
+                        true,
+                        false,
+                    );
+                }
+                PlaybackBackend::KuGou => {
+                    let cur = s.download_kugou_quality;
+                    let items = KuGouQuality::ALL
+                        .map(|q| (q.label(), cur == q, UiAction::SetDownloadKuGouQuality(q)));
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, qy + 10.0, cw - 36.0, 32.0),
+                        items,
+                        11.6,
+                        false,
+                    );
+                }
+                PlaybackBackend::Bilibili => {
+                    let cur = s.download_bili_quality;
+                    let items = BilibiliQuality::ALL
+                        .map(|q| (q.label(), cur == q, UiAction::SetDownloadBiliQuality(q)));
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, qy + 10.0, cw - 36.0, 32.0),
+                        items,
+                        11.6,
+                        false,
+                    );
+                }
+                PlaybackBackend::Spotify => {
+                    let cur = s.download_spotify_quality;
+                    let items = SpotifyQuality::ALL
+                        .map(|q| (q.label(), cur == q, UiAction::SetDownloadSpotifyQuality(q)));
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, qy + 10.0, cw - 36.0, 32.0),
+                        items,
+                        11.6,
+                        false,
+                    );
+                }
+                PlaybackBackend::CustomSource => {
+                    let cur = s.download_custom_source_quality;
+                    let items = crate::custom_sources::CustomSourceQuality::ALL
+                        .map(|q| (q.label(), cur == q, UiAction::SetDownloadCustomSourceQuality(q)));
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, qy + 10.0, cw - 36.0, 32.0),
+                        items,
+                        11.6,
+                        false,
+                    );
+                }
+                _ => {
+                    let cur = s.download_apple_music_quality;
+                    let items = crate::backends::AppleMusicDownloadQuality::ALL
+                        .map(|q| (q.label(), cur == q, UiAction::SetDownloadAppleMusicQuality(q)));
+                    self.draw_ipad_segmented(
+                        r,
+                        RectF::new(cx + 18.0, qy + 10.0, cw - 36.0, 32.0),
+                        items,
+                        11.6,
+                        false,
+                    );
+                }
+            }
+        }
+        y + total
     }
 
     fn draw_apple_music_account(
@@ -2989,6 +3266,7 @@ impl AppUi {
         let show_atmos = atmos != 10;
         let h = 54.0
             + 54.0
+            + 54.0
             + if connected { DEP_H } else { 0.0 }
             + NOTE_H
             + if exclusive { NOTE_H + DEP_H } else { 0.0 }
@@ -3018,6 +3296,7 @@ impl AppUi {
                 (label, on, UiAction::SetStreamingQuality { lossless, quality })
             }),
         );
+        self.draw_source_download_quality_row(r, next(54.0), PlaybackBackend::AppleMusicNative);
         let builtin = self.settings.use_builtin_service;
         self.draw_settings_segmented_row(
             r,
@@ -3328,6 +3607,7 @@ impl AppUi {
         y += group_height(header, h, 0.0);
 
         let y = self.draw_downloads_section(r, cx, y, cw, view_h);
+        let y = self.draw_download_quality_card(r, cx, y, cw, view_h);
         self.draw_download_tag_options_card(r, cx, y, cw, view_h)
     }
 

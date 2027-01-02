@@ -107,6 +107,7 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Add in-app local audio metadata editor (title, artist, album, album artist, year, track number, and cover art, with optional rematch after saving).
 - Add official Apple Podcasts source (top charts, show and episode search, RSS feeds, local subscriptions, streaming, and episode downloads).
 - Add album art preview for the Windows taskbar thumbnail and Alt+Tab switcher with a toggle under Settings → Appearance → Material & Window (contributor: @EmoXW).
+- Add per-platform Download Quality settings matching each platform's own audio quality tiers.
 - And many more improvements.
 
 ### Bug Fixes
@@ -145,6 +146,7 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 ### Other Changes
 - Align lyrics backdrop colors and timing with Apple Music for macOS (contributor: @ShiomiMio).
 - Change Previous-track restart threshold from 4s to 3s (contributor: @ShiomiMio).
+- Reorganize Apple Music player bar and More popover menus: remove the favorite button from the player bar, fold Favorite into the "Add to" submenu alongside Library and playlists, unify "Go to" into a cascading submenu, and fold Sleep Timer presets into a submenu.
 - Enlarge inline Settings login QR codes and refine dark module rendering.
 - Slightly brighten the standard (high-precision) lyrics backdrop between the previous dark output and Legacy mode while keeping bright-cover anti-flash protection.
 - Reorganize Lyrics `•••` menu: fold "Add to Library" into "Add to…", move "Lyrics Offset" into the "Lyrics" submenu, and expand matched/selectable lyrics sources inline.

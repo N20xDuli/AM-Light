@@ -104,6 +104,7 @@ pub enum DownloadStreamSpec {
     /// Resolve dynamically using track ID prefix (CustomSource / NetEase / QQ / Bilibili).
     ResolveByTrack {
         quality: String,
+        apple_music_quality: crate::backends::AppleMusicDownloadQuality,
         netease_cookie: Option<String>,
         netease_quality: crate::backends::NetEaseQuality,
         qq_cookie: Option<String>,
@@ -450,6 +451,7 @@ enum AppleMusicDownloadAttempt {
 async fn try_download_apple_music_native_to_part(
     track: &AgentTrackInput,
     target_dir: &Path,
+    apple_music_quality: crate::backends::AppleMusicDownloadQuality,
     cancel: Arc<AtomicBool>,
     task_id: u64,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -465,9 +467,13 @@ async fn try_download_apple_music_native_to_part(
     if let Err(e) = runtime.session_state_for(None).await {
         return AppleMusicDownloadAttempt::Fallback(e.user_message());
     }
-    let ask = crate::app_ui::runtime_ctx::native_am_quality_ask_for_prefetch(&track.id);
-    let stereo_fallback_ask = crate::am_native::engine::QualityAsk {
-        level: ask.level,
+    let ask = crate::am_native::engine::QualityAsk {
+        level: apple_music_quality.native_quality_level(),
+        atmos: crate::am_native::engine::AtmosMode::Off,
+        binaural: false,
+    };
+    let lossless_fallback_ask = crate::am_native::engine::QualityAsk {
+        level: crate::am_native::engine::QualityLevel::Lossless,
         atmos: crate::am_native::engine::AtmosMode::Off,
         binaural: false,
     };
@@ -483,18 +489,38 @@ async fn try_download_apple_music_native_to_part(
     {
         Ok(s) => s,
         Err(first_err)
-            if ask.binaural
-                || matches!(
-                    ask.level,
-                    crate::am_native::engine::QualityLevel::Lossless
-                        | crate::am_native::engine::QualityLevel::HiRes
-                ) =>
+            if matches!(ask.level, crate::am_native::engine::QualityLevel::HiRes) =>
         {
             match crate::am_native::store_playback::resolve_stream(
                 &runtime,
                 None,
                 adam_id,
-                stereo_fallback_ask,
+                lossless_fallback_ask,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => match crate::am_native::store_playback::resolve_stream(
+                    &runtime,
+                    None,
+                    adam_id,
+                    high_fallback_ask,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(_) => return AppleMusicDownloadAttempt::Fallback(first_err.user_message()),
+                },
+            }
+        }
+        Err(first_err)
+            if matches!(ask.level, crate::am_native::engine::QualityLevel::Lossless) =>
+        {
+            match crate::am_native::store_playback::resolve_stream(
+                &runtime,
+                None,
+                adam_id,
+                high_fallback_ask,
             )
             .await
             {
@@ -540,7 +566,7 @@ async fn try_download_apple_music_native_to_part(
                 resolved.audio_codec,
                 crate::am_native::hls::AudioCodec::Ec3 | crate::am_native::hls::AudioCodec::Ac3
             ) {
-                stereo_fallback_ask
+                lossless_fallback_ask
             } else {
                 high_fallback_ask
             };
@@ -619,6 +645,7 @@ async fn resolve_download_stream(
         DownloadStreamSpec::Resolved(stream) => Ok(stream.clone()),
         DownloadStreamSpec::ResolveByTrack {
             quality,
+            apple_music_quality: _,
             netease_cookie,
             netease_quality,
             qq_cookie,
@@ -1265,12 +1292,18 @@ where
         );
         notify();
 
-        let is_am_track = matches!(&spec, DownloadStreamSpec::ResolveByTrack { .. })
-            && is_apple_music_candidate_track(&track);
-        let part_res: Result<(PathBuf, PathBuf), String> = if is_am_track {
+        let am_download_quality = match &spec {
+            DownloadStreamSpec::ResolveByTrack {
+                apple_music_quality,
+                ..
+            } if is_apple_music_candidate_track(&track) => Some(*apple_music_quality),
+            _ => None,
+        };
+        let part_res: Result<(PathBuf, PathBuf), String> = if let Some(am_q) = am_download_quality {
             match try_download_apple_music_native_to_part(
                 &track,
                 &target_dir,
+                am_q,
                 Arc::clone(&cancel),
                 task_id,
                 Arc::clone(&notify) as Arc<dyn Fn() + Send + Sync>,
@@ -1280,8 +1313,9 @@ where
                 AppleMusicDownloadAttempt::Downloaded(pair) => Ok(pair),
                 AppleMusicDownloadAttempt::Cancelled => Err("CANCELLED".to_string()),
                 AppleMusicDownloadAttempt::Fallback(_reason) => {
+                    let fb_q = am_q.custom_source_fallback_str();
                     let fallback_stream =
-                        match super::resolve_track_stream_for_download(&track, &quality).await {
+                        match super::resolve_track_stream_for_download(&track, fb_q).await {
                             Ok(stream) => Ok(stream),
                             Err(_) => crate::leno_downloader::resolve_cross_source_lossless(
                                 &track.name,

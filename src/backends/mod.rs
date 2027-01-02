@@ -1101,6 +1101,94 @@ impl BilibiliQuality {
     }
 }
 
+/// Download audio quality tier for Apple Music (matches the streaming quality tiers in Settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AppleMusicDownloadQuality {
+    HighAac,
+    #[default]
+    Lossless,
+    HiRes,
+}
+
+impl AppleMusicDownloadQuality {
+    pub const ALL: [Self; 3] = [Self::HiRes, Self::Lossless, Self::HighAac];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HiRes => "Hi-Res 24/192",
+            Self::Lossless => "无损 24/48",
+            Self::HighAac => "高质量 AAC",
+        }
+    }
+
+    pub fn api_str(self) -> &'static str {
+        match self {
+            Self::HiRes => "hires",
+            Self::Lossless => "lossless",
+            Self::HighAac => "aac",
+        }
+    }
+
+    pub fn custom_source_fallback_str(self) -> &'static str {
+        match self {
+            Self::HiRes => "flac24bit",
+            Self::Lossless => "flac",
+            Self::HighAac => "320k",
+        }
+    }
+
+    #[cfg(feature = "full-app")]
+    pub fn native_quality_level(self) -> crate::am_native::engine::QualityLevel {
+        match self {
+            Self::HiRes => crate::am_native::engine::QualityLevel::HiRes,
+            Self::Lossless => crate::am_native::engine::QualityLevel::Lossless,
+            Self::HighAac => crate::am_native::engine::QualityLevel::High,
+        }
+    }
+}
+
+impl NetEaseQuality {
+    pub fn custom_source_fallback_str(self) -> &'static str {
+        match self {
+            Self::Standard => "128k",
+            Self::ExHigh => "320k",
+            Self::Lossless => "flac",
+            Self::HiRes | Self::JyEffect | Self::Sky | Self::Dolby | Self::JyMaster => "flac24bit",
+        }
+    }
+}
+
+impl QQQuality {
+    pub fn custom_source_fallback_str(self) -> &'static str {
+        match self {
+            Self::M4a | Self::Mp3_128 => "128k",
+            Self::Mp3_320 => "320k",
+            Self::Flac => "flac",
+            Self::HiRes | Self::Atmos2 | Self::Atmos51 | Self::Master => "flac24bit",
+        }
+    }
+}
+
+impl KuGouQuality {
+    pub fn custom_source_fallback_str(self) -> &'static str {
+        match self {
+            Self::Mp3_128 => "128k",
+            Self::Mp3_320 => "320k",
+            Self::Flac => "flac",
+            Self::HiRes => "flac24bit",
+        }
+    }
+}
+
+impl SpotifyQuality {
+    pub fn custom_source_fallback_str(self) -> &'static str {
+        match self {
+            Self::Standard128 => "128k",
+            Self::High256 => "320k",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LocalSourceKind {
     #[default]

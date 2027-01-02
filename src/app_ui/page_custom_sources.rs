@@ -205,13 +205,65 @@ impl AppUi {
             }
         }
         let target_dir = downloader::resolve_download_dir(&self.settings.download_dir);
-        let quality = self.settings.custom_source_quality.api_str().to_string();
-        let (ne_ck, ne_q) = runtime_ctx::netease_stream_creds();
-        let (qq_ck, qq_q) = runtime_ctx::qq_stream_creds();
-        let (kg_ck, kg_q) = runtime_ctx::kugou_stream_creds();
-        let (bili_ck, bili_q, bili_cdn, bili_dolby) = runtime_ctx::bili_stream_creds();
+        let (ne_ck, _) = runtime_ctx::netease_stream_creds();
+        let (qq_ck, _) = runtime_ctx::qq_stream_creds();
+        let (kg_ck, _) = runtime_ctx::kugou_stream_creds();
+        let (bili_ck, _, bili_cdn, bili_dolby) = runtime_ctx::bili_stream_creds();
+        let ne_q = self.settings.download_netease_quality;
+        let qq_q = self.settings.download_qq_quality;
+        let kg_q = self.settings.download_kugou_quality;
+        let bili_q = self.settings.download_bili_quality;
+        let am_q = self.settings.download_apple_music_quality;
+        let sp_q = self.settings.download_spotify_quality;
+        let cs_q = self.settings.download_custom_source_quality;
+
+        let tid = track.id.trim();
+        let (resolve_q, display_quality) = if tid.starts_with("ne:")
+            || track.kind.as_deref() == Some("ne-song")
+        {
+            (
+                ne_q.custom_source_fallback_str().to_string(),
+                ne_q.label().to_string(),
+            )
+        } else if tid.starts_with("qq:") || track.kind.as_deref() == Some("qq-song") {
+            (
+                qq_q.custom_source_fallback_str().to_string(),
+                qq_q.label().to_string(),
+            )
+        } else if tid.starts_with("kg:") || track.kind.as_deref() == Some("kg-song") {
+            (
+                kg_q.custom_source_fallback_str().to_string(),
+                kg_q.label().to_string(),
+            )
+        } else if tid.starts_with("bili:") || track.kind.as_deref() == Some("bili-audio") {
+            (
+                cs_q.api_str().to_string(),
+                bili_q.label().to_string(),
+            )
+        } else if tid.starts_with("cs:") {
+            (
+                cs_q.api_str().to_string(),
+                cs_q.label().to_string(),
+            )
+        } else if tid.starts_with("sp:") {
+            (
+                sp_q.custom_source_fallback_str().to_string(),
+                sp_q.label().to_string(),
+            )
+        } else if !tid.contains(':') && !tid.is_empty() && tid.bytes().all(|b| b.is_ascii_digit()) {
+            (
+                am_q.custom_source_fallback_str().to_string(),
+                am_q.label().to_string(),
+            )
+        } else {
+            (
+                cs_q.api_str().to_string(),
+                cs_q.label().to_string(),
+            )
+        };
         let spec = downloader::DownloadStreamSpec::ResolveByTrack {
-            quality: quality.clone(),
+            quality: resolve_q,
+            apple_music_quality: am_q,
             netease_cookie: ne_ck,
             netease_quality: ne_q,
             qq_cookie: qq_ck,
@@ -229,7 +281,7 @@ impl AppUi {
             self.rt.handle(),
             track.clone(),
             target_dir,
-            quality,
+            display_quality,
             spec,
             Some(tag_cfg),
             move || {
@@ -322,6 +374,7 @@ impl AppUi {
 
         y = self.draw_custom_sources_section(r, cx, y, cw, view_h);
         y = self.draw_downloads_section(r, cx, y, cw, view_h);
+        y = self.draw_download_quality_card(r, cx, y, cw, view_h);
         self.draw_download_tag_options_card(r, cx, y, cw, view_h)
     }
 

@@ -21290,14 +21290,16 @@ fn dec19_settings_overlay_vs_lyrics_detached_and_popover_order_and_d2d_proofs() 
     let y_artist = find_y(|a| {
         matches!(
             a,
-            UiAction::ToggleMorePopoverArtistSubmenu | UiAction::GoToArtistExact(_)
+            UiAction::ToggleMorePopoverGotoSubmenu
+                | UiAction::ToggleMorePopoverArtistSubmenu
+                | UiAction::GoToArtistExact(_)
         )
     });
-    let y_sleep = find_y(|a| matches!(a, UiAction::SetSleepTimer(15)));
+    let y_sleep = find_y(|a| matches!(a, UiAction::ToggleMorePopoverSleepSubmenu));
     let y_settings = find_y(|a| matches!(a, UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Audio)));
     assert!(
         y_vol > y_dl && y_dl > y_artist && y_artist > y_sleep && y_sleep > y_settings,
-        "More popover must order bottom-to-top: Volume({y_vol}) > Lyrics({y_dl}) > Artist({y_artist}) > Sleep({y_sleep}) > Settings({y_settings})"
+        "More popover must order bottom-to-top: Volume({y_vol}) > Lyrics({y_dl}) > GoTo({y_artist}) > Sleep({y_sleep}) > Settings({y_settings})"
     );
     if let Some(d) = &out_dir {
         r.save_backbuffer_to_png(&d.join("05_more_popover_reordered_dark.png"))

@@ -5749,7 +5749,8 @@ impl AppUi {
         // What fits: the title keeps `MINI_META_MIN_W`, extras give way one after another.
         let sleep_badge_opt = self.sleep_timer.short_badge();
         let show_bili_video_pill = self.is_playing_bilibili_track();
-        let show_like_btn = self.can_like_current_netease_or_am_track();
+        let show_like_btn = self.can_like_current_netease_or_am_track()
+            && !self.effective_playing_backend().is_apple_music();
         let like_pill_w = if show_like_btn { 36.0 } else { 0.0 };
         let volume_expanded = self.settings.player_bar_volume_expanded;
         let volume_slot_w = if volume_expanded {
