@@ -1798,6 +1798,10 @@ pub struct LyricsViewState {
     last_draw_artist_rect: RectF,
     pub last_draw_dots_btn_rect: RectF,
     pub last_draw_translate_btn_rect: RectF,
+    /// Suppresses resting `•••` icon while the Blossom menu animation owns the glyph.
+    pub hide_more_dots_for_menu: bool,
+    /// Suppresses resting translate icon while the Blossom menu animation owns the glyph.
+    pub hide_translate_for_menu: bool,
     last_draw_progress_area_rect: RectF,
     last_draw_right_col_rect: RectF,
     last_draw_had_motion_cover: bool,
@@ -1981,6 +1985,8 @@ impl Default for LyricsViewState {
             last_draw_artist_rect: RectF::default(),
             last_draw_dots_btn_rect: RectF::default(),
             last_draw_translate_btn_rect: RectF::default(),
+            hide_more_dots_for_menu: false,
+            hide_translate_for_menu: false,
             last_draw_progress_area_rect: RectF::default(),
             last_draw_right_col_rect: RectF::default(),
             last_draw_had_motion_cover: false,
@@ -3996,33 +4002,29 @@ impl LyricsViewState {
         let plus_on = self.blossom_cfg.enabled;
         self.last_draw_dots_btn_rect = dots_btn;
         let dots_h = self.controls.hover(LyricsControl::More);
-        let dots_plate = self.controls.plate_alpha(LyricsControl::More, 0.10, 0.0, 0.20);
-        r.with_plus_lighter(plus_on, |r| {
-            if dots_plate > 0.004 {
-                r.fill_rounded_rect(
-                    dots_btn,
-                    dots_btn.h * 0.5,
-                    Color::rgba(255, 255, 255, dots_plate),
+        let dots_down = self.controls.press(LyricsControl::More) > 0.5;
+        if !self.hide_more_dots_for_menu {
+            r.with_plus_lighter(plus_on, |r| {
+                let press_mul = if dots_down { 0.75 } else { 1.0 };
+                r.draw_icon(
+                    SfIcon::MoreDots,
+                    centered_square(
+                        dots_btn,
+                        dots_btn.w * 0.54 * self.controls.glyph_scale(LyricsControl::More),
+                    ),
+                    Color::rgba(
+                        255,
+                        255,
+                        255,
+                        (if plus_on {
+                            0.58 + 0.42 * dots_h
+                        } else {
+                            0.68 + 0.32 * dots_h
+                        }) * press_mul,
+                    ),
                 );
-            }
-            r.draw_icon(
-                SfIcon::MoreDots,
-                centered_square(
-                    dots_btn,
-                    dots_btn.w * 0.54 * self.controls.glyph_scale(LyricsControl::More),
-                ),
-                Color::rgba(
-                    255,
-                    255,
-                    255,
-                    if plus_on {
-                        0.58 + 0.42 * dots_h
-                    } else {
-                        0.68 + 0.32 * dots_h
-                    },
-                ),
-            );
-        });
+            });
+        }
         self.hit_zones.push(LyricsHitZone {
             rect: min_target(dots_btn, 32.0),
             action: LyricsHitAction::OpenMoreMenu(dots_btn),
@@ -4804,8 +4806,11 @@ impl LyricsViewState {
             (cmt_r, SfIcon::Comment, false, LyricsHitAction::OpenComments),
             (dots_r, SfIcon::MoreDots, false, LyricsHitAction::OpenMoreMenu(dots_r)),
         ] {
+            let is_dots = matches!(icon, SfIcon::MoreDots);
+            let hide_icon = (is_dots && self.hide_more_dots_for_menu)
+                || (matches!(icon, SfIcon::Translate) && self.hide_translate_for_menu);
             let hov = ur.contains(hovered_pt.0, hovered_pt.1);
-            if active || hov {
+            if !is_dots && !hide_icon && (active || hov) {
                 let fa = if active {
                     if hov { 0.28 } else { 0.22 }
                 } else if mouse_down {
@@ -4824,12 +4829,15 @@ impl LyricsViewState {
                     );
                 }
             }
-            let ic_col = if active || hov {
-                Color::rgba(255, 255, 255, 0.96)
-            } else {
-                Color::rgba(255, 255, 255, 0.68)
-            };
-            r.draw_icon(icon, ur.inset(6.8, 6.8), ic_col);
+            if !hide_icon {
+                let press_mul = if is_dots && hov && mouse_down { 0.75 } else { 1.0 };
+                let ic_col = if active || hov {
+                    Color::rgba(255, 255, 255, 0.96 * press_mul)
+                } else {
+                    Color::rgba(255, 255, 255, 0.68)
+                };
+                r.draw_icon(icon, ur.inset(6.8, 6.8), ic_col);
+            }
             self.hit_zones.push(LyricsHitZone {
                 rect: ur,
                 action: act,

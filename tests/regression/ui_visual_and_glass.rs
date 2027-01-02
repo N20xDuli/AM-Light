@@ -4865,3 +4865,317 @@ fn test_dev_lyrics_backdrops_and_about_channel_proof() {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn test_blossom_liquid_glass_menus_visual_qa() {
+    use am_light_lib::am_agent::AgentTrackInput;
+    use am_light_lib::app_ui::{
+        AppThemeMode, AppUi, ContextMenuTarget, MediaCardItem, PageRoute, UiAction,
+    };
+    use am_light_lib::d2d_renderer::D2DRenderer;
+    use am_light_lib::i18n::{set_active_language, AppLanguage};
+    use am_light_lib::lyrics::parse_lrc_lyrics;
+    use am_light_lib::lyrics_view::LyricsHitAction;
+    use am_light_lib::smtc::SmtcState;
+    use am_light_lib::theme::Theme;
+    use std::path::PathBuf;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+        WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+
+    unsafe extern "system" fn blossom_qa_wnd_proc(
+        h: HWND,
+        m: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+
+    let (w_px, h_px) = (1280u32, 800u32);
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cls = w!("AMLightBlossomMenuQaHost");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(blossom_qa_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            cls,
+            PCWSTR(w!("AM Light Blossom Menu QA").as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            w_px as i32,
+            h_px as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let qa_dir = std::env::var_os("AM_BLOSSOM_QA_DIR").map(PathBuf::from);
+    if let Some(ref dir) = qa_dir {
+        std::fs::create_dir_all(dir).expect("create AM_BLOSSOM_QA_DIR");
+    }
+
+    let mut r = D2DRenderer::new(hwnd, w_px, h_px, 1.0).expect("D2DRenderer::new");
+    let make_bmp = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> (u8, u8, u8)| -> Vec<u8> {
+        let row_stride = (w * 3).div_ceil(4) * 4;
+        let data_size = row_stride * h;
+        let file_size = 54 + data_size;
+        let mut out = vec![0u8; file_size as usize];
+        out[0..2].copy_from_slice(b"BM");
+        out[2..6].copy_from_slice(&file_size.to_le_bytes());
+        out[10..14].copy_from_slice(&54u32.to_le_bytes());
+        out[14..18].copy_from_slice(&40u32.to_le_bytes());
+        out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        out[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+        out[26..28].copy_from_slice(&1u16.to_le_bytes());
+        out[28..30].copy_from_slice(&24u16.to_le_bytes());
+        for y in 0..h {
+            let src_y = h - 1 - y;
+            for x in 0..w {
+                let (cr, cg, cb) = f(x, src_y);
+                let idx = (54 + y * row_stride + x * 3) as usize;
+                out[idx] = cb;
+                out[idx + 1] = cg;
+                out[idx + 2] = cr;
+            }
+        }
+        out
+    };
+    let art_url = "blossom://art/vivid".to_string();
+    let art_bmp = make_bmp(256, 256, &|x, y| {
+        let u = x as f32 / 255.0;
+        let v = y as f32 / 255.0;
+        let cr = (232.0 * (1.0 - u * 0.45) + 28.0 * v).clamp(0.0, 255.0) as u8;
+        let cg = (54.0 + 162.0 * u * (1.0 - v * 0.35)).clamp(0.0, 255.0) as u8;
+        let cb = (148.0 + 104.0 * v).clamp(0.0, 255.0) as u8;
+        (cr, cg, cb)
+    });
+    assert!(r.insert_artwork_bytes(art_url.clone(), &art_bmp, true));
+    assert!(r.insert_artwork_bytes(art_url.clone(), &art_bmp, false));
+
+    let mut ui = AppUi::new(0);
+    set_active_language(AppLanguage::ZhCn);
+    ui.settings.language = AppLanguage::ZhCn;
+    ui.settings.reduce_motion = false;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    r.set_light_mode(false);
+    ui.route = PageRoute::Home;
+    ui.smtc = SmtcState {
+        active: true,
+        title: "光影漫过棱镜的边缘".to_string(),
+        artist: "Studio Ensemble".to_string(),
+        album: "Liquid Glass Sessions".to_string(),
+        status: "Playing".to_string(),
+        position_sec: 48.0,
+        duration_sec: 224.0,
+        artwork_url: Some(art_url.clone()),
+        audio_quality: Some("高解析度无损 · 24-bit / 96kHz".to_string()),
+        volume: Some(0.75),
+        ..Default::default()
+    };
+    ui.hybrid_queue = (0..6)
+        .map(|i| AgentTrackInput {
+            id: format!("bq_{i}"),
+            name: format!("Crystal Track {}", i + 1),
+            artist_name: "Studio Ensemble".to_string(),
+            album_name: "Liquid Glass Sessions".to_string(),
+            artwork_url: Some(art_url.clone()),
+            duration_sec: 215.0,
+            ..Default::default()
+        })
+        .collect();
+    ui.hybrid_queue_active = true;
+    ui.home_albums = (0..4)
+        .map(|i| MediaCardItem {
+            id: format!("ba_{i}"),
+            kind: "albums".to_string(),
+            title: format!("Prism Album {}", i + 1),
+            subtitle: "Studio Ensemble".to_string(),
+            artwork_url: Some(art_url.clone()),
+            ..Default::default()
+        })
+        .collect();
+    ui.home_playlists = ui.home_albums.clone();
+    ui.current_lyrics_key = "blossom_qa_track".to_string();
+    ui.current_lyrics = parse_lrc_lyrics(
+        "[00:36.00]光影漫过棱镜的边缘\n\
+         [00:44.00]每一滴声音都在缓缓旋转\n\
+         [00:48.00]模糊之外是最清澈的折射\n\
+         [00:54.00]玻璃留住暮色与海风的重量\n\
+         [01:02.00]星光穿过曲率连续的弧面\n",
+        None,
+        "LRC",
+    );
+    ui.lyrics_loading = false;
+
+    let save = |ui: &mut AppUi, r: &mut D2DRenderer, name: &str| {
+        if let Some(ref dir) = qa_dir {
+            r.pending_capture_path = Some(dir.join(name));
+        }
+        ui.step_and_render_ex(r, 0.001, false);
+    };
+
+    // 1. Lyrics View resting (clean borderless "..." button)
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.mouse_pos = (64.0, 30.0);
+    for _ in 0..16 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let dots = ui.lyrics_view.last_draw_dots_btn_rect;
+    assert!(dots.w >= 20.0 && dots.h >= 20.0, "dots button must be laid out: {dots:?}");
+    assert!(!ui.lyrics_view.hide_more_dots_for_menu);
+    save(&mut ui, &mut r, "01_lyrics_resting.png");
+
+    // 2. Open Lyrics "..." menu -> verify frame-0 single-icon handoff + t=45ms
+    ui.handle_lyrics_action(LyricsHitAction::OpenMoreMenu(dots));
+    assert!(
+        matches!(ui.context_menu.as_ref().map(|m| &m.target), Some(ContextMenuTarget::NowPlaying))
+    );
+    ui.step_and_render_ex(&mut r, 0.005, false);
+    assert!(
+        ui.lyrics_view.hide_more_dots_for_menu,
+        "resting dots icon MUST be hidden from frame 0 of opening"
+    );
+    ui.step_and_render_ex(&mut r, 0.015, false);
+    ui.step_and_render_ex(&mut r, 0.015, false);
+    ui.step_and_render_ex(&mut r, 0.015, false);
+    save(&mut ui, &mut r, "02_lyrics_open_t45ms.png");
+
+    // 3. Mid-open t ~ 110ms
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(ui.lyrics_view.hide_more_dots_for_menu);
+    // Mid-open click on original dots anchor must hit CloseContextMenu (never a row action!)
+    let top_hit = ui
+        .hit_regions
+        .iter()
+        .rev()
+        .find(|hr| hr.rect.contains(dots.center_x(), dots.center_y()))
+        .map(|hr| &hr.action);
+    assert!(
+        matches!(top_hit, Some(UiAction::CloseContextMenu)),
+        "mid-open click on dots button must interrupt via CloseContextMenu, got {top_hit:?}"
+    );
+    save(&mut ui, &mut r, "03_lyrics_open_t110ms.png");
+
+    // 4. Mid-open double-click interruption reversal capture
+    ui.execute_action(UiAction::CloseContextMenu);
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(ui.lyrics_view.hide_more_dots_for_menu, "resting dots stay hidden during mid-open reversal");
+    save(&mut ui, &mut r, "05_lyrics_mid_open_reverse.png");
+    for _ in 0..55 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(!ui.lyrics_view.hide_more_dots_for_menu, "dots icon returns once reversal settles closed");
+
+    // 5. Full open -> settled Dark Mode top-left placement
+    ui.handle_lyrics_action(LyricsHitAction::OpenMoreMenu(dots));
+    for _ in 0..60 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    let menu_r = ui.context_menu.as_ref().expect("open NowPlaying menu").menu_rect;
+    let dots_cx = dots.center_x();
+    let dots_cy = dots.center_y();
+    let anc_r = (dots_cx + 16.0).min(w_px as f32 - 8.0);
+    let anc_b = dots_cy + 16.0;
+    assert!(
+        (menu_r.right() - anc_r).abs() < 4.0,
+        "top-left placement right edge should align with 32x32 anchor: menu={menu_r:?}, dots={dots:?}"
+    );
+    if anc_b - menu_r.h >= 8.0 {
+        assert!(
+            (menu_r.bottom() - anc_b).abs() < 4.0,
+            "top-left placement bottom edge should align with 32x32 anchor: menu={menu_r:?}, dots={dots:?}"
+        );
+    }
+    save(&mut ui, &mut r, "04_lyrics_settled_open_dark.png");
+
+    // 6. Full close -> mid-close t=240ms + settled closed
+    ui.execute_action(UiAction::CloseContextMenu);
+    for _ in 0..14 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        ui.lyrics_view.hide_more_dots_for_menu,
+        "resting dots icon MUST remain hidden during mid-close droplet retraction"
+    );
+    save(&mut ui, &mut r, "06_lyrics_mid_close_t240ms.png");
+    for _ in 0..60 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    assert!(
+        !ui.lyrics_view.hide_more_dots_for_menu,
+        "resting dots icon MUST reappear cleanly once settled_closed"
+    );
+    save(&mut ui, &mut r, "07_lyrics_settled_closed.png");
+
+    // 7. Main window More popover (Dark Mode, visible player bar button)
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+    for _ in 0..10 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    ui.execute_action(UiAction::ToggleMorePopover);
+    for _ in 0..55 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    save(&mut ui, &mut r, "08_main_more_popover_dark.png");
+
+    // 8. Main window More popover (Light Mode)
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    r.set_light_mode(true);
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    save(&mut ui, &mut r, "09_main_more_popover_light.png");
+
+    // 9. Queue popover mid-open liquid morph
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    r.set_light_mode(false);
+    ui.execute_action(UiAction::ToggleMorePopover);
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    ui.execute_action(UiAction::ToggleQueuePopover);
+    for _ in 0..6 {
+        ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+    }
+    save(&mut ui, &mut r, "10_queue_popover_mid_open.png");
+
+    assert_eq!(
+        r.total_d2d_end_draw_errors(),
+        0,
+        "ZERO Direct2D EndDraw errors allowed across Blossom menu QA"
+    );
+
+    set_active_language(AppLanguage::ZhCn);
+    Theme::set_light_mode(false);
+    drop(r);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}

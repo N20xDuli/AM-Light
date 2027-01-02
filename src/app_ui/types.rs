@@ -3291,14 +3291,89 @@ pub(in crate::app_ui) fn plain_menu_progress_at_alpha(alpha: f32, closing: bool)
     hi
 }
 
-/// How the content of a menu is being drawn, from `begin_liquid_glass_more_content` to
-/// `end_popover_morph_content`.
+/// Identifies which popover's 16-spring Blossom morph slot to advance or render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app_ui) enum BlossomMenuId {
+    Context,
+    ContextSubmenu,
+    More,
+    MoreSubmenu,
+    Queue,
+    Output,
+    Volume,
+    Footer,
+    LocalMore,
+    LocalPlaylist,
+}
+
+/// Dedicated 16-spring `LyricsBlossom.exe` morph slots for every AM-Light Liquid Glass menu.
+#[derive(Clone, Debug, Default)]
+pub(in crate::app_ui) struct BlossomMenus {
+    pub context: BlossomMenuSlot,
+    pub context_submenu: BlossomMenuSlot,
+    pub more: BlossomMenuSlot,
+    pub more_submenu: BlossomMenuSlot,
+    pub queue: BlossomMenuSlot,
+    pub output: BlossomMenuSlot,
+    pub volume: BlossomMenuSlot,
+    pub footer: BlossomMenuSlot,
+    pub local_more: BlossomMenuSlot,
+    pub local_playlist: BlossomMenuSlot,
+}
+
+impl BlossomMenus {
+    pub(in crate::app_ui) fn slot_mut(&mut self, id: BlossomMenuId) -> &mut BlossomMenuSlot {
+        match id {
+            BlossomMenuId::Context => &mut self.context,
+            BlossomMenuId::ContextSubmenu => &mut self.context_submenu,
+            BlossomMenuId::More => &mut self.more,
+            BlossomMenuId::MoreSubmenu => &mut self.more_submenu,
+            BlossomMenuId::Queue => &mut self.queue,
+            BlossomMenuId::Output => &mut self.output,
+            BlossomMenuId::Volume => &mut self.volume,
+            BlossomMenuId::Footer => &mut self.footer,
+            BlossomMenuId::LocalMore => &mut self.local_more,
+            BlossomMenuId::LocalPlaylist => &mut self.local_playlist,
+        }
+    }
+
+    pub(in crate::app_ui) fn any_animating(&self) -> bool {
+        self.context.is_animating()
+            || self.context_submenu.is_animating()
+            || self.more.is_animating()
+            || self.more_submenu.is_animating()
+            || self.queue.is_animating()
+            || self.output.is_animating()
+            || self.volume.is_animating()
+            || self.footer.is_animating()
+            || self.local_more.is_animating()
+            || self.local_playlist.is_animating()
+    }
+}
+
+/// How the content of a menu is being drawn, from `begin_liquid_glass_more_content` or
+/// `begin_unified_menu_popover` to `end_popover_morph_content`.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::app_ui) enum MenuContent {
     Settled,
     Moving { layer: bool },
     /// Into a picture of its own that is then blurred.
     Soft { rect: RectF, radius: f32, blur: f32, alpha: f32 },
+    /// Into the zero-copy DXGI-backed foreground surface for `shader_02.sksl` lensing.
+    Blossom {
+        guard: BlossomFgGuard,
+        anchor_icon: Option<(SfIcon, Color)>,
+    },
+}
+
+impl MenuContent {
+    #[inline]
+    pub(in crate::app_ui) fn skip_items(&self) -> bool {
+        match self {
+            MenuContent::Blossom { guard, .. } => guard.skip_items(),
+            _ => false,
+        }
+    }
 }
 
 /// The glass a menu grows out of: its button, or a drop where the pointer clicked.

@@ -1,10 +1,12 @@
 #![cfg(target_os = "windows")]
 
+use crate::blossom_menu_morph::BlossomMenuSnapshot;
 #[cfg(feature = "full-app")]
 use crate::custom_bg::{CustomBgConfig, CustomBgEngine, CustomBgMediaKind, CustomBgMode};
 use crate::liquid_glass_gpu::{
-    DitherAmbientParams, DitherSurfaceSlot, GlassBackdropSlot, GlassRenderError,
-    GlassSurfaceParams, LiquidGlassGpu, LiquidGlassTuning, SidebarCompositeParams,
+    BlossomFgParams, BlossomMenuGlassParams, DitherAmbientParams, DitherSurfaceSlot,
+    GlassBackdropSlot, GlassRenderError, GlassSurfaceParams, LiquidGlassGpu, LiquidGlassTuning,
+    SidebarCompositeParams,
 };
 use crate::theme::{Color, RectF, Theme};
 use std::cell::Cell;
@@ -395,6 +397,25 @@ pub use types::*;
 pub(crate) use types::{
     build_merged_custom_font_collection, probe_custom_font_file, register_gdi_private_font,
 };
+
+/// Guard returned by [`D2DRenderer::begin_blossom_menu_content`] and consumed by
+/// [`D2DRenderer::end_blossom_menu_content`].
+#[derive(Clone, Copy, Debug)]
+pub struct BlossomFgGuard {
+    pub(in crate::d2d_renderer) fg_rect_dip: RectF,
+    pub(in crate::d2d_renderer) fg_valid_w_px: u32,
+    pub(in crate::d2d_renderer) fg_valid_h_px: u32,
+    pub(in crate::d2d_renderer) snap: BlossomMenuSnapshot,
+    pub(in crate::d2d_renderer) pushed_items_opacity: bool,
+    skip_items: bool,
+}
+
+impl BlossomFgGuard {
+    #[inline]
+    pub fn skip_items(&self) -> bool {
+        self.skip_items
+    }
+}
 
 pub struct D2DRenderer {
     pub d2d_factory: ID2D1Factory1,

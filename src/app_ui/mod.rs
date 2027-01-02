@@ -18,9 +18,12 @@ use crate::backends::{
     PlatformReleaseSection, QQQuality, RepeatMode, ShelfMoreTarget, SpotifyQuality, WebAmStatus,
 };
 use crate::bilibili_api;
+use crate::blossom_menu_morph::{
+    compute_blossom_top_left_placement, normalize_anchor_32, BlossomMenuSlot,
+};
 use crate::custom_bg::{self, CustomBgConfig, CustomBgMediaKind, CustomBgMode};
 use crate::d2d_renderer::{
-    self, D2DRenderer, DerivedAlbumBackdrop, DirtyFramePlan, GlassBtnVariant,
+    self, BlossomFgGuard, D2DRenderer, DerivedAlbumBackdrop, DirtyFramePlan, GlassBtnVariant,
     BackdropStageView, LyricsBackdropConfig, LyricsBackdropStyle, LyricsLatinLetterSpacing, SfIcon, TextAlign, UiSurfaceStyle,
     BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM, BACKDROP_DIRTY_TOP,
 };
@@ -1041,6 +1044,7 @@ pub struct AppUi {
     pub output_device_popover_anim_t: f32,
     pub context_menu_anim_t: f32,
     menu_turns: MenuTurns,
+    pub(in crate::app_ui) blossom_menus: BlossomMenus,
     pub lt_modal_open_spring: lyrics::Spring1D,
     pub transfer_modal_open_spring: lyrics::Spring1D,
     pub update_modal_open_spring: lyrics::Spring1D,
