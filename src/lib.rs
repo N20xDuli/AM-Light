@@ -102,6 +102,8 @@ pub mod supporters;
 pub mod sync_guard;
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod taskbar_buttons;
+#[cfg(all(feature = "full-app", target_os = "windows"))]
+mod taskbar_preview;
 pub mod theme;
 #[cfg(feature = "full-app")]
 pub mod updater;
@@ -2349,6 +2351,13 @@ mod win_app {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            windows::Win32::UI::WindowsAndMessaging::WM_DWMSENDICONICTHUMBNAIL => {
+                if crate::taskbar_preview::show(hwnd, lparam).is_some() {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
             WM_ERASEBKGND => LRESULT(1),
 
             // Remove OS titlebar & non-client frame completely for custom rounded Liquid Glass window!
@@ -4956,7 +4965,12 @@ mod win_app {
                             }
                             animating = !is_minimized && ctx.ui.needs_continuous_animation();
                             let smtc = &ctx.ui.smtc;
-                            playback = Some((smtc.status == "Playing", !smtc.title.is_empty()));
+                            let has_song = !smtc.title.is_empty();
+                            let cover = smtc.artwork_url.as_deref()
+                                .filter(|key| has_song && !key.is_empty())
+                                .and_then(|key| ctx.renderer.get_cached_artwork_bitmap(key))
+                                .map(|bitmap| (ctx.renderer.dc.clone(), bitmap));
+                            playback = Some((smtc.status == "Playing", has_song, cover));
                         }
                     } else {
                         crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in main loop tick");
@@ -4967,7 +4981,8 @@ mod win_app {
 
                 // Only transition EcoQoS / timer-resolution guard on visible-animating <-> idle/minimized changes!
                 eco_qos_guard.apply(is_minimized, animating);
-                if let Some((playing, has_song)) = playback {
+                if let Some((playing, has_song, cover)) = playback {
+                    crate::taskbar_preview::sync(hwnd, cover);
                     crate::taskbar_buttons::sync(hwnd, playing, has_song);
                 }
 
