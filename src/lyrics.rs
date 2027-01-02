@@ -1109,6 +1109,10 @@ pub struct LyricsAnimator {
     pub blossom_cfg: crate::lyrics_blossom::BlossomMotionConfig,
     /// Disables depth-of-field blur on inactive lyric lines.
     pub disable_blur: bool,
+    /// True while playback is actively advancing (pauses Blossom row sweeps when false).
+    pub is_playing: bool,
+    /// True while the user is actively dragging a seek scrubber (`tau = 1/12s` smooth sweep catch-up).
+    pub is_scrubbing: bool,
     /// Lines take their place at once instead of gliding there.
     pub reduce_motion: bool,
     /// Lyrics without timing: evenly lit, and they stay where the user scrolled them.
@@ -1153,6 +1157,8 @@ impl Default for LyricsAnimator {
             lift_distance_scale: LyricsLiftDistance::Large.scale(),
             blossom_cfg: crate::lyrics_blossom::BlossomMotionConfig::default(),
             disable_blur: false,
+            is_playing: true,
+            is_scrubbing: false,
             reduce_motion: false,
             plain_text: false,
             column_fade: 1.0,
@@ -2029,9 +2035,15 @@ impl LyricsAnimator {
             st.rest_alpha.step(dt_clean);
             st.hover_blend.step(dt_clean);
 
-            // Unified +0.10s word time (`synced_playhead + 0.10`, identical to sweep!) with per-line `<0.50s` monotonic clamp
+            // In Blossom mode, feed exact calibrated acoustic time (0.0s headstart) because
+            // BlossomRowSweep already provides built-in feather lead; legacy mode keeps +0.10s.
+            let word_headstart = if self.blossom_cfg.enabled && !self.reduce_motion {
+                0.0
+            } else {
+                Self::SWEEP_HEADSTART_SEC
+            };
             let t_word = if is_sel {
-                let raw_tw = playhead_sec + Self::SWEEP_HEADSTART_SEC;
+                let raw_tw = playhead_sec + word_headstart;
                 let clamped = st.clamped_word_time(raw_tw);
                 st.max_word_t = clamped;
                 clamped
@@ -2039,7 +2051,7 @@ impl LyricsAnimator {
                 if playhead_sec + 0.80 < line.vocal_start_sec() {
                     st.max_word_t = -1.0;
                 }
-                playhead_sec + Self::SWEEP_HEADSTART_SEC
+                playhead_sec + word_headstart
             };
 
             // Step per-syllable & per-unit lift springs ONLY for active lines OR recently-active lines
@@ -2162,11 +2174,27 @@ impl LyricsAnimator {
                 let bg_units = line.bg_units_for_mode(self.latin_by_word);
                 st.blossom.ensure_synced(main_units, bg_units, self.latin_by_word);
                 let is_past = playhead_sec > line.vocal_end_sec();
-                if st.blossom_seen_seek_seq != self.clamp_reset_seq || !self.layout_initialized {
+                if self.is_scrubbing {
+                    st.blossom.sync_for_scrub(
+                        t_word,
+                        dt_clean as f64,
+                        is_sel,
+                        is_past,
+                        self.blossom_cfg,
+                    );
+                    st.blossom_seen_seek_seq = self.clamp_reset_seq;
+                } else if st.blossom_seen_seek_seq != self.clamp_reset_seq || !self.layout_initialized
+                {
                     st.blossom.sync_for_seek(t_word, is_sel, is_past, self.blossom_cfg);
                     st.blossom_seen_seek_seq = self.clamp_reset_seq;
                 } else {
-                    st.blossom.update(t_word, dt_clean as f64, is_sel, self.blossom_cfg);
+                    st.blossom.update_with_playing(
+                        t_word,
+                        dt_clean as f64,
+                        is_sel,
+                        self.is_playing,
+                        self.blossom_cfg,
+                    );
                 }
             } else if st.blossom.is_animating() {
                 st.blossom.clear();

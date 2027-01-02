@@ -22,6 +22,10 @@ pub const RING_SIZE: usize = 80;
 pub const BLOSSOM_FEATHER_DIP: f32 = 30.0;
 /// Native LyricsBlossom exit decay duration (seconds).
 pub const BLOSSOM_EXIT_SEC: f64 = 0.25;
+/// Native LyricsBlossom seek/scrubbing exponential smoothing time constant (`1/12 s ~= 83.3 ms`).
+pub const BLOSSOM_SWEEP_SEEK_TAU_SEC: f64 = 1.0 / 12.0;
+/// Native LyricsBlossom line-exit and pre-start rewind glide duration (seconds).
+pub const BLOSSOM_SWEEP_FINISH_SEC: f64 = 0.25;
 /// Maximum lift level (`0..=4` => `2.0..=6.0 dp`).
 pub const BLOSSOM_LIFT_LEVEL_MAX: u8 = 4;
 /// Default lift level (`2` => `4.0 dp`, clearly visible silky float).
@@ -29,7 +33,7 @@ pub const BLOSSOM_LIFT_LEVEL_DEFAULT: u8 = 2;
 /// Glow / HDR+ overdrive range and default.
 pub const BLOSSOM_GLOW_BOOST_MIN: f32 = 0.0;
 pub const BLOSSOM_GLOW_BOOST_MAX: f32 = 2.5;
-pub const BLOSSOM_GLOW_BOOST_DEFAULT: f32 = 1.6;
+pub const BLOSSOM_GLOW_BOOST_DEFAULT: f32 = 1.0;
 
 /// Native LyricsBlossom TrackInfo marquee speed (DIP/s, linear).
 pub const BLOSSOM_MARQUEE_SPEED_DIP_S: f32 = 60.0;
@@ -442,7 +446,7 @@ pub fn classify_word(
     let has_cjk_or_hangul = contains_cjk_or_hangul(trimmed);
 
     let eff_dur = if explicit_emphasis && !is_bg && !has_cj && char_count <= 7 {
-        duration.max(1.35)
+        duration.max(1.12)
     } else {
         duration
     };
@@ -467,12 +471,12 @@ pub fn classify_word(
         BlossomWordCategory::Normal
     };
 
-    let max_scale = if has_cj {
+    let max_scale = if !is_emphasis {
         1.0
     } else {
         remap_clamp(eff_dur, 1.0, 2.0, 1.0, 1.14) as f32
     };
-    let max_glow = if has_cj {
+    let max_glow = if !is_emphasis {
         0.0
     } else {
         remap_clamp(eff_dur, 1.0, 1.5, 0.0, 0.35) as f32
@@ -527,10 +531,16 @@ pub struct BlossomCharState {
 }
 
 impl BlossomCharState {
-    fn new(clamped_dur: f64) -> Self {
+    fn new(clamped_dur: f64, is_cj: bool) -> Self {
+        let lift_spring = if is_cj {
+            // Exact LyricsBlossom CJ wave lift spring (`0x1402fbd68..0x1402fbe22`: m=1, k=14, c=7)
+            AnalyticSpring::from_physics(14.0, 7.0, 0.0)
+        } else {
+            AnalyticSpring::new(1.0, clamped_dur, 0.0)
+        };
         Self {
             grow_spring: AnalyticSpring::new(1.0, clamped_dur, 0.0),
-            lift_spring: AnalyticSpring::new(1.0, clamped_dur, 0.0),
+            lift_spring,
             settle_spring: AnalyticSpring::new(1.0, clamped_dur, 0.0),
             rise_triggered: false,
             fall_triggered: false,
@@ -549,9 +559,13 @@ impl BlossomCharState {
         }
     }
 
-    fn reset(&mut self, clamped_dur: f64, initial_lift_dp: f32) {
+    fn reset(&mut self, clamped_dur: f64, is_cj: bool, initial_lift_dp: f32) {
         self.grow_spring = AnalyticSpring::new(1.0, clamped_dur, 0.0);
-        self.lift_spring = AnalyticSpring::new(1.0, clamped_dur, 0.0);
+        self.lift_spring = if is_cj {
+            AnalyticSpring::from_physics(14.0, 7.0, 0.0)
+        } else {
+            AnalyticSpring::new(1.0, clamped_dur, 0.0)
+        };
         self.settle_spring = AnalyticSpring::new(1.0, clamped_dur, 0.0);
         self.rise_triggered = false;
         self.fall_triggered = false;
@@ -678,13 +692,13 @@ impl BlossomWordState {
                 0.0,
                 (unit_dur * 1.15).max(0.45),
                 (unit_dur * 1.45).clamp(0.55, 1.15),
-                (unit_dur * 0.85).clamp(0.28, 0.65),
+                (unit_dur * 1.15).clamp(0.35, 0.90),
             )
         } else if meta.is_cj_wave {
             let n = meta.char_count.max(1) as f64;
             let per_char = (eff_dur / n).max(0.15);
             (
-                ((0.8 * eff_dur) / n).min(0.45),
+                ((0.8 * eff_dur) / n).min(0.80),
                 ((2.0 * eff_dur) / n).max(0.40),
                 (per_char * 2.1).clamp(0.75, 1.50),
                 c_dur.clamp(0.40, 1.10),
@@ -695,7 +709,7 @@ impl BlossomWordState {
                 ((0.4 * eff_dur) / n).min(0.40),
                 ((2.0 * eff_dur) / n).max(0.45),
                 c_dur,
-                (c_dur * 0.65).clamp(0.40, 1.15),
+                c_dur,
             )
         };
         let total_wave_time =
@@ -724,7 +738,7 @@ impl BlossomWordState {
             let mut off = lead_u16;
             for ch in trimmed.chars() {
                 char_u16_starts.push(off);
-                chars.push(BlossomCharState::new(char_spring_resp));
+                chars.push(BlossomCharState::new(char_spring_resp, meta.has_cj));
                 off = off.saturating_add(ch.len_utf16() as u32);
             }
         }
@@ -846,7 +860,7 @@ impl BlossomWordState {
         self.word_lift2_dp = 0.0;
         self.glow_intensity = 0.0;
         for ch in &mut self.chars {
-            ch.reset(self.char_spring_resp, 0.0);
+            ch.reset(self.char_spring_resp, self.meta.has_cj, 0.0);
         }
     }
 
@@ -906,7 +920,8 @@ impl BlossomWordState {
                     ch.lift_dp = (ch.lift_dp - prev_normal) * ratio + self.normal_lift_dp;
                 }
                 self.exit_timer = next_timer;
-                if next_timer <= 0.0 {
+                if next_timer <= 1e-9 {
+                    self.exit_timer = 0.0;
                     self.exiting = false;
                     self.glow_intensity = 0.0;
                     self.word_lift1_dp = 0.0;
@@ -968,7 +983,7 @@ impl BlossomWordState {
             self.word_lift1_triggered = true;
             self.word_lift1_spring.set_target(1.0, 0.0);
         }
-        let phase2_trigger = ((self.meta.char_count + 1) as f64) * self.char_step * 1.5;
+        let phase2_trigger = ((self.meta.byte_len + 1) as f64) * self.char_step * 1.5;
         if elapsed >= phase2_trigger && !self.word_lift2_triggered {
             self.word_lift2_triggered = true;
             self.word_lift2_spring.set_target(1.0, 0.0);
@@ -979,11 +994,15 @@ impl BlossomWordState {
         self.word_lift2_dp = self.word_lift2_spring.value() * lift_dp;
 
         if self.meta.is_emphasis {
-            if elapsed >= 0.0 && !self.glow_rise_triggered {
+            if self.meta.max_glow > 0.001 && elapsed >= 0.0 && !self.glow_rise_triggered {
                 self.glow_rise_triggered = true;
                 self.glow_spring.set_target(1.0, 0.0);
             }
-            let glow_hold_end = self.total_wave_time.max(self.unit_dur);
+            let glow_hold_end = if self.char_step > 0.001 {
+                (self.meta.byte_len as f64) * self.char_step + self.hold_duration
+            } else {
+                self.hold_duration.max(self.unit_dur)
+            };
             if elapsed >= glow_hold_end && self.glow_spring.target_f64() != 0.0 {
                 self.glow_spring.set_target(0.0, 0.0);
             }
@@ -1053,11 +1072,487 @@ impl BlossomWordState {
     }
 }
 
-/// Manages Blossom word states for both main and background vocal units of one lyric line.
+// ============================================================================
+// Decoupled Monotonic Row Sweep Engine (`0x1402fde90` / `0x1402fe1f0` / `0x14031ef80`)
+// ============================================================================
+
+/// Sentinel `active_seg` matching `LyricsBlossom.exe` (`0xfffffffe`) set by `step_seek` so the
+/// next normal playback frame immediately launches a smooth catch-up ramp on the current word.
+const SWEEP_SEEK_SENTINEL: isize = -2;
+
+/// One merged simultaneous word/cell span along a visual lyric row.
+#[derive(Clone, Debug)]
+pub struct BlossomSweepSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    /// Cumulative distance from the row's start edge (`cell_r - min_x` for LTR, `max_x - cell_l` for RTL).
+    pub cum_end_x: f32,
+    pub non_space_bytes: usize,
+    pub is_last_in_row: bool,
+}
+
+/// Per-visual-row monotonic `dt` ramp sweep state decoupled from raw playhead micro-jitter.
+#[derive(Clone, Debug)]
+pub struct BlossomRowSweep {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub overhang: f32,
+    pub is_rtl: bool,
+    pub segments: Vec<BlossomSweepSegment>,
+    progress_px: f32,
+    start_x: f32,
+    target_x: f32,
+    anim_elapsed: f64,
+    anim_dur: f64,
+    ramp_start_sec: f64,
+    mono_now_sec: f64,
+    animating: bool,
+    active_seg: isize,
+    finishing: bool,
+}
+
+impl BlossomRowSweep {
+    pub fn new(
+        min_x: f32,
+        max_x: f32,
+        font_sz: f32,
+        is_rtl: bool,
+        mut raw_segments: Vec<BlossomSweepSegment>,
+    ) -> Self {
+        raw_segments.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        let mut merged: Vec<BlossomSweepSegment> = Vec::with_capacity(raw_segments.len());
+        for mut seg in raw_segments {
+            if let Some(prev) = merged.last_mut() {
+                if (seg.start_sec - prev.start_sec).abs() < 1e-4 {
+                    prev.end_sec = prev.end_sec.max(seg.end_sec);
+                    prev.cum_end_x = prev.cum_end_x.max(seg.cum_end_x);
+                    prev.non_space_bytes = prev.non_space_bytes.saturating_add(seg.non_space_bytes);
+                    continue;
+                }
+                seg.cum_end_x = seg.cum_end_x.max(prev.cum_end_x);
+            }
+            seg.is_last_in_row = false;
+            merged.push(seg);
+        }
+        for i in 0..merged.len().saturating_sub(1) {
+            let next_start = merged[i + 1].start_sec;
+            if merged[i].end_sec > next_start && next_start > merged[i].start_sec + 0.03 {
+                merged[i].end_sec = next_start;
+            }
+        }
+        if let Some(last) = merged.last_mut() {
+            last.is_last_in_row = true;
+        }
+        let overhang = (font_sz * 0.28).clamp(8.0, 14.0);
+        Self {
+            min_x,
+            max_x: max_x.max(min_x + 1.0),
+            overhang,
+            is_rtl,
+            segments: merged,
+            progress_px: 0.0,
+            start_x: 0.0,
+            target_x: 0.0,
+            anim_elapsed: 0.0,
+            anim_dur: 0.0,
+            ramp_start_sec: 0.0,
+            mono_now_sec: f64::NEG_INFINITY,
+            animating: false,
+            active_seg: -1,
+            finishing: false,
+        }
+    }
+
+    #[inline]
+    pub fn feather_width(&self) -> f32 {
+        let row_w = (self.max_x - self.min_x).max(1.0);
+        BLOSSOM_FEATHER_DIP.min(row_w * 0.85).max(10.0)
+    }
+
+    /// 4-tier rhythm/length-adaptive feather lead matching `LyricsBlossom.exe`'s exact `.rdata`
+    /// constants (`0x1434dcb14=1.0`, `0x1434dca38=0.50`, `0x1434dc9a8=0.25`, `0x1434dc960=0.12`).
+    #[inline]
+    pub fn target_x_for_seg(&self, seg: &BlossomSweepSegment) -> f32 {
+        let row_w = (self.max_x - self.min_x).max(1.0);
+        let feather = self.feather_width();
+        if seg.is_last_in_row {
+            row_w + feather + self.overhang + 4.0
+        } else if self.segments.len() < 3 {
+            seg.cum_end_x + feather * 0.50
+        } else if seg.non_space_bytes < 3 {
+            seg.cum_end_x + feather * 0.25
+        } else {
+            seg.cum_end_x + feather * 0.12
+        }
+    }
+
+    #[inline]
+    fn compute_seg_dur(
+        &self,
+        seg: &BlossomSweepSegment,
+        raw_dur: f64,
+        from_x: f32,
+        targ_x: f32,
+    ) -> f64 {
+        if seg.is_last_in_row {
+            let raw_dist = (seg.cum_end_x - from_x).max(1.0);
+            let ext_dist = (targ_x - from_x).max(raw_dist);
+            raw_dur * ((ext_dist / raw_dist).clamp(1.0, 2.2) as f64)
+        } else {
+            raw_dur
+        }
+    }
+
+    #[inline]
+    pub fn max_target_x(&self) -> f32 {
+        self.segments
+            .last()
+            .map(|s| self.target_x_for_seg(s))
+            .unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn progress_px(&self) -> f32 {
+        self.progress_px
+    }
+
+    #[inline]
+    pub fn anim_dur(&self) -> f64 {
+        self.anim_dur
+    }
+
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.animating
+    }
+
+    pub fn analytical_progress(&self, now_sec: f64) -> (f32, isize) {
+        if self.segments.is_empty() || now_sec < self.segments[0].start_sec {
+            return (0.0, -1);
+        }
+        let mut idx = 0usize;
+        for (i, seg) in self.segments.iter().enumerate() {
+            if seg.start_sec <= now_sec {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        let seg = &self.segments[idx];
+        let prev_x = if idx > 0 {
+            self.target_x_for_seg(&self.segments[idx - 1])
+        } else {
+            0.0
+        };
+        let targ = self.target_x_for_seg(seg);
+        let raw_dur = (seg.end_sec - seg.start_sec).max(0.04);
+        let dur = self.compute_seg_dur(seg, raw_dur, prev_x, targ);
+        let u = ((now_sec - seg.start_sec) / dur).clamp(0.0, 1.0) as f32;
+        (prev_x + (targ - prev_x) * u, idx as isize)
+    }
+
+    pub fn snap_to(&mut self, now_sec: f64, is_past: bool) {
+        if is_past
+            || self.segments.is_empty()
+            || now_sec >= self.segments.last().unwrap().end_sec
+        {
+            let end_x = self.max_target_x();
+            self.progress_px = end_x;
+            self.start_x = end_x;
+            self.target_x = end_x;
+            self.active_seg = self.segments.len() as isize - 1;
+            self.anim_elapsed = 0.0;
+            self.anim_dur = 0.0;
+            self.animating = false;
+            self.finishing = false;
+            self.mono_now_sec = now_sec;
+        } else if now_sec < self.segments[0].start_sec {
+            self.progress_px = 0.0;
+            self.start_x = 0.0;
+            self.target_x = 0.0;
+            self.active_seg = -1;
+            self.anim_elapsed = 0.0;
+            self.anim_dur = 0.0;
+            self.animating = false;
+            self.finishing = false;
+            self.mono_now_sec = f64::NEG_INFINITY;
+        } else {
+            let (px, idx) = self.analytical_progress(now_sec);
+            let seg = &self.segments[idx as usize];
+            let targ = self.target_x_for_seg(seg);
+            let raw_rem = (seg.end_sec - now_sec).max(0.04);
+            let dur = self.compute_seg_dur(seg, raw_rem, px, targ);
+            self.progress_px = px;
+            self.start_x = px;
+            self.target_x = targ;
+            self.active_seg = idx;
+            self.ramp_start_sec = now_sec;
+            self.mono_now_sec = now_sec;
+            self.anim_elapsed = 0.0;
+            self.anim_dur = dur;
+            self.animating = px < targ - 0.1;
+            self.finishing = false;
+        }
+    }
+
+    pub fn step_seek(&mut self, now_sec: f64, dt: f64, is_past: bool, hard_snap: bool) {
+        if hard_snap {
+            self.snap_to(now_sec, is_past);
+            return;
+        }
+        let (desired, _idx) = if is_past {
+            (self.max_target_x(), self.segments.len() as isize - 1)
+        } else {
+            self.analytical_progress(now_sec)
+        };
+        let safe_dt = if dt.is_finite() { dt.clamp(0.0, 0.05) } else { 0.0 };
+        let alpha = (1.0 - (-safe_dt / BLOSSOM_SWEEP_SEEK_TAU_SEC).exp()) as f32;
+        self.progress_px += (desired - self.progress_px) * alpha;
+        self.active_seg = SWEEP_SEEK_SENTINEL;
+        self.mono_now_sec = now_sec;
+        self.animating = (desired - self.progress_px).abs() > 0.25;
+        self.target_x = desired;
+        self.start_x = self.progress_px;
+        self.finishing = false;
+    }
+
+    pub fn force_finish(&mut self) {
+        let end_x = self.max_target_x();
+        if self.progress_px > 0.5 && self.progress_px < end_x - 0.5 {
+            self.start_x = self.progress_px;
+            self.target_x = end_x;
+            self.anim_elapsed = 0.0;
+            self.anim_dur = BLOSSOM_SWEEP_FINISH_SEC;
+            self.animating = true;
+            self.finishing = true;
+        }
+    }
+
+    pub fn step_normal(&mut self, now_sec: f64, dt: f64, line_is_active: bool) {
+        self.step_normal_playing(now_sec, dt, line_is_active, true);
+    }
+
+    pub fn step_normal_playing(
+        &mut self,
+        now_sec: f64,
+        dt: f64,
+        line_is_active: bool,
+        is_playing: bool,
+    ) {
+        let safe_dt = if dt.is_finite() { dt.clamp(0.0, 0.05) } else { 0.0 };
+        let real_dt = if dt.is_finite() { dt.clamp(0.0, 0.50) } else { 0.0 };
+        if !line_is_active {
+            if self.finishing && self.animating {
+                self.anim_elapsed += safe_dt;
+                let u = (self.anim_elapsed / self.anim_dur.max(1e-4)).clamp(0.0, 1.0) as f32;
+                self.progress_px = self.start_x + (self.target_x - self.start_x) * u;
+                if u >= 1.0 {
+                    self.progress_px = self.target_x;
+                    self.animating = false;
+                    self.finishing = false;
+                }
+            }
+            return;
+        }
+        if !is_playing || self.segments.is_empty() {
+            return;
+        }
+        let mut raw_cur_seg: isize = -1;
+        for (i, seg) in self.segments.iter().enumerate() {
+            if seg.start_sec <= now_sec {
+                raw_cur_seg = i as isize;
+            } else {
+                break;
+            }
+        }
+        if raw_cur_seg < 0 {
+            self.mono_now_sec = f64::NEG_INFINITY;
+            if self.active_seg >= 0
+                || (self.progress_px > 0.5 && (!self.animating || self.target_x > 0.5))
+            {
+                self.start_x = self.progress_px;
+                self.target_x = 0.0;
+                self.anim_dur = BLOSSOM_SWEEP_FINISH_SEC;
+                self.anim_elapsed = 0.0;
+                self.animating = true;
+                self.active_seg = -1;
+                self.finishing = false;
+            }
+            if self.animating {
+                self.anim_elapsed += safe_dt;
+                let u = (self.anim_elapsed / self.anim_dur.max(1e-4)).clamp(0.0, 1.0) as f32;
+                self.progress_px = self.start_x + (self.target_x - self.start_x) * u;
+                if u >= 1.0 {
+                    self.progress_px = 0.0;
+                    self.animating = false;
+                }
+            }
+            return;
+        }
+        self.mono_now_sec = if self.mono_now_sec.is_finite() {
+            self.mono_now_sec.max(now_sec)
+        } else {
+            now_sec
+        };
+        let eff_now = self.mono_now_sec;
+        let mut cur_seg: isize = -1;
+        for (i, seg) in self.segments.iter().enumerate() {
+            if seg.start_sec <= eff_now {
+                cur_seg = i as isize;
+            } else {
+                break;
+            }
+        }
+        if cur_seg < 0 {
+            return;
+        }
+        if cur_seg != self.active_seg {
+            let prev_seg = self.active_seg;
+            if prev_seg == -1 && cur_seg > 0 {
+                let prev_end_x = self.target_x_for_seg(&self.segments[(cur_seg - 1) as usize]);
+                self.progress_px = prev_end_x;
+            }
+            let seg = &self.segments[cur_seg as usize];
+            let targ = self.target_x_for_seg(seg);
+            let from_x = self.progress_px;
+            let dur = if prev_seg == SWEEP_SEEK_SENTINEL {
+                (seg.end_sec - eff_now).clamp(0.06, 0.25)
+            } else {
+                let raw_dur = (seg.end_sec - eff_now).max(0.04);
+                self.compute_seg_dur(seg, raw_dur, from_x, targ)
+            };
+            self.active_seg = cur_seg;
+            self.start_x = from_x;
+            self.target_x = targ;
+            self.ramp_start_sec = eff_now;
+            self.anim_dur = dur;
+            self.anim_elapsed = 0.0;
+            self.animating = true;
+            self.finishing = false;
+        }
+        if self.animating {
+            let clock_elapsed = (eff_now - self.ramp_start_sec).max(0.0);
+            let err = clock_elapsed - self.anim_elapsed;
+            if err > 0.0 {
+                self.anim_elapsed += safe_dt;
+                let rem_err = (clock_elapsed - self.anim_elapsed).max(0.0);
+                let pull = 1.0 - (-real_dt / 0.045).exp();
+                self.anim_elapsed += rem_err * pull;
+            } else if err < -0.025 {
+                let rate_scale = (1.0 + err / 0.12).clamp(0.25, 1.0);
+                self.anim_elapsed += safe_dt * rate_scale;
+            } else {
+                self.anim_elapsed += safe_dt;
+            }
+            let u = (self.anim_elapsed / self.anim_dur.max(1e-4)).clamp(0.0, 1.0) as f32;
+            self.progress_px = self.start_x + (self.target_x - self.start_x) * u;
+            if u >= 1.0 {
+                self.progress_px = self.target_x;
+                self.animating = false;
+            }
+        }
+        if cur_seg as usize == self.segments.len() - 1
+            && !self.animating
+            && eff_now >= self.segments[cur_seg as usize].end_sec + 0.02
+        {
+            self.progress_px = self.max_target_x();
+        }
+    }
+
+    #[inline]
+    pub fn gradient_endpoints(&self, local_x: f32) -> (f32, f32) {
+        let f = self.feather_width();
+        if self.is_rtl {
+            let x1 = local_x + self.max_x + 2.0 - self.progress_px;
+            (x1 + f, x1)
+        } else {
+            let x1 = local_x + self.min_x - 2.0 + self.progress_px;
+            (x1 - f, x1)
+        }
+    }
+}
+
+/// Manages per-row monotonic sweep states for one lyric sequence (main or background vocals).
+#[derive(Clone, Debug, Default)]
+pub struct BlossomLineSweepState {
+    pub layout_sig: u64,
+    pub rows: Vec<BlossomRowSweep>,
+    pub run_to_row: Vec<usize>,
+}
+
+impl BlossomLineSweepState {
+    pub fn clear(&mut self) {
+        self.layout_sig = 0;
+        self.rows.clear();
+        self.run_to_row.clear();
+    }
+
+    #[inline]
+    pub fn is_ready(&self, sig: u64, run_count: usize) -> bool {
+        self.layout_sig == sig
+            && self.run_to_row.len() == run_count
+            && !self.rows.is_empty()
+    }
+
+    pub fn set_rows(&mut self, sig: u64, rows: Vec<BlossomRowSweep>, run_to_row: Vec<usize>) {
+        self.layout_sig = sig;
+        self.rows = rows;
+        self.run_to_row = run_to_row;
+    }
+
+    pub fn step_normal(&mut self, now_sec: f64, dt: f64, is_active: bool) {
+        self.step_normal_playing(now_sec, dt, is_active, true);
+    }
+
+    pub fn step_normal_playing(
+        &mut self,
+        now_sec: f64,
+        dt: f64,
+        is_active: bool,
+        is_playing: bool,
+    ) {
+        for row in &mut self.rows {
+            row.step_normal_playing(now_sec, dt, is_active, is_playing);
+        }
+    }
+
+    pub fn step_seek(&mut self, now_sec: f64, dt: f64, is_past: bool, hard_snap: bool) {
+        for row in &mut self.rows {
+            row.step_seek(now_sec, dt, is_past, hard_snap);
+        }
+    }
+
+    pub fn force_finish(&mut self) {
+        for row in &mut self.rows {
+            row.force_finish();
+        }
+    }
+
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.rows.iter().any(BlossomRowSweep::is_animating)
+    }
+
+    pub fn run_endpoints(&self, local_x: f32) -> Vec<(f32, f32)> {
+        self.run_to_row
+            .iter()
+            .map(|&ridx| {
+                self.rows
+                    .get(ridx)
+                    .map(|row| row.gradient_endpoints(local_x))
+                    .unwrap_or((local_x, local_x))
+            })
+            .collect()
+    }
+}
+
+/// Manages Blossom word states and monotonic row sweeps for both main and background vocal units of one lyric line.
 #[derive(Clone, Debug, Default)]
 pub struct BlossomLineState {
     pub words: Vec<BlossomWordState>,
     pub bg_words: Vec<BlossomWordState>,
+    pub main_sweep: BlossomLineSweepState,
+    pub bg_sweep: BlossomLineSweepState,
     by_word: bool,
     was_active: bool,
     initialized: bool,
@@ -1085,6 +1580,8 @@ impl BlossomLineState {
             .iter()
             .map(|u| BlossomWordState::from_unit(u, true))
             .collect();
+        self.main_sweep.clear();
+        self.bg_sweep.clear();
         self.by_word = by_word;
         self.was_active = false;
         self.initialized = true;
@@ -1093,6 +1590,8 @@ impl BlossomLineState {
     pub fn clear(&mut self) {
         self.words.clear();
         self.bg_words.clear();
+        self.main_sweep.clear();
+        self.bg_sweep.clear();
         self.was_active = false;
         self.initialized = false;
     }
@@ -1115,6 +1614,31 @@ impl BlossomLineState {
                 w.reset_for_upcoming();
             }
         }
+        self.main_sweep.step_seek(target_time, 1.0 / 60.0, is_past, true);
+        self.bg_sweep.step_seek(target_time, 1.0 / 60.0, is_past, true);
+    }
+
+    pub fn sync_for_scrub(
+        &mut self,
+        target_time: f64,
+        dt: f64,
+        is_active: bool,
+        is_past: bool,
+        cfg: BlossomMotionConfig,
+    ) {
+        let lift_dp = cfg.lift_dp();
+        self.was_active = is_active;
+        for w in self.words.iter_mut().chain(self.bg_words.iter_mut()) {
+            if is_past || (is_active && target_time > w.end_sec + 0.5) {
+                w.snap_as_completed(lift_dp);
+            } else if is_active && target_time >= w.start_sec {
+                w.fast_forward_to(target_time, cfg);
+            } else {
+                w.reset_for_upcoming();
+            }
+        }
+        self.main_sweep.step_seek(target_time, dt, is_past, false);
+        self.bg_sweep.step_seek(target_time, dt, is_past, false);
     }
 
     pub fn update(
@@ -1124,22 +1648,46 @@ impl BlossomLineState {
         is_active: bool,
         cfg: BlossomMotionConfig,
     ) {
+        self.update_with_playing(now_sec, dt, is_active, true, cfg);
+    }
+
+    pub fn update_with_playing(
+        &mut self,
+        now_sec: f64,
+        dt: f64,
+        is_active: bool,
+        is_playing: bool,
+        cfg: BlossomMotionConfig,
+    ) {
         if self.was_active && !is_active {
             for w in self.words.iter_mut().chain(self.bg_words.iter_mut()) {
                 w.start_exit();
             }
+            self.main_sweep.force_finish();
+            self.bg_sweep.force_finish();
         }
         self.was_active = is_active;
 
         for w in self.words.iter_mut().chain(self.bg_words.iter_mut()) {
             w.update(now_sec, dt, is_active, cfg);
         }
+        self.main_sweep
+            .step_normal_playing(now_sec, dt, is_active, is_playing);
+        self.bg_sweep
+            .step_normal_playing(now_sec, dt, is_active, is_playing);
     }
 
     #[inline]
     pub fn is_animating(&self) -> bool {
-        self.words.iter().any(BlossomWordState::is_animating)
+        self.main_sweep.is_animating()
+            || self.bg_sweep.is_animating()
+            || self.words.iter().any(BlossomWordState::is_animating)
             || self.bg_words.iter().any(BlossomWordState::is_animating)
+    }
+
+    #[inline]
+    pub fn is_exiting(&self) -> bool {
+        self.words.iter().any(|w| w.exiting) || self.bg_words.iter().any(|w| w.exiting)
     }
 
     #[inline]
@@ -1699,13 +2247,17 @@ mod tests {
             glow_w.chars[0].lift_dp
         );
 
-        // 7-letter emphasis word holds strong glow all the way to end_sec.
+        // 7-letter emphasis word follows LyricsBlossom's natural `byteLen * charStep + holdDuration`
+        // glow taper (~1.097s for "Forever"), peaking before end_sec and smoothly decaying afterward.
         let seven_u = unit("Forever", 20.0, 21.6, false);
+        let mut seven_peak = BlossomWordState::from_unit(&seven_u, false);
+        seven_peak.fast_forward_to(21.05, cfg);
         let mut seven_w = BlossomWordState::from_unit(&seven_u, false);
         seven_w.fast_forward_to(21.6, cfg);
         assert!(
-            seven_w.glow_intensity > 0.30,
-            "seven glow={}",
+            seven_peak.glow_intensity > seven_w.glow_intensity && seven_w.glow_intensity > 0.08,
+            "seven peak={} end={}",
+            seven_peak.glow_intensity,
             seven_w.glow_intensity
         );
 
@@ -1806,5 +2358,373 @@ mod tests {
         assert!((half.height - 9.0).abs() < 1e-4);
         assert!((half.track_alpha - (75.0 / 255.0) * 0.5).abs() < 1e-4);
         assert!((half.fill_alpha - (177.5 / 255.0) * 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cj_wave_uses_underdamped_k14_c7_lift_spring() {
+        let cfg = BlossomMotionConfig::default();
+        let lift_dp = cfg.lift_dp();
+
+        let cj_u = unit("微光海面", 10.0, 11.8, false);
+        let mut cj_w = BlossomWordState::from_unit(&cj_u, false);
+        assert_eq!(cj_w.meta.category, BlossomWordCategory::CjWave);
+        let mut cj_peak = 0.0f32;
+        for step in 1..=240 {
+            cj_w.update(10.0 + step as f64 / 60.0, 1.0 / 60.0, true, cfg);
+            cj_peak = cj_peak.max(cj_w.chars[0].lift_dp / lift_dp);
+        }
+        assert!(
+            cj_peak > 1.00005 && cj_peak < 1.002,
+            "CJ wave lift spring (m=1, k=14, c=7, zeta~=0.9354) should match ~0.02% analytical overshoot: peak={cj_peak}"
+        );
+
+        let en_u = unit("Glow", 10.0, 11.8, false);
+        let mut en_w = BlossomWordState::from_unit(&en_u, false);
+        assert_eq!(en_w.meta.category, BlossomWordCategory::Emph);
+        let mut en_base_peak = 0.0f32;
+        let cfg_v0 = BlossomMotionConfig {
+            emphasis_version: BlossomEmphasisVersion::V0,
+            ..cfg
+        };
+        for step in 1..=240 {
+            en_w.update(10.0 + step as f64 / 60.0, 1.0 / 60.0, true, cfg_v0);
+            en_base_peak = en_base_peak.max(en_w.chars[0].lift_dp / lift_dp);
+        }
+        assert!(
+            en_base_peak <= 1.0005,
+            "EMPH critically damped base lift must not overshoot: peak={en_base_peak}"
+        );
+    }
+
+    #[test]
+    fn row_sweep_monotonic_dt_four_tier_feather_and_finish() {
+        // 4-tier adaptive feather lead ordering on a 300 DIP row
+        let seg = |start, end, cum, bytes| BlossomSweepSegment {
+            start_sec: start,
+            end_sec: end,
+            cum_end_x: cum,
+            non_space_bytes: bytes,
+            is_last_in_row: false,
+        };
+        let long_row = BlossomRowSweep::new(
+            0.0,
+            300.0,
+            40.0,
+            false,
+            vec![
+                seg(0.0, 0.4, 80.0, 2),  // short ASCII (<3 bytes)
+                seg(0.4, 0.9, 160.0, 6), // normal CJK/multi-byte (>=3 bytes)
+                seg(0.9, 1.4, 300.0, 6), // is_last_in_row
+            ],
+        );
+        let short_row = BlossomRowSweep::new(
+            0.0,
+            300.0,
+            40.0,
+            false,
+            vec![
+                seg(0.0, 0.5, 160.0, 6), // row.len() < 3
+                seg(0.5, 1.0, 300.0, 6), // is_last_in_row
+            ],
+        );
+        let normal_lead = long_row.target_x_for_seg(&long_row.segments[1]) - 160.0;
+        let short_ascii_lead = long_row.target_x_for_seg(&long_row.segments[0]) - 80.0;
+        let short_row_lead = short_row.target_x_for_seg(&short_row.segments[0]) - 160.0;
+        let last_lead = long_row.target_x_for_seg(&long_row.segments[2]) - 300.0;
+        assert!(
+            last_lead > short_row_lead
+                && short_row_lead > short_ascii_lead
+                && short_ascii_lead > normal_lead,
+            "tier ordering broken: last={last_lead} short_row={short_row_lead} ascii={short_ascii_lead} normal={normal_lead}"
+        );
+
+        // Monotonic dt ramp ignores small backward playhead jitter inside the same segment
+        let mut sweep = long_row.clone();
+        sweep.step_normal(0.05, 1.0 / 60.0, true);
+        let p1 = sweep.progress_px();
+        sweep.step_normal(0.10, 1.0 / 60.0, true);
+        let p2 = sweep.progress_px();
+        sweep.step_normal(0.02, 1.0 / 60.0, true); // backward jitter inside seg 0
+        let p3 = sweep.progress_px();
+        assert!(p2 > p1 && p3 > p2, "progress must advance monotonically: {p1} -> {p2} -> {p3}");
+
+        // Last segment extends duration to maintain constant velocity through tail overhang
+        let mut tail_sweep = long_row.clone();
+        tail_sweep.snap_to(0.89, false);
+        tail_sweep.step_normal(0.90, 1.0 / 60.0, true);
+        let raw_dur = 1.4 - 0.90;
+        assert!(
+            tail_sweep.anim_dur() > raw_dur && tail_sweep.anim_dur() <= raw_dur * 3.0 + 1e-4,
+            "last segment dur={} raw={raw_dur}",
+            tail_sweep.anim_dur()
+        );
+        for _ in 0..120 {
+            tail_sweep.step_normal(1.6, 1.0 / 60.0, true);
+        }
+        let (gx0, _gx1) = tail_sweep.gradient_endpoints(0.0);
+        assert!(
+            gx0 > tail_sweep.max_x + tail_sweep.overhang,
+            "tail must fully clear overhang: gx0={gx0} max_x={} ov={}",
+            tail_sweep.max_x,
+            tail_sweep.overhang
+        );
+
+        // force_finish glides a partially-swept row cleanly to max_target_x over 0.25s
+        let mut fin = long_row.clone();
+        fin.snap_to(0.25, false);
+        let before_fin = fin.progress_px();
+        assert!(before_fin > 10.0 && before_fin < fin.max_target_x() - 10.0);
+        fin.force_finish();
+        assert!(fin.is_animating());
+        for _ in 0..3 {
+            fin.step_normal(0.0, 0.04, false); // 0.12s total (within 0.05s per-frame dt clamp)
+        }
+        let mid_fin = fin.progress_px();
+        assert!(mid_fin > before_fin && mid_fin < fin.max_target_x());
+        for _ in 0..5 {
+            fin.step_normal(0.0, 0.04, false); // +0.20s => 0.32s total (> 0.25s)
+        }
+        assert!(!fin.is_animating());
+        assert!((fin.progress_px() - fin.max_target_x()).abs() < 1e-3);
+
+        // step_seek (hard_snap = false) exponentially converges with tau = 1/12s
+        let mut scrub = long_row;
+        scrub.snap_to(0.0, false);
+        let (desired, _) = scrub.analytical_progress(0.8);
+        scrub.step_seek(0.8, BLOSSOM_SWEEP_SEEK_TAU_SEC * 0.5, false, false);
+        scrub.step_seek(0.8, BLOSSOM_SWEEP_SEEK_TAU_SEC * 0.5, false, false);
+        let frac = scrub.progress_px() / desired.max(1e-4);
+        assert!(
+            (frac - (1.0 - (-1.0f32).exp())).abs() < 0.05,
+            "expected ~63.2% step after tau: frac={frac}"
+        );
+    }
+
+    #[test]
+    fn delicate_glow_duration_curve_natural_taper_and_exit_fade() {
+        let cfg = BlossomMotionConfig::default();
+
+        // Short word (< 1.0s): zero glow
+        let short_u = unit("fly", 0.0, 0.35, false);
+        let mut short_w = BlossomWordState::from_unit(&short_u, false);
+        assert_eq!(short_w.meta.max_glow, 0.0);
+        short_w.fast_forward_to(0.25, cfg);
+        assert_eq!(short_w.glow_intensity, 0.0);
+
+        // Explicit emphasis on a short word uses restrained 1.12s floor (max_glow ~= 0.084)
+        let tagged = classify_word("Hey", 0.40, false, true);
+        assert!(tagged.is_emphasis);
+        assert!(
+            (tagged.max_glow - (0.12 / 0.50) * 0.35).abs() < 1e-4,
+            "tagged max_glow={}",
+            tagged.max_glow
+        );
+
+        // Mild sustained word (1.15s) glows noticeably weaker than strong word (2.0s)
+        let mild_u = unit("soft", 0.0, 1.15, false);
+        let strong_u = unit("Glow", 0.0, 2.0, false);
+        let mut mild_w = BlossomWordState::from_unit(&mild_u, false);
+        let mut strong_w = BlossomWordState::from_unit(&strong_u, false);
+        mild_w.fast_forward_to(0.85, cfg);
+        strong_w.fast_forward_to(1.20, cfg);
+        assert!(
+            mild_w.meta.max_glow > 0.09 && mild_w.meta.max_glow < 0.12,
+            "mild max_glow={}",
+            mild_w.meta.max_glow
+        );
+        assert!(
+            mild_w.glow_intensity < strong_w.glow_intensity * 0.45,
+            "mild={} strong={}",
+            mild_w.glow_intensity,
+            strong_w.glow_intensity
+        );
+
+        // 7-letter word ("Forever", 1.6s) hits byteLen*charStep+holdDuration (~1.097s) and tapers naturally
+        let seven_u = unit("Forever", 20.0, 21.6, false);
+        let mut seven_peak = BlossomWordState::from_unit(&seven_u, false);
+        seven_peak.fast_forward_to(21.05, cfg);
+        let mut seven_end = BlossomWordState::from_unit(&seven_u, false);
+        seven_end.fast_forward_to(21.60, cfg);
+        assert!(
+            seven_peak.glow_intensity > seven_end.glow_intensity && seven_end.glow_intensity > 0.05,
+            "7-letter natural taper: peak={} end={}",
+            seven_peak.glow_intensity,
+            seven_end.glow_intensity
+        );
+
+        // Line exit linearly decays active glow to zero over exactly 0.25s while keeping `is_exiting()` true
+        let mut line = BlossomLineState::default();
+        line.ensure_synced(&[strong_u], &[], true);
+        for k in 0..=40 {
+            line.update((k as f64) * 0.025, 0.025, true, cfg);
+        }
+        let start_g = line.peak_glow();
+        assert!(start_g > 0.20, "start_g={start_g}");
+        line.update(1.025, 0.025, false, cfg);
+        let g_25 = line.peak_glow();
+        assert!(line.is_exiting());
+        assert!(
+            (g_25 / start_g - 0.90).abs() < 0.04,
+            "g_25={g_25} start_g={start_g}"
+        );
+        for k in 2..=10 {
+            line.update(1.0 + (k as f64) * 0.025, 0.025, false, cfg);
+        }
+        assert!(!line.is_exiting());
+        assert_eq!(line.peak_glow(), 0.0);
+    }
+
+    #[test]
+    fn snap_to_mid_first_word_arms_active_ramp_without_freezing() {
+        let seg = |start, end, cum, bytes| BlossomSweepSegment {
+            start_sec: start,
+            end_sec: end,
+            cum_end_x: cum,
+            non_space_bytes: bytes,
+            is_last_in_row: false,
+        };
+        let mut sweep = BlossomRowSweep::new(
+            0.0,
+            300.0,
+            40.0,
+            false,
+            vec![
+                seg(10.0, 10.6, 120.0, 5),
+                seg(10.6, 11.2, 220.0, 5),
+                seg(11.2, 11.8, 300.0, 5),
+            ],
+        );
+        // Simulate lazy sweep construction on the first frame after word 0 began.
+        sweep.snap_to(10.01, false);
+        assert!(sweep.is_animating(), "snap_to mid-word-0 must arm animating=true");
+        let start_px = sweep.progress_px();
+        let seg0_targ = sweep.target_x_for_seg(&sweep.segments[0]);
+        assert!(start_px < 10.0, "start_px={start_px}");
+        for k in 1..=35 {
+            sweep.step_normal_playing(10.01 + k as f64 * (1.0 / 60.0), 1.0 / 60.0, true, true);
+        }
+        let end_px = sweep.progress_px();
+        assert!(
+            (end_px - seg0_targ).abs() < 2.0,
+            "word 0 must sweep smoothly to full target before word 1 starts: end={end_px} targ={seg0_targ}"
+        );
+    }
+
+    #[test]
+    fn step_seek_release_resumes_current_word_immediately() {
+        let seg = |start, end, cum, bytes| BlossomSweepSegment {
+            start_sec: start,
+            end_sec: end,
+            cum_end_x: cum,
+            non_space_bytes: bytes,
+            is_last_in_row: false,
+        };
+        let mut sweep = BlossomRowSweep::new(
+            0.0,
+            300.0,
+            40.0,
+            false,
+            vec![
+                seg(5.0, 5.8, 150.0, 5),
+                seg(5.8, 6.6, 300.0, 5),
+            ],
+        );
+        sweep.step_seek(5.15, 0.016, false, false);
+        assert_eq!(sweep.active_seg, SWEEP_SEEK_SENTINEL);
+        let p0 = sweep.progress_px();
+        sweep.step_normal_playing(5.17, 0.02, true, true);
+        assert!(sweep.is_animating());
+        let mut t = 5.17;
+        for _ in 0..10 {
+            t += 0.02;
+            sweep.step_normal_playing(t, 0.02, true, true);
+        }
+        assert!(
+            sweep.progress_px() > p0 + 30.0,
+            "post-scrub release must glide current word immediately: p0={p0} now={}",
+            sweep.progress_px()
+        );
+    }
+
+    #[test]
+    fn phase_locked_sweep_recovers_from_frame_hitch_and_pauses_cleanly() {
+        let seg = |start, end, cum, bytes| BlossomSweepSegment {
+            start_sec: start,
+            end_sec: end,
+            cum_end_x: cum,
+            non_space_bytes: bytes,
+            is_last_in_row: false,
+        };
+        // Overlapping timestamps clamp seg 0 end_sec to seg 1 start_sec.
+        let mut sweep = BlossomRowSweep::new(
+            0.0,
+            300.0,
+            40.0,
+            false,
+            vec![
+                seg(0.0, 0.8, 120.0, 4),
+                seg(0.5, 1.0, 220.0, 4),
+                seg(1.0, 1.5, 300.0, 4),
+            ],
+        );
+        assert!((sweep.segments[0].end_sec - 0.5).abs() < 1e-6);
+
+        // Normal start then a 120ms frame hitch: phase lock catches up instead of lagging by 70ms.
+        sweep.step_normal_playing(0.02, 0.02, true, true);
+        let expected_at_14 = sweep.analytical_progress(0.14).0;
+        sweep.step_normal_playing(0.14, 0.12, true, true);
+        assert!(
+            (sweep.progress_px() - expected_at_14).abs() < 10.0,
+            "sweep must phase-lock across >50ms frame hitch: got={} expected={expected_at_14}",
+            sweep.progress_px()
+        );
+
+        // Pausing freezes active sweep completely.
+        let paused_px = sweep.progress_px();
+        for _ in 0..15 {
+            sweep.step_normal_playing(0.40, 0.02, true, false);
+        }
+        assert_eq!(sweep.progress_px(), paused_px, "paused sweep must stay frozen");
+    }
+
+    #[test]
+    fn exact_lyrics_blossom_four_tier_feather_constants() {
+        let seg = |start, end, cum, bytes| BlossomSweepSegment {
+            start_sec: start,
+            end_sec: end,
+            cum_end_x: cum,
+            non_space_bytes: bytes,
+            is_last_in_row: false,
+        };
+        let long_row = BlossomRowSweep::new(
+            0.0,
+            300.0,
+            40.0,
+            false,
+            vec![
+                seg(0.0, 0.4, 80.0, 2),  // short (<3 bytes) => 0.25 * 30 = 7.5
+                seg(0.4, 0.9, 160.0, 6), // normal (>=3 bytes) => 0.12 * 30 = 3.6
+                seg(0.9, 1.4, 300.0, 6), // last => 300 + 30 + overhang + 4
+            ],
+        );
+        let short_row = BlossomRowSweep::new(
+            0.0,
+            300.0,
+            40.0,
+            false,
+            vec![
+                seg(0.0, 0.5, 160.0, 6), // len < 3 => 0.50 * 30 = 15.0
+                seg(0.5, 1.0, 300.0, 6),
+            ],
+        );
+        assert!(((long_row.target_x_for_seg(&long_row.segments[0]) - 80.0) - 7.5).abs() < 1e-4);
+        assert!(((long_row.target_x_for_seg(&long_row.segments[1]) - 160.0) - 3.6).abs() < 1e-4);
+        assert!(((short_row.target_x_for_seg(&short_row.segments[0]) - 160.0) - 15.0).abs() < 1e-4);
+        assert!(
+            ((long_row.target_x_for_seg(&long_row.segments[2]) - 300.0)
+                - (30.0 + long_row.overhang + 4.0))
+                .abs()
+                < 1e-4
+        );
     }
 }

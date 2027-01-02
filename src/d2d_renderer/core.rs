@@ -1169,6 +1169,7 @@ impl D2DRenderer {
                 lyrics_aa_mode: LyricsAntialiasingMode::Balanced,
                 lyrics_ssaa_bmp: None,
                 lyrics_ssaa_size: (0, 0),
+                lyrics_ssaa_dpi: 96.0,
                 lyrics_ssaa_active: false,
                 lyrics_ssaa_factor: 1.0,
                 lyrics_plus_bmp: None,
@@ -2513,6 +2514,7 @@ impl D2DRenderer {
             self.glass_disp_maps.clear();
             self.lyrics_ssaa_bmp = None;
             self.lyrics_ssaa_size = (0, 0);
+            self.lyrics_ssaa_dpi = 96.0;
             self.lyrics_ssaa_active = false;
             self.lyrics_plus_bmp = None;
             self.lyrics_plus_size = (0, 0);
@@ -4133,6 +4135,30 @@ impl D2DRenderer {
                     radiusY: r.h * 0.5,
                 };
                 self.dc.FillEllipse(&el, self.brush(color));
+                return;
+            }
+            let min_side = r.w.min(r.h);
+            if rad >= 0.495 * min_side {
+                let half = min_side * 0.5;
+                if r.w >= r.h {
+                    let cy = r.y + half;
+                    self.dc.DrawLine(
+                        pt2(r.x + half, cy),
+                        pt2(r.right() - half, cy),
+                        self.brush(color),
+                        r.h,
+                        &self.round_stroke,
+                    );
+                } else {
+                    let cx = r.x + half;
+                    self.dc.DrawLine(
+                        pt2(cx, r.y + half),
+                        pt2(cx, r.bottom() - half),
+                        self.brush(color),
+                        r.w,
+                        &self.round_stroke,
+                    );
+                }
                 return;
             }
             let Some((unit_geom, qw, qh)) =

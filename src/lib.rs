@@ -4700,10 +4700,15 @@ mod win_app {
             } else {
                 WINDOW_EX_STYLE(0)
             };
+            let win_title_w: Vec<u16> = crate::updater::current_window_title()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let win_title_pcw = windows::core::PCWSTR(win_title_w.as_ptr());
             let hwnd = match CreateWindowExW(
                 init_ex_style,
                 class_name,
-                w!("AM Light"),
+                win_title_pcw,
                 WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
                 pos_x,
                 pos_y,
@@ -4718,7 +4723,7 @@ mod win_app {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     class_name,
-                    w!("AM Light"),
+                    win_title_pcw,
                     WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
                     pos_x,
                     pos_y,

@@ -82,6 +82,7 @@ pub(crate) struct LyricsControlFx {
     /// Critically-damped LyricsBlossom progress-bar hover/drag thickness spring (`1.0 -> 2.0`).
     progress_hover_spring: crate::lyrics_blossom::AnalyticSpring,
     held: Option<LyricsControl>,
+    forced_held: Option<LyricsControl>,
     was_down: bool,
     primed: bool,
 }
@@ -104,6 +105,7 @@ impl Default for LyricsControlFx {
             playing: fade_spring(),
             progress_hover_spring,
             held: None,
+            forced_held: None,
             was_down: false,
             primed: false,
         }
@@ -126,6 +128,10 @@ impl LyricsControlFx {
         self.playing.target = if playing { 1.0 } else { 0.0 };
     }
 
+    pub(super) fn set_forced_held(&mut self, ctl: Option<LyricsControl>) {
+        self.forced_held = ctl;
+    }
+
     /// The first frame shows every state as it is, without easing into it.
     pub(super) fn prime(&mut self) {
         if !self.primed {
@@ -145,7 +151,9 @@ impl LyricsControlFx {
         dt_sec: f32,
         reduce_motion: bool,
     ) {
-        if mouse_down && !self.was_down {
+        if let Some(forced) = self.forced_held {
+            self.held = Some(forced);
+        } else if mouse_down && !self.was_down {
             self.held = over;
         } else if !mouse_down {
             self.held = None;
@@ -174,7 +182,9 @@ impl LyricsControlFx {
                 sp.snap(sp.target);
             }
         }
-        let prog_target = if lit == Some(LyricsControl::Progress) {
+        let prog_target = if self.forced_held == Some(LyricsControl::Progress)
+            || lit == Some(LyricsControl::Progress)
+        {
             2.0
         } else {
             1.0
@@ -182,8 +192,9 @@ impl LyricsControlFx {
         if snap {
             self.progress_hover_spring.snap(prog_target);
         } else {
+            let prog_dt = (dt_sec as f64).clamp(0.001, 0.05);
             self.progress_hover_spring.set_target(prog_target, 0.0);
-            self.progress_hover_spring.step(dt_sec as f64);
+            self.progress_hover_spring.step(prog_dt);
         }
     }
 
@@ -511,6 +522,19 @@ impl LyricsViewState {
         let cover = self.held_cover.take()?.between(from, t);
         self.paint_cover(r, motion, cover, 1.0);
         Some(cover.rect)
+    }
+
+    /// Pins the held slider control from the host app's authoritative drag state so fast drags
+    /// leaving the hit zone never collapse the expanded scrubber mid-drag.
+    pub fn set_active_drag(&mut self, drag_seek: bool, drag_volume: bool) {
+        let ctl = if drag_seek {
+            Some(LyricsControl::Progress)
+        } else if drag_volume {
+            Some(LyricsControl::Volume)
+        } else {
+            None
+        };
+        self.controls.set_forced_held(ctl);
     }
 
     /// Advances the eased controls and the cover, title and artist changes. Runs once per frame,
@@ -1114,5 +1138,25 @@ mod tests {
         // `reduce_motion` snaps immediately.
         fx.step(Some(LyricsControl::Progress), false, DT, true);
         assert!((fx.progress_scale() - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn forced_held_progress_keeps_scale_expanded_when_pointer_outside() {
+        let mut fx = LyricsControlFx::default();
+        fx.prime();
+        fx.set_forced_held(Some(LyricsControl::Progress));
+        for _ in 0..90 {
+            fx.step(None, true, DT, false);
+        }
+        assert!(
+            fx.progress_scale() > 1.98,
+            "forced drag must stay expanded even with over=None: scale={}",
+            fx.progress_scale()
+        );
+        fx.set_forced_held(None);
+        for _ in 0..90 {
+            fx.step(None, false, DT, false);
+        }
+        assert!((fx.progress_scale() - 1.0).abs() < 0.02);
     }
 }

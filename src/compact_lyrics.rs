@@ -515,55 +515,63 @@ impl LyricsViewState {
         let bar_hov = self.controls.hover(LyricsControl::Progress);
         let bar_held = self.controls.press(LyricsControl::Progress);
         let plus_on = self.blossom_cfg.enabled;
+        let base_h = layout.progress.h;
         let vis = crate::lyrics_blossom::eval_blossom_progress_visual(
-            layout.progress.h.max(4.0),
+            base_h,
             self.controls.progress_scale(),
             sa,
         );
+        let bar_h = if plus_on {
+            vis.height
+        } else {
+            layout.progress.h + 2.0 * bar_hov + 2.0 * bar_held
+        };
         let progress = RectF::new(
             layout.progress.x,
-            layout.progress.center_y() - vis.height * 0.5,
+            layout.progress.center_y() - bar_h * 0.5,
             layout.progress.w,
-            vis.height,
+            bar_h,
         );
+        let max_bar_h = if plus_on {
+            base_h * 2.0
+        } else {
+            layout.progress.h + 4.0
+        };
+        let hit_pad_y = ((max_bar_h - layout.progress.h) * 0.5 + 6.0).max(9.0);
+        let dirty_top = (layout.progress.center_y() - max_bar_h * 0.5 - 3.0)
+            .min(layout.progress.y - 6.0);
+        let dirty_bot = layout
+            .times_rect
+            .bottom()
+            .max(layout.progress.center_y() + max_bar_h * 0.5 + 3.0)
+            + 4.0;
         self.progress_bar_rect = progress;
-        self.last_draw_progress_area_rect =
-            RectF::new(layout.left, progress.y - 9.0, layout.width, 44.0);
-        r.with_plus_lighter(plus_on, |r| {
-            r.fill_rounded_rect(
-                progress,
-                progress.h * 0.5,
-                if plus_on {
-                    Color::rgba(255, 255, 255, vis.track_alpha)
-                } else {
-                    white.with_alpha(0.3 * sa)
-                },
-            );
-            if smtc.duration_sec > 0.5 && !connecting {
-                let fraction = (smtc.position_sec / smtc.duration_sec).clamp(0.0, 1.0) as f32;
-                if plus_on {
-                    if fraction > 0.0005 {
-                        r.push_clip(RectF::new(
-                            progress.x,
-                            progress.y - 1.0,
-                            progress.w * fraction,
-                            progress.h + 2.0,
-                        ));
-                        r.fill_rounded_rect(
-                            progress,
-                            progress.h * 0.5,
-                            Color::rgba(255, 255, 255, vis.fill_alpha),
-                        );
-                        r.pop_clip();
-                    }
-                } else {
-                    draw_smooth_progress_fill(r, progress, fraction, white.with_alpha(sa));
-                }
-            }
-        });
+        self.last_draw_progress_area_rect = RectF::new(
+            layout.left,
+            dirty_top,
+            layout.width,
+            (dirty_bot - dirty_top).max(36.0),
+        );
+        let fraction = if smtc.duration_sec > 0.5 {
+            (smtc.position_sec / smtc.duration_sec).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        self.draw_blossom_progress_capsule(
+            r,
+            progress,
+            vis,
+            plus_on,
+            connecting,
+            spinner,
+            fraction,
+            reduce_motion,
+            white.with_alpha(0.3 * sa),
+            white.with_alpha(sa),
+        );
         if smtc.duration_sec > 0.5 && !connecting {
             self.hit_zones.push(LyricsHitZone {
-                rect: layout.progress.inset(0.0, -9.0),
+                rect: layout.progress.inset(0.0, -hit_pad_y),
                 action: LyricsHitAction::ScrubProgressBar(progress),
                 line_idx: None,
             });
@@ -898,52 +906,45 @@ impl LyricsViewState {
         let bar_hov = self.controls.hover(LyricsControl::Progress);
         let bar_held = self.controls.press(LyricsControl::Progress);
         let plus_on = self.blossom_cfg.enabled;
+        let base_h = prog.h;
         let vis = crate::lyrics_blossom::eval_blossom_progress_visual(
-            prog.h.max(4.0),
+            base_h,
             self.controls.progress_scale(),
             sa,
         );
-        let prog_draw = if plus_on {
-            RectF::new(prog.x, prog.center_y() - vis.height * 0.5, prog.w, vis.height)
+        let bar_h = if plus_on {
+            vis.height
         } else {
-            prog
+            prog.h + 2.0 * bar_hov + 2.0 * bar_held
         };
+        let prog_draw = RectF::new(prog.x, prog.center_y() - bar_h * 0.5, prog.w, bar_h);
+        let max_bar_h = if plus_on {
+            base_h * 2.0
+        } else {
+            prog.h + 4.0
+        };
+        let hit_pad_y = ((max_bar_h - prog.h) * 0.5 + 6.0).max(9.0);
         self.progress_bar_rect = prog_draw;
-        r.with_plus_lighter(plus_on, |r| {
-            r.fill_rounded_rect(
-                prog_draw,
-                prog_draw.h * 0.5,
-                if plus_on {
-                    Color::rgba(255, 255, 255, vis.track_alpha)
-                } else {
-                    white.with_alpha(0.28 * sa)
-                },
-            );
-            if smtc.duration_sec > 0.5 && !connecting {
-                let fraction = (smtc.position_sec / smtc.duration_sec).clamp(0.0, 1.0) as f32;
-                if plus_on {
-                    if fraction > 0.0005 {
-                        r.push_clip(RectF::new(
-                            prog_draw.x,
-                            prog_draw.y - 1.0,
-                            prog_draw.w * fraction,
-                            prog_draw.h + 2.0,
-                        ));
-                        r.fill_rounded_rect(
-                            prog_draw,
-                            prog_draw.h * 0.5,
-                            Color::rgba(255, 255, 255, vis.fill_alpha),
-                        );
-                        r.pop_clip();
-                    }
-                } else {
-                    draw_smooth_progress_fill(r, prog_draw, fraction, white.with_alpha(0.94 * sa));
-                }
-            }
-        });
+        let fraction = if smtc.duration_sec > 0.5 {
+            (smtc.position_sec / smtc.duration_sec).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        self.draw_blossom_progress_capsule(
+            r,
+            prog_draw,
+            vis,
+            plus_on,
+            connecting,
+            spinner,
+            fraction,
+            reduce_motion,
+            white.with_alpha(0.28 * sa),
+            white.with_alpha((0.92 + 0.08 * bar_held) * sa),
+        );
         if smtc.duration_sec > 0.5 && !connecting {
             self.hit_zones.push(LyricsHitZone {
-                rect: prog.inset(0.0, -9.0),
+                rect: prog.inset(0.0, -hit_pad_y),
                 action: LyricsHitAction::ScrubProgressBar(prog_draw),
                 line_idx: None,
             });
@@ -957,11 +958,22 @@ impl LyricsViewState {
             wide.elapsed_rect.h.max(20.0),
         );
         let times = lerp_rect(wide_times, portrait.times_rect, pt);
+        let dirty_top = (prog.center_y() - max_bar_h * 0.5 - 3.0).min(prog.y - 6.0);
+        let dirty_bot = times
+            .bottom()
+            .max(prog.center_y() + max_bar_h * 0.5 + 3.0)
+            + 4.0;
+        self.last_draw_progress_area_rect = RectF::new(
+            prog.x,
+            dirty_top,
+            prog.w,
+            (dirty_bot - dirty_top).max(36.0),
+        );
         let time_sz = lerp_f32(wide.time_sz, 12.0, pt);
         let time_a = if plus_on {
             ((50.0 + 35.0 * bar_hov + 125.0 * bar_held) / 255.0) * sa
         } else {
-            0.64 * sa
+            (0.60 + 0.12 * bar_hov + 0.24 * bar_held) * sa
         };
         r.with_plus_lighter(plus_on, |r| {
             r.draw_mono_text_volatile(

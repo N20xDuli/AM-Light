@@ -2302,17 +2302,36 @@ impl D2DRenderer {
         }
     }
     #[inline]
-    pub fn can_use_direct_plus_lighter(&self) -> bool {
-        !self.lyrics_ssaa_active
-            && !self.in_lyrics_transition_sheet
-            && !self.lyrics_plus_active
-            && self.target_bitmap.is_some()
+    fn active_lyrics_base_target(&self) -> Option<ID2D1Bitmap1> {
+        if self.in_lyrics_transition_sheet {
+            self.lyrics_trans_fg_bmp.clone()
+        } else {
+            self.target_bitmap.clone()
+        }
     }
 
-    /// Runs `f` with `D2D1_PRIMITIVE_BLEND_ADD` (`plusLighter`) when safe on the main surface,
-    /// unconditionally restoring `D2D1_PRIMITIVE_BLEND_SOURCE_OVER` afterwards.
+    #[inline]
+    pub fn can_use_direct_plus_lighter(&self) -> bool {
+        !self.lyrics_ssaa_active
+            && !self.lyrics_plus_active
+            && self.active_lyrics_base_target().is_some()
+    }
+
+    /// Runs `f` with `D2D1_PRIMITIVE_BLEND_ADD` (`plusLighter`) when safe on the active opaque
+    /// lyrics surface (main target or transition sheet), saving and restoring both primitive blend
+    /// and text antialiasing mode so nesting is safe and state never leaks.
     pub fn with_plus_lighter<R>(&mut self, enabled: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         let active = enabled && self.can_use_direct_plus_lighter();
+        let prev_blend = if active {
+            unsafe { Some(self.dc.GetPrimitiveBlend()) }
+        } else {
+            None
+        };
+        let prev_text_aa = if active {
+            unsafe { Some(self.dc.GetTextAntialiasMode()) }
+        } else {
+            None
+        };
         if active {
             unsafe {
                 self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
@@ -2323,9 +2342,14 @@ impl D2DRenderer {
             }
         }
         let out = f(self);
-        if active {
+        if let Some(blend) = prev_blend {
             unsafe {
-                self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                self.dc.SetPrimitiveBlend(blend);
+            }
+        }
+        if let Some(text_aa) = prev_text_aa {
+            unsafe {
+                self.dc.SetTextAntialiasMode(text_aa);
             }
         }
         out
@@ -2381,7 +2405,9 @@ impl D2DRenderer {
         let Some(ref bmp) = self.lyrics_plus_bmp else {
             return false;
         };
-        self.suspend_dirty_clip();
+        if !self.in_lyrics_transition_sheet {
+            self.suspend_dirty_clip();
+        }
         self.lyrics_plus_active = true;
         unsafe {
             self.dc.SetTarget(bmp);
@@ -2404,7 +2430,7 @@ impl D2DRenderer {
             return;
         }
         self.lyrics_plus_active = false;
-        let Some(main_tgt) = self.target_bitmap.clone() else {
+        let Some(restore_tgt) = self.active_lyrics_base_target() else {
             return;
         };
         let s = self.dpi_scale.max(1.0);
@@ -2416,11 +2442,13 @@ impl D2DRenderer {
         let right = clip_rect.right().clamp(left, win_w_dip);
         let bottom = clip_rect.bottom().clamp(top, win_h_dip);
         unsafe {
-            self.dc.SetTarget(&main_tgt);
+            self.dc.SetTarget(&restore_tgt);
             self.dc.SetDpi(main_dpi, main_dpi);
             self.dc.SetTransform(&Matrix3x2::identity());
             self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-            self.resume_dirty_clip();
+            if !self.in_lyrics_transition_sheet {
+                self.resume_dirty_clip();
+            }
             if let Some(ref bmp) = self.lyrics_plus_bmp {
                 if right > left + 0.5 && bottom > top + 0.5 {
                     let src_rc = D2D_RECT_F {
@@ -2441,7 +2469,6 @@ impl D2DRenderer {
         }
         self.apply_lyrics_dc_aa_state();
     }
-
 
     pub fn apply_lyrics_dc_aa_state(&self) {
         unsafe {
@@ -2518,14 +2545,18 @@ impl D2DRenderer {
         }
         let ss_w = ((self.width_px as f32 * eff_factor).ceil() as u32).clamp(64, 3840);
         let ss_h = ((self.height_px as f32 * eff_factor).ceil() as u32).clamp(64, 2160);
-        if self.lyrics_ssaa_bmp.is_none() || self.lyrics_ssaa_size != (ss_w, ss_h) {
+        let ss_dpi = 96.0 * self.dpi_scale.max(1.0) * eff_factor;
+        if self.lyrics_ssaa_bmp.is_none()
+            || self.lyrics_ssaa_size != (ss_w, ss_h)
+            || (self.lyrics_ssaa_dpi - ss_dpi).abs() > 0.05
+        {
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: ss_dpi,
+                dpiY: ss_dpi,
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
@@ -2544,19 +2575,22 @@ impl D2DRenderer {
             };
             self.lyrics_ssaa_bmp = Some(bmp);
             self.lyrics_ssaa_size = (ss_w, ss_h);
+            self.lyrics_ssaa_dpi = ss_dpi;
             self.gpu_staging_dirty = true;
         }
         let Some(ref ssaa_bmp) = self.lyrics_ssaa_bmp else {
             return false;
         };
-        self.suspend_dirty_clip();
+        if !self.in_lyrics_transition_sheet {
+            self.suspend_dirty_clip();
+        }
         self.lyrics_ssaa_active = true;
         self.lyrics_ssaa_factor = eff_factor;
-        let ss_dpi = 96.0 * self.dpi_scale.max(1.0) * eff_factor;
         unsafe {
             self.dc.SetTarget(ssaa_bmp);
             self.dc.SetDpi(ss_dpi, ss_dpi);
             self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
             self.dc.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -2568,46 +2602,59 @@ impl D2DRenderer {
         true
     }
 
-    pub fn end_lyrics_foreground_ssaa(&mut self, _win_rect: RectF) {
+    pub fn end_lyrics_foreground_ssaa_clipped(&mut self, clip_rect: RectF, use_plus: bool) {
         if !self.lyrics_ssaa_active {
             return;
         }
-        let eff_factor = self.lyrics_ssaa_factor;
         self.lyrics_ssaa_active = false;
-        let Some(main_tgt) = self.target_bitmap.clone() else {
+        let Some(restore_tgt) = self.active_lyrics_base_target() else {
             return;
         };
-        let main_dpi = 96.0 * self.dpi_scale.max(1.0);
+        let s = self.dpi_scale.max(1.0);
+        let main_dpi = 96.0 * s;
+        let win_w_dip = self.width_px as f32 / s;
+        let win_h_dip = self.height_px as f32 / s;
+        let left = clip_rect.x.clamp(0.0, win_w_dip);
+        let top = clip_rect.y.clamp(0.0, win_h_dip);
+        let right = clip_rect.right().clamp(left, win_w_dip);
+        let bottom = clip_rect.bottom().clamp(top, win_h_dip);
         unsafe {
-            self.dc.SetTarget(&main_tgt);
+            self.dc.SetTarget(&restore_tgt);
             self.dc.SetDpi(main_dpi, main_dpi);
             self.dc.SetTransform(&Matrix3x2::identity());
-            self.resume_dirty_clip();
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            if !self.in_lyrics_transition_sheet {
+                self.resume_dirty_clip();
+            }
             if let Some(ref ssaa_bmp) = self.lyrics_ssaa_bmp {
-                let s = self.dpi_scale.max(1.0);
-                let src_rc = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: (self.width_px as f32 * eff_factor).min(self.lyrics_ssaa_size.0 as f32),
-                    bottom: (self.height_px as f32 * eff_factor).min(self.lyrics_ssaa_size.1 as f32),
-                };
-                let dst_rc = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: self.width_px as f32 / s,
-                    bottom: self.height_px as f32 / s,
-                };
-                self.dc.DrawBitmap(
-                    ssaa_bmp,
-                    Some(&dst_rc),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                    Some(&src_rc),
-                    None,
-                );
+                if right > left + 0.5 && bottom > top + 0.5 {
+                    let src_rc = D2D_RECT_F {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    let comp = if use_plus {
+                        D2D1_COMPOSITE_MODE_PLUS
+                    } else {
+                        D2D1_COMPOSITE_MODE_SOURCE_OVER
+                    };
+                    self.dc.DrawImage(
+                        ssaa_bmp,
+                        Some(&pt2(left, top)),
+                        Some(&src_rc),
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        comp,
+                    );
+                }
             }
         }
         self.apply_lyrics_dc_aa_state();
+    }
+
+    #[allow(dead_code)]
+    pub fn end_lyrics_foreground_ssaa(&mut self, win_rect: RectF) {
+        self.end_lyrics_foreground_ssaa_clipped(win_rect, false);
     }
 
     pub fn set_lyrics_subpixel_text_mode(&mut self, enabled: bool) {
@@ -4243,9 +4290,9 @@ impl D2DRenderer {
             bottom: (s.used_dip_h * scale).min(s.alloc_h as f32),
         };
         let outer_sig = outer_sigma.clamp(4.5, 22.0) * scale;
-        let inner_sig = inner_sigma.clamp(2.4, 8.5) * scale;
+        let inner_sig = inner_sigma.clamp(1.5, 10.0) * scale;
         let oa = outer_alpha.clamp(0.0, 0.88);
-        let ia = inner_alpha.clamp(0.0, 0.68);
+        let ia = inner_alpha.clamp(0.0, 0.85);
 
         // Note: Direct2D `CLSID_D2D1ColorMatrix` defaults to `D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED`,
         // which un-premultiplies RGB, multiplies by the 5x4 matrix, and re-premultiplies by the new A.
@@ -4284,7 +4331,7 @@ impl D2DRenderer {
             let border = D2D1_BORDER_MODE_SOFT.0 as u32;
 
             // Pass A: Soft wide atmospheric bloom (per-slot `outer_blur_effect` + exact `oa` attenuation)
-            if oa > 0.02 {
+            if oa > 0.002 {
                 outer_blur.SetInput(0, src_bmp, true);
                 let _ = outer_blur.SetValue(
                     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
@@ -4301,15 +4348,43 @@ impl D2DRenderer {
                     D2D1_PROPERTY_TYPE_FLOAT,
                     &outer_sig.to_le_bytes(),
                 );
+                let mut drew_outer = false;
                 if let (Some(alpha_eff), Ok(blur_out)) = (outer_alpha_opt, outer_blur.GetOutput()) {
                     alpha_eff.SetInput(0, &blur_out, true);
                     let mat_b = build_alpha_mat_bytes(oa);
-                    let _ = alpha_eff.SetValue(
-                        D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
-                        D2D1_PROPERTY_TYPE_BLOB,
-                        &mat_b,
-                    );
-                    if let Ok(out_img) = alpha_eff.GetOutput() {
+                    let set_ok = alpha_eff
+                        .SetValue(
+                            D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                            D2D1_PROPERTY_TYPE_MATRIX_5X4,
+                            &mat_b,
+                        )
+                        .is_ok();
+                    debug_assert!(set_ok, "outer_alpha_effect SetValue MATRIX_5X4 failed");
+                    if set_ok {
+                        if let Ok(out_img) = alpha_eff.GetOutput() {
+                            self.dc.DrawImage(
+                                &out_img,
+                                Some(&pt2(0.0, 0.0)),
+                                Some(&full_rc),
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                            );
+                            drew_outer = true;
+                        }
+                    }
+                }
+                if !drew_outer {
+                    if let Ok(out_img) = outer_blur.GetOutput() {
+                        let lp = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: full_rc,
+                            geometricMask: std::mem::ManuallyDrop::new(None),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: oa,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        self.dc.PushLayer(&lp, None);
                         self.dc.DrawImage(
                             &out_img,
                             Some(&pt2(0.0, 0.0)),
@@ -4317,31 +4392,13 @@ impl D2DRenderer {
                             D2D1_INTERPOLATION_MODE_LINEAR,
                             D2D1_COMPOSITE_MODE_SOURCE_OVER,
                         );
+                        self.dc.PopLayer();
                     }
-                } else if let Ok(out_img) = outer_blur.GetOutput() {
-                    let lp = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: full_rc,
-                        geometricMask: std::mem::ManuallyDrop::new(None),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: Matrix3x2::identity(),
-                        opacity: oa,
-                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    };
-                    self.dc.PushLayer(&lp, None);
-                    self.dc.DrawImage(
-                        &out_img,
-                        Some(&pt2(0.0, 0.0)),
-                        Some(&full_rc),
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                    );
-                    self.dc.PopLayer();
                 }
             }
 
             // Pass B: Smooth tight inner halo (per-slot `inner_blur_effect` + exact `ia` attenuation!)
-            if ia > 0.02 {
+            if ia > 0.002 {
                 let inner_blur = inner_blur_opt.unwrap_or(outer_blur);
                 if inner_blur_opt.is_none() {
                     let _ = self.dc.Flush(None, None);
@@ -4364,15 +4421,43 @@ impl D2DRenderer {
                 );
                 // Use SOURCE_OVER (never additive PLUS) so dense CJK Kanji/Hanzi inner strokes never blow out to solid white!
                 let comp_mode = D2D1_COMPOSITE_MODE_SOURCE_OVER;
+                let mut drew_inner = false;
                 if let (Some(alpha_eff), Ok(blur_out)) = (inner_alpha_opt, inner_blur.GetOutput()) {
                     alpha_eff.SetInput(0, &blur_out, true);
                     let mat_b = build_alpha_mat_bytes(ia);
-                    let _ = alpha_eff.SetValue(
-                        D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
-                        D2D1_PROPERTY_TYPE_BLOB,
-                        &mat_b,
-                    );
-                    if let Ok(in_img) = alpha_eff.GetOutput() {
+                    let set_ok = alpha_eff
+                        .SetValue(
+                            D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+                            D2D1_PROPERTY_TYPE_MATRIX_5X4,
+                            &mat_b,
+                        )
+                        .is_ok();
+                    debug_assert!(set_ok, "inner_alpha_effect SetValue MATRIX_5X4 failed");
+                    if set_ok {
+                        if let Ok(in_img) = alpha_eff.GetOutput() {
+                            self.dc.DrawImage(
+                                &in_img,
+                                Some(&pt2(0.0, 0.0)),
+                                Some(&full_rc),
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                comp_mode,
+                            );
+                            drew_inner = true;
+                        }
+                    }
+                }
+                if !drew_inner {
+                    if let Ok(in_img) = inner_blur.GetOutput() {
+                        let lp = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: full_rc,
+                            geometricMask: std::mem::ManuallyDrop::new(None),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: ia,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        self.dc.PushLayer(&lp, None);
                         self.dc.DrawImage(
                             &in_img,
                             Some(&pt2(0.0, 0.0)),
@@ -4380,26 +4465,8 @@ impl D2DRenderer {
                             D2D1_INTERPOLATION_MODE_LINEAR,
                             comp_mode,
                         );
+                        self.dc.PopLayer();
                     }
-                } else if let Ok(in_img) = inner_blur.GetOutput() {
-                    let lp = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: full_rc,
-                        geometricMask: std::mem::ManuallyDrop::new(None),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: Matrix3x2::identity(),
-                        opacity: ia,
-                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    };
-                    self.dc.PushLayer(&lp, None);
-                    self.dc.DrawImage(
-                        &in_img,
-                        Some(&pt2(0.0, 0.0)),
-                        Some(&full_rc),
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        comp_mode,
-                    );
-                    self.dc.PopLayer();
                 }
             }
             // Only flush when falling back to shared glow effects across slots!
@@ -4496,6 +4563,7 @@ impl D2DRenderer {
         self.lyrics_ssaa_active = false;
         self.lyrics_ssaa_bmp = None;
         self.lyrics_ssaa_size = (0, 0);
+        self.lyrics_ssaa_dpi = 96.0;
         self.lyrics_plus_active = false;
         self.lyrics_plus_bmp = None;
         self.lyrics_plus_size = (0, 0);

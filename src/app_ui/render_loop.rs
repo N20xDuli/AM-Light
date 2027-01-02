@@ -1892,6 +1892,13 @@ impl AppUi {
             } else {
                 (self.mouse_pos, self.mouse_down)
             };
+            let drag_seek = matches!(self.active_drag, Some(ActiveDrag::LyricsSeek(_)));
+            let drag_vol = matches!(self.active_drag, Some(ActiveDrag::LyricsVolume(_)));
+            self.lyrics_view.set_active_drag(drag_seek, drag_vol);
+            self.lyrics_view.animator.is_scrubbing = matches!(
+                self.active_drag,
+                Some(ActiveDrag::LyricsSeek(_) | ActiveDrag::MiniPlayerSeek(_))
+            );
             self.lyrics_view.step_controls(
                 pointer,
                 mouse_down,

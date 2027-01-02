@@ -93,23 +93,63 @@ pub struct PostUpdateSummary {
 
 pub const BUILD_CHANNEL: &str = env!("AM_LIGHT_BUILD_CHANNEL");
 pub const BUILD_TIME: &str = env!("AM_LIGHT_BUILD_TIME");
+pub const BUILD_TAG: &str = env!("AM_LIGHT_BUILD_TAG");
+pub const BUILD_NOTES: &str = env!("AM_LIGHT_BUILD_NOTES");
 
 pub fn format_display_version(pkg_version: &str, build_channel: &str, build_time: &str) -> String {
+    format_display_version_with_tag(pkg_version, build_channel, build_time, "")
+}
+
+pub fn format_display_version_with_tag(
+    pkg_version: &str,
+    build_channel: &str,
+    build_time: &str,
+    build_tag: &str,
+) -> String {
     let ver = normalize_version(pkg_version);
+    let tag = build_tag.trim().trim_start_matches('+').trim();
+    let tag_suffix = if tag.is_empty() {
+        String::new()
+    } else {
+        format!("+{tag}")
+    };
     if build_channel.trim().eq_ignore_ascii_case("dev") {
         let ts = build_time.trim();
         if ts.is_empty() {
-            format!("v{ver}-dev")
+            format!("v{ver}-dev{tag_suffix}")
         } else {
-            format!("v{ver}-dev ({ts})")
+            format!("v{ver}-dev{tag_suffix} ({ts})")
         }
     } else {
-        format!("v{ver}")
+        format!("v{ver}{tag_suffix}")
     }
 }
 
 pub fn current_display_version() -> String {
-    format_display_version(env!("CARGO_PKG_VERSION"), BUILD_CHANNEL, BUILD_TIME)
+    format_display_version_with_tag(
+        env!("CARGO_PKG_VERSION"),
+        BUILD_CHANNEL,
+        BUILD_TIME,
+        BUILD_TAG,
+    )
+}
+
+pub fn current_build_notes() -> &'static str {
+    BUILD_NOTES.trim()
+}
+
+pub fn current_window_title() -> String {
+    let tag = BUILD_TAG.trim();
+    let notes = BUILD_NOTES.trim();
+    if tag.is_empty() && notes.is_empty() {
+        return "AM Light".to_string();
+    }
+    let ver = current_display_version();
+    if notes.is_empty() {
+        format!("AM Light {ver}")
+    } else {
+        format!("AM Light {ver} — {notes}")
+    }
 }
 
 pub fn normalize_version(raw: &str) -> String {
@@ -2768,5 +2808,38 @@ AM Light v0.4.1 更新概要 / What's New:
         assert!(is_newer_version_for_channel(
             "0.4.2-beta.2", "release", "", "v0.4.2", "0.4.2", UpdateChannel::Prerelease
         ));
+    }
+
+    #[test]
+    fn build_tag_formats_display_version_and_preserves_semver_and_rank() {
+        assert_eq!(
+            format_display_version_with_tag("0.4.1", "release", "", "glow-v3"),
+            "v0.4.1+glow-v3"
+        );
+        assert_eq!(
+            format_display_version_with_tag("0.4.1", "dev", "2027-01-02 15:00", "glow-v3"),
+            "v0.4.1-dev+glow-v3 (2027-01-02 15:00)"
+        );
+        assert_eq!(
+            format_display_version_with_tag("0.4.1", "dev", "", "glow-v3"),
+            "v0.4.1-dev+glow-v3"
+        );
+        assert_eq!(
+            format_display_version_with_tag("0.4.1", "release", "", "  "),
+            "v0.4.1"
+        );
+        assert_eq!(parse_semver("v0.4.1+glow-v3"), Some((0, 4, 1)));
+        assert_eq!(
+            parse_semver("v0.4.1-dev+glow-v3 (2027-01-02 15:00)"),
+            Some((0, 4, 1))
+        );
+        assert_eq!(
+            prerelease_rank("v0.4.1-dev+glow-v3 (2027-01-02 15:00)"),
+            Some((0, 0))
+        );
+        assert_eq!(
+            extract_dev_build_timestamp("v0.4.1-dev+glow-v3 (2027-01-02 15:00)"),
+            Some("2027-01-02 15:00".to_string())
+        );
     }
 }

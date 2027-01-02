@@ -7661,7 +7661,9 @@ impl AppUi {
                 .clone()
                 .map(|url| ("前往下载", String::new(), UiAction::OpenUrl(url)))
         };
-        let h = ROW_H * (7.0 + if update.is_some() { 1.0 } else { 0.0 }) + 54.0;
+        let build_notes = updater::current_build_notes();
+        let extra_notes_row = if build_notes.is_empty() { 0.0 } else { 1.0 };
+        let h = ROW_H * (7.0 + if update.is_some() { 1.0 } else { 0.0 } + extra_notes_row) + 54.0;
         if !on_screen(y, h, view_h) {
             return y + group_height("", h, 0.0);
         }
@@ -7674,6 +7676,11 @@ impl AppUi {
             None,
             None,
         );
+        if !build_notes.is_empty() {
+            let notes_row = next(ROW_H);
+            Self::draw_ipad_divider(r, cx, cw, notes_row.y);
+            self.draw_ipad_value_row(r, notes_row, "本次构建说明", build_notes, None, None);
+        }
         let checking = self.update_checking;
         let status = self
             .update_status_msg
