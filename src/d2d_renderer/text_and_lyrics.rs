@@ -3571,6 +3571,8 @@ impl D2DRenderer {
         self.modal_blur_cap_bmp = None;
         self.modal_blur_half_bmp = None;
         self.modal_blur_cap_size = (0, 0);
+        self.release_apple_park_preview_rt();
+        *self.apple_park_preview_bmps.borrow_mut() = [None, None, None];
         #[cfg(feature = "full-app")]
         self.release_danmaku_sprite_cache();
         if let Some(ref mut gpu) = self.viz_shaders_gpu {
@@ -4167,7 +4169,7 @@ impl D2DRenderer {
         1.0
     }
 
-    fn restore_active_target_with_aa(&mut self, use_lyrics_aa: bool) {
+    pub(in crate::d2d_renderer) fn restore_active_target_with_aa(&mut self, use_lyrics_aa: bool) {
         self.offscreen_base_scale = 1.0;
         unsafe {
             let restored = if let Some(main_tgt) = self.active_draw_target() {
@@ -4468,7 +4470,11 @@ impl D2DRenderer {
 
     #[inline]
     pub(in crate::d2d_renderer) fn active_draw_target(&self) -> Option<&ID2D1Bitmap1> {
-        if self.lyrics_plus_active {
+        if self.apple_park_preview_target_active {
+            self.apple_park_preview_rt
+                .as_ref()
+                .or(self.target_bitmap.as_ref())
+        } else if self.lyrics_plus_active {
             self.lyrics_plus_bmp
                 .as_ref()
                 .or(self.target_bitmap.as_ref())

@@ -3450,6 +3450,27 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::SetLiquidGlassBlur(blur) => {
+                self.settings.liquid_glass_blur = clamp_liquid_glass_blur(blur);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLiquidGlassBlur(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let snapped = ((t * 2.0) * 20.0).round() / 20.0;
+                self.settings.liquid_glass_blur = clamp_liquid_glass_blur(snapped);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLiquidGlassScatter => {
+                self.settings.liquid_glass_scatter = !self.settings.liquid_glass_scatter;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::DragAppleParkPreview(_) => {}
             UiAction::SetCustomBgMode(mode) => {
                 self.settings.custom_bg_mode = mode;
                 if self.wake_hwnd != 0 {

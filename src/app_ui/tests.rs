@@ -25664,3 +25664,217 @@ fn liquid_glass_opacity_serde_clamp_actions_and_apple_park_preview() {
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn apple_park_preview_scroll_no_top_bleed_and_blur_scatter_settings() {
+    use crate::app_ui::settings_nav::SettingsDetailPage;
+
+    // 1. Settings defaults, serde clamps, and actions for blur & scatter.
+    let def = AppSettings::default();
+    assert!((def.liquid_glass_blur - 1.0).abs() < 1e-5);
+    assert!(def.liquid_glass_scatter);
+    let legacy: AppSettings = serde_json::from_str("{}").expect("legacy parse");
+    assert!((legacy.liquid_glass_blur - 1.0).abs() < 1e-5);
+    assert!(legacy.liquid_glass_scatter);
+    let lo: AppSettings = serde_json::from_str(r#"{"liquid_glass_blur": -0.5}"#).expect("lo");
+    assert!((lo.liquid_glass_blur - 0.0).abs() < 1e-5);
+    let hi: AppSettings = serde_json::from_str(r#"{"liquid_glass_blur": 3.5}"#).expect("hi");
+    assert!((hi.liquid_glass_blur - 2.0).abs() < 1e-5);
+
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightAppleParkV4QA"));
+    renderer.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    ui.settings.set_surface_style(UiSurfaceStyle::LiquidGlass);
+    Theme::set_light_mode(true);
+    renderer.set_light_mode(true);
+
+    ui.execute_action(UiAction::SetLiquidGlassBlur(f32::NAN));
+    assert!((ui.settings.liquid_glass_blur - 1.0).abs() < 1e-5);
+    ui.execute_action(UiAction::SetLiquidGlassBlur(1.45));
+    assert!((ui.settings.liquid_glass_blur - 1.45).abs() < 1e-5);
+    ui.execute_action(UiAction::ToggleLiquidGlassScatter);
+    assert!(!ui.settings.liquid_glass_scatter);
+    ui.execute_action(UiAction::ToggleLiquidGlassScatter);
+    assert!(ui.settings.liquid_glass_scatter);
+    ui.execute_action(UiAction::SetLiquidGlassBlur(1.0));
+
+    let qa_dir = std::env::var_os("AM_LIGHT_BLOSSOM_V4_QA_DIR").map(std::path::PathBuf::from);
+    if let Some(ref d) = qa_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    // 2. Open the in-window Settings Overlay on Material (where the top-bleed bug manifested!)
+    ui.route = PageRoute::Home;
+    ui.open_settings_overlay(Some(settings_nav::SettingsSectionId::Appearance));
+    {
+        let mut surf = ui.settings_overlay_surface.take().expect("overlay surface");
+        surf.select_detail_for_test(&mut ui, SettingsDetailPage::Material);
+        ui.settings_overlay_surface = Some(surf);
+    }
+    ui.settings_overlay_open_t = 1.0;
+
+    // Frame 1: scroll=0, preview_scroll=0
+    renderer.reset_frame_stats();
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(
+        ui.apple_park_preview_max_scroll_y > 200.0,
+        "Apple Park preview must be scrollable, got max_scroll_y={}",
+        ui.apple_park_preview_max_scroll_y
+    );
+
+    // Check that the new controls exist in Settings Overlay hit regions!
+    {
+        let surf = ui.settings_overlay_surface.as_ref().expect("overlay surface");
+        assert!(
+            surf.hits.iter().any(|h| matches!(h.action, UiAction::ScrubLiquidGlassBlur(_))),
+            "Material page must expose ScrubLiquidGlassBlur"
+        );
+        assert!(
+            surf.hits.iter().any(|h| matches!(h.action, UiAction::ToggleLiquidGlassScatter)),
+            "Material page must expose ToggleLiquidGlassScatter"
+        );
+    }
+    let px_top = renderer.readback_backbuffer_bgra().expect("readback top").2;
+    if let Some(ref d) = qa_dir {
+        renderer.save_backbuffer_to_png(&d.join("qa_1_apple_park_top.png")).expect("save qa1");
+    }
+
+    // Frame 2 (static identical state): preview RT cache hit -> 0 extra preview bakes!
+    let bakes_before_hit = renderer.apple_park_preview_bake_count();
+    renderer.reset_frame_stats();
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let bakes_after_hit = renderer.apple_park_preview_bake_count();
+    let st_hit = renderer.frame_stats();
+    assert_eq!(
+        bakes_after_hit, bakes_before_hit,
+        "static idle frame on Material page must reuse cached Apple Park preview RT with 0 bakes (stats={}/{})",
+        st_hit.glass_snapshot_flushes, st_hit.glass_snapshot_blurs,
+    );
+    ui.apple_park_preview_scroll_y = 4.0;
+    ui.apple_park_preview_scroll_target_y = 4.0;
+    renderer.reset_frame_stats();
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    let bakes_after_miss = renderer.apple_park_preview_bake_count();
+    assert_eq!(
+        bakes_after_miss,
+        bakes_after_hit + 1,
+        "preview scroll must bake exactly once using 1 shared LocalRegion pyramid"
+    );
+    ui.apple_park_preview_scroll_y = 0.0;
+    ui.apple_park_preview_scroll_target_y = 0.0;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+
+    // 3. Nested wheel & drag scrolling inside the Apple Park preview MUST NOT scroll outer Settings!
+    let preview_center = (
+        ui.apple_park_preview_rect.center_x(),
+        ui.apple_park_preview_rect.center_y(),
+    );
+    {
+        let mut surf = ui.settings_overlay_surface.take().unwrap();
+        surf.motion(&mut ui, preview_center.0, preview_center.1);
+        let prev_outer = surf.scroll_target_for_test();
+        surf.wheel(&mut ui, -3.0);
+        assert!(
+            ui.apple_park_preview_scroll_target_y > 80.0,
+            "wheel inside preview must scroll preview down, got {}",
+            ui.apple_park_preview_scroll_target_y
+        );
+        assert!(
+            (surf.scroll_target_for_test() - prev_outer).abs() < 0.01,
+            "wheel inside preview must NOT move outer Settings scroll"
+        );
+        // Drag-to-scroll directly to the Rainbow Arch section (~580 DIP).
+        ui.apple_park_preview_scroll_y = 580.0;
+        ui.apple_park_preview_scroll_target_y = 580.0;
+        ui.settings_overlay_surface = Some(surf);
+    }
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    if let Some(ref d) = qa_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("qa_2_apple_park_scrolled_rainbow.png"))
+            .expect("save qa2");
+    }
+
+    // 4. Anti-regression proof for Bug #2 (top-of-window refraction when outer Settings scrolls down!):
+    // Compare interior RGB of the pinned bottom floating glass bar at outer scroll_y=0 vs scroll_y=140
+    // (shifted up by exactly 140px in screen coordinates). They MUST match pixel-for-pixel!
+    let panel = ui.settings_overlay_rect;
+    let card_local = ui.apple_park_preview_rect;
+    let bar_cx = (panel.x + card_local.center_x() - 26.0) as usize;
+    let bar_cy_0 = (panel.y + card_local.bottom() - 33.0) as usize;
+    let px_rainbow_0 = renderer.readback_backbuffer_bgra().expect("readback rb0").2;
+
+    {
+        let mut surf = ui.settings_overlay_surface.take().unwrap();
+        surf.set_scroll_for_test(140.0);
+        ui.settings_overlay_surface = Some(surf);
+    }
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    if let Some(ref d) = qa_dir {
+        renderer
+            .save_backbuffer_to_png(&d.join("qa_3_settings_scrolled_no_top_bleed.png"))
+            .expect("save qa3");
+    }
+    let px_rainbow_140 = renderer.readback_backbuffer_bgra().expect("readback rb140").2;
+    let bar_cy_140 = bar_cy_0.saturating_sub(140);
+    let mut max_ch_diff = 0i32;
+    let mut mean_diff = 0.0f64;
+    let mut samples = 0u64;
+    for dy in -8isize..=8isize {
+        for dx in -40isize..=40isize {
+            let x = (bar_cx as isize + dx) as usize;
+            let y0 = (bar_cy_0 as isize + dy) as usize;
+            let y1 = (bar_cy_140 as isize + dy) as usize;
+            let i0 = (y0 * 1280 + x) * 4;
+            let i1 = (y1 * 1280 + x) * 4;
+            for c in 0..3 {
+                let d = (px_rainbow_0[i0 + c] as i32 - px_rainbow_140[i1 + c] as i32).abs();
+                max_ch_diff = max_ch_diff.max(d);
+                mean_diff += d as f64;
+                samples += 1;
+            }
+        }
+    }
+    let avg_diff = mean_diff / samples.max(1) as f64;
+    assert!(
+        avg_diff < 2.5 && max_ch_diff < 12,
+        "scrolling outer Settings must NOT make preview glass refract the top of the window (avg_diff={avg_diff:.2}, max={max_ch_diff})"
+    );
+
+    // 5. Optional visual comparison PNGs for scatter OFF/ON and blur 0%/100%/200%.
+    if let Some(ref d) = qa_dir {
+        let mut surf = ui.settings_overlay_surface.take().unwrap();
+        surf.set_scroll_for_test(0.0);
+        ui.settings_overlay_surface = Some(surf);
+        ui.apple_park_preview_scroll_y = 580.0;
+        ui.apple_park_preview_scroll_target_y = 580.0;
+        ui.settings.liquid_glass_scatter = false;
+        ui.settings.liquid_glass_blur = 1.0;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        renderer.save_backbuffer_to_png(&d.join("qa_4_scatter_off.png")).expect("save qa4_off");
+
+        ui.settings.liquid_glass_scatter = true;
+        ui.settings.liquid_glass_blur = 0.0;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        renderer.save_backbuffer_to_png(&d.join("qa_5_blur_0.png")).expect("save qa5_0");
+
+        ui.settings.liquid_glass_blur = 2.0;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        renderer.save_backbuffer_to_png(&d.join("qa_5_blur_200.png")).expect("save qa5_200");
+
+        // Also capture Light Mode at default blur=100%, scatter=ON over the Rainbow Arch section.
+        ui.settings.theme_mode = AppThemeMode::Light;
+        ui.settings.liquid_glass_blur = 1.0;
+        ui.settings.liquid_glass_scatter = true;
+        ui.step_and_render_ex(&mut renderer, 0.016, false);
+        renderer.save_backbuffer_to_png(&d.join("qa_6_light_rainbow.png")).expect("save qa6_light");
+    }
+
+    let _ = px_top;
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

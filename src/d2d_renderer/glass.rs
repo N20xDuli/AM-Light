@@ -570,6 +570,8 @@ impl D2DRenderer {
                     refraction_strength: refr,
                     dispersion_strength: disp,
                     opacity: self.glass_tuning.opacity,
+                    blur_strength: self.glass_tuning.blur_strength,
+                    scatter_enabled: self.glass_tuning.scatter_enabled,
                     user_tint: None,
                 },
                 light_mode: self.light_mode,
@@ -3893,10 +3895,11 @@ impl D2DRenderer {
         }
 
         let s = self.dpi_scale.max(1.0);
-        let rx_px = params.rect_px.x;
-        let ry_px = params.rect_px.y;
+        let mut rx_px = params.rect_px.x;
+        let mut ry_px = params.rect_px.y;
         let rw_px = params.rect_px.w;
         let rh_px = params.rect_px.h;
+        let mut local_xf_shift_px = (0.0f32, 0.0f32);
 
         // 1. Solid top-bar fast path (zero snapshot copy, zero mip pyramid blur, zero texture reads!)
         let slot: GlassBackdropSlot = if self.glass_snapshot_active
@@ -3962,13 +3965,36 @@ impl D2DRenderer {
         };
 
         // 2. Local capture fallback for popovers / context menus / floating sidebar / modals
-        if slot == GlassBackdropSlot::LocalRegion {
+        //    (reuses the pre-captured `LocalRegion` pyramid with 0 flushes when `glass_local_shared_ready` is true).
+        if slot == GlassBackdropSlot::LocalRegion && !self.glass_local_shared_ready {
             if !allow_local_capture {
                 return false;
             }
             let Some(active_tgt) = self.active_draw_target().cloned() else {
                 return false;
             };
+            // Account for pure D2D parent translations (e.g. embedded Settings overlay) so
+            // `CopySubresourceRegion` reads the actual screen pixels behind this surface!
+            let mut active_xf = Matrix3x2::identity();
+            unsafe {
+                self.dc.GetTransform(&mut active_xf);
+            }
+            if (active_xf.M11 - 1.0).abs() < 1e-4
+                && (active_xf.M22 - 1.0).abs() < 1e-4
+                && active_xf.M12.abs() < 1e-4
+                && active_xf.M21.abs() < 1e-4
+                && (active_xf.M31.abs() > 0.01 || active_xf.M32.abs() > 0.01)
+            {
+                let tx = active_xf.M31 * s;
+                let ty = active_xf.M32 * s;
+                local_xf_shift_px = (tx, ty);
+                rx_px += tx;
+                ry_px += ty;
+                params.rect_px.x += tx;
+                params.rect_px.y += ty;
+                params.caustic_px.0 += tx;
+                params.caustic_px.1 += ty;
+            }
             let use_blossom = !params.frosted_only && !params.is_prominent_light;
             let pad_px = (if use_blossom { 40.0 } else { 28.0 } * s).ceil();
             let px_l = ((rx_px - pad_px).floor() as i32).clamp(0, self.width_px as i32 - 1) as u32;
@@ -4064,7 +4090,12 @@ impl D2DRenderer {
             };
             self.dc.SetDpi(96.0, 96.0);
             self.dc.SetTransform(&xf_px);
-            let dst_rc = to_d2d_rect(tile.dst_px);
+            let dst_rc = to_d2d_rect(RectF::new(
+                tile.dst_px.x - local_xf_shift_px.0,
+                tile.dst_px.y - local_xf_shift_px.1,
+                tile.dst_px.w,
+                tile.dst_px.h,
+            ));
             let src_rc = to_d2d_rect(tile.src_px);
             self.dc.DrawBitmap(
                 &atlas_bmp,

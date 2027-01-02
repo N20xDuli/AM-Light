@@ -1179,7 +1179,15 @@ impl D2DRenderer {
                 platform_icon_kugou_bmp: std::cell::RefCell::new(None),
                 #[cfg(feature = "full-app")]
                 platform_icon_netease_bmp: std::cell::RefCell::new(None),
-                apple_park_preview_bmp: std::cell::RefCell::new(None),
+                apple_park_preview_bmps: std::cell::RefCell::new([None, None, None]),
+                apple_park_preview_rt: None,
+                apple_park_preview_rt_size: (0, 0),
+                apple_park_preview_rt_fp: 0,
+                apple_park_preview_rt_valid: false,
+                apple_park_preview_target_active: false,
+                apple_park_preview_saved_snap: (false, false, false),
+                apple_park_preview_bake_count: 0,
+                glass_local_shared_ready: false,
                 wic,
                 solid_brush,
                 round_stroke,
@@ -2388,6 +2396,7 @@ impl D2DRenderer {
         self.modal_blur_cap_bmp = None;
         self.modal_blur_half_bmp = None;
         self.modal_blur_cap_size = (0, 0);
+        self.release_apple_park_preview_rt();
         self.backbuffer_rotated_after_present.set(false);
         unsafe {
             self.dc.SetTarget(None);
@@ -2486,6 +2495,7 @@ impl D2DRenderer {
             self.glass_bot_half_h = 0;
             self.glass_snapshot_active = false;
             self.glass_snapshot_strip_mode = false;
+            self.release_apple_park_preview_rt();
             self.unbind_glass_effect_inputs();
             if let Some(ref mut gpu) = self.liquid_glass_gpu {
                 gpu.release_surfaces(false);

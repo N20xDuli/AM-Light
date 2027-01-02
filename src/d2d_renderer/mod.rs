@@ -476,7 +476,15 @@ pub struct D2DRenderer {
     platform_icon_kugou_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
     #[cfg(feature = "full-app")]
     platform_icon_netease_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
-    apple_park_preview_bmp: std::cell::RefCell<Option<(ID2D1Bitmap1, u32, u32)>>,
+    apple_park_preview_bmps: std::cell::RefCell<[Option<(ID2D1Bitmap1, u32, u32)>; 3]>,
+    apple_park_preview_rt: Option<ID2D1Bitmap1>,
+    apple_park_preview_rt_size: (u32, u32),
+    apple_park_preview_rt_fp: u64,
+    apple_park_preview_rt_valid: bool,
+    apple_park_preview_target_active: bool,
+    apple_park_preview_saved_snap: (bool, bool, bool),
+    apple_park_preview_bake_count: u64,
+    glass_local_shared_ready: bool,
     pub wic: IWICImagingFactory,
     pub solid_brush: ID2D1SolidColorBrush,
     pub round_stroke: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
@@ -1122,3 +1130,5 @@ impl Drop for D2DRenderer {
 
 #[cfg(test)]
 mod tests;
+
+pub use aurora_and_media::AppleParkPreviewPhoto;

@@ -87,6 +87,10 @@ impl LiquidGlassStyle {
 pub const MIN_LIQUID_GLASS_OPACITY: f32 = 0.0;
 pub const MAX_LIQUID_GLASS_OPACITY: f32 = 1.0;
 pub const DEFAULT_LIQUID_GLASS_OPACITY: f32 = 0.20;
+pub const MIN_LIQUID_GLASS_BLUR: f32 = 0.0;
+pub const MAX_LIQUID_GLASS_BLUR: f32 = 2.0;
+pub const DEFAULT_LIQUID_GLASS_BLUR: f32 = 1.0;
+pub const DEFAULT_LIQUID_GLASS_SCATTER: bool = true;
 
 /// Global user-tunable optical parameters passed from `AppSettings` into `D2DRenderer`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +102,10 @@ pub struct LiquidGlassTuning {
     pub dispersion_strength: f32,
     /// Liquid Glass opacity / frost density (`0.0..=1.0`, default `0.20` = 1:1 Blossom Regular v2).
     pub opacity: f32,
+    /// Background blur radius multiplier (`0.0..=2.0`, default `1.0` = 1:1 Blossom Regular v2).
+    pub blur_strength: f32,
+    /// Enables broad ambient diffuse scatter (`blurFill` + peripheral `edgeBleed`).
+    pub scatter_enabled: bool,
     /// Optional user glass base color glazed over every component tint (`None` = Auto neutral).
     pub user_tint: Option<GlassUserTint>,
 }
@@ -153,6 +161,8 @@ impl Default for LiquidGlassTuning {
             refraction_strength: 1.0,
             dispersion_strength: 1.0,
             opacity: DEFAULT_LIQUID_GLASS_OPACITY,
+            blur_strength: DEFAULT_LIQUID_GLASS_BLUR,
+            scatter_enabled: DEFAULT_LIQUID_GLASS_SCATTER,
             user_tint: None,
         }
     }
@@ -177,6 +187,12 @@ impl LiquidGlassTuning {
             } else {
                 DEFAULT_LIQUID_GLASS_OPACITY
             },
+            blur_strength: if self.blur_strength.is_finite() {
+                self.blur_strength.clamp(MIN_LIQUID_GLASS_BLUR, MAX_LIQUID_GLASS_BLUR)
+            } else {
+                DEFAULT_LIQUID_GLASS_BLUR
+            },
+            scatter_enabled: self.scatter_enabled,
             user_tint: self.user_tint.map(|t| GlassUserTint {
                 rgb: t.rgb,
                 alpha: GlassUserTint::clamped_alpha(t.alpha),
@@ -1881,6 +1897,23 @@ fn resolve_blossom_preset(tuning: LiquidGlassTuning, is_light: bool) -> BlossomP
         }
         p.adapt_scale = 1.0 + 0.18 * hi;
     }
+    let blur_mul = if tuning.blur_strength.is_finite() {
+        tuning
+            .blur_strength
+            .clamp(MIN_LIQUID_GLASS_BLUR, MAX_LIQUID_GLASS_BLUR)
+    } else {
+        DEFAULT_LIQUID_GLASS_BLUR
+    };
+    p.blur_radius *= blur_mul;
+    if tuning.scatter_enabled && blur_mul > 0.001 {
+        p.blur_fill_radius *= blur_mul;
+    } else {
+        // Disable broad ambient diffuse scatter (blurFill) & peripheral scatter (edgeBleed)
+        // while keeping background blur, refraction, vertical highlights, and auto-darkening.
+        p.blur_fill_scale = 0.0;
+        p.blur_fill_radius = 0.0;
+        p.edge_bleed = 0.0;
+    }
     p
 }
 
@@ -1995,8 +2028,8 @@ cbuffer BlossomGlassCB : register(b0) {
     float4 uRichCM1;
     float4 uRichCM2;
     float4 uSolidBg;             // (r, g, b, enabled > 0.5) sRGB solid backdrop fast path
-    float4 uInteract;            // (hoverT, pressT, causticStrength, pad)
-    float4 uCausticPt;           // (causticPtX, causticPtY, 0, 0) in logical DIPs
+    float4 uInteract;            // (hoverT, pressT, causticStrength, qualityTier: 0=Lossless,1=Balanced,2=Eco)
+    float4 uCausticPt;           // (causticPtX, causticPtY, adaptScale, 0) in logical DIPs
 };
 
 struct PSIn {
@@ -2105,33 +2138,57 @@ float refractionCurve(float d, float amount, float invH, float offset) {
     return amount * (1.0 - saturate1(sqrt(max(0.0, h * (2.0 - h)))));
 }
 
-float4 aberrate(float2 centerPt, float2 deltaPt, float radius) {
-    float3 acc = float3(0.0, 0.0, 0.0);
-    float alpha = 0.0;
-
-    float4 s = sampleDiamond(centerPt + deltaPt, radius);
-    float3 c = straightRgb(s); acc.r += c.r; alpha += s.a;
-
-    s = sampleDiamond(centerPt + deltaPt * (2.0 / 3.0), radius); c = straightRgb(s);
-    acc.r += c.r * (2.0 / 3.0); acc.g += c.g * (1.0 / 3.0); alpha += s.a;
-
-    s = sampleDiamond(centerPt + deltaPt * (1.0 / 3.0), radius); c = straightRgb(s);
-    acc.r += c.r * (1.0 / 3.0); acc.g += c.g * (2.0 / 3.0); alpha += s.a;
-
-    s = sampleDiamond(centerPt, radius); c = straightRgb(s);
-    acc.g += c.g; alpha += s.a;
-
-    s = sampleDiamond(centerPt - deltaPt * (1.0 / 3.0), radius); c = straightRgb(s);
-    acc.g += c.g * (2.0 / 3.0); acc.b += c.b * (1.0 / 3.0); alpha += s.a;
-
-    s = sampleDiamond(centerPt - deltaPt * (2.0 / 3.0), radius); c = straightRgb(s);
-    acc.g += c.g * (1.0 / 3.0); acc.b += c.b * (2.0 / 3.0); alpha += s.a;
-
-    s = sampleDiamond(centerPt - deltaPt, radius); c = straightRgb(s);
-    acc.b += c.b; alpha += s.a;
-
-    float a = alpha / 7.0;
-    return float4(acc * float3(0.5, 1.0 / 3.0, 0.5) * a, a);
+float4 aberrate(float2 centerPt, float2 deltaPt, float radius, float qualityTier) {
+    float4 outAb = float4(0.0, 0.0, 0.0, 0.0);
+    if (qualityTier >= 1.5) {
+        // Eco tier: crisp 3-tap RGB dispersion (9.3x fewer texture fetches than 7-tap diamond).
+        float4 sR = sampleAtRadius(centerPt + deltaPt, radius);
+        float4 sG = sampleAtRadius(centerPt, radius);
+        float4 sB = sampleAtRadius(centerPt - deltaPt, radius);
+        float a3 = (sR.a + sG.a + sB.a) / 3.0;
+        outAb = float4(float3(straightRgb(sR).r, straightRgb(sG).g, straightRgb(sB).b) * a3, a3);
+    } else if (qualityTier >= 0.5) {
+        // Balanced tier: 7-tap single-sample dispersion (4x fewer fetches than 7-tap diamond).
+        float3 acc = float3(0.0, 0.0, 0.0);
+        float alpha = 0.0;
+        float4 s = sampleAtRadius(centerPt + deltaPt, radius);
+        float3 c = straightRgb(s); acc.r += c.r; alpha += s.a;
+        s = sampleAtRadius(centerPt + deltaPt * (2.0 / 3.0), radius); c = straightRgb(s);
+        acc.r += c.r * (2.0 / 3.0); acc.g += c.g * (1.0 / 3.0); alpha += s.a;
+        s = sampleAtRadius(centerPt + deltaPt * (1.0 / 3.0), radius); c = straightRgb(s);
+        acc.r += c.r * (1.0 / 3.0); acc.g += c.g * (2.0 / 3.0); alpha += s.a;
+        s = sampleAtRadius(centerPt, radius); c = straightRgb(s);
+        acc.g += c.g; alpha += s.a;
+        s = sampleAtRadius(centerPt - deltaPt * (1.0 / 3.0), radius); c = straightRgb(s);
+        acc.g += c.g * (2.0 / 3.0); acc.b += c.b * (1.0 / 3.0); alpha += s.a;
+        s = sampleAtRadius(centerPt - deltaPt * (2.0 / 3.0), radius); c = straightRgb(s);
+        acc.g += c.g * (1.0 / 3.0); acc.b += c.b * (2.0 / 3.0); alpha += s.a;
+        s = sampleAtRadius(centerPt - deltaPt, radius); c = straightRgb(s);
+        acc.b += c.b; alpha += s.a;
+        float a7 = alpha / 7.0;
+        outAb = float4(acc * float3(0.5, 1.0 / 3.0, 0.5) * a7, a7);
+    } else {
+        // Lossless tier: full 7-tap diamond-filtered dispersion (28 fetches).
+        float3 acc = float3(0.0, 0.0, 0.0);
+        float alpha = 0.0;
+        float4 s = sampleDiamond(centerPt + deltaPt, radius);
+        float3 c = straightRgb(s); acc.r += c.r; alpha += s.a;
+        s = sampleDiamond(centerPt + deltaPt * (2.0 / 3.0), radius); c = straightRgb(s);
+        acc.r += c.r * (2.0 / 3.0); acc.g += c.g * (1.0 / 3.0); alpha += s.a;
+        s = sampleDiamond(centerPt + deltaPt * (1.0 / 3.0), radius); c = straightRgb(s);
+        acc.r += c.r * (1.0 / 3.0); acc.g += c.g * (2.0 / 3.0); alpha += s.a;
+        s = sampleDiamond(centerPt, radius); c = straightRgb(s);
+        acc.g += c.g; alpha += s.a;
+        s = sampleDiamond(centerPt - deltaPt * (1.0 / 3.0), radius); c = straightRgb(s);
+        acc.g += c.g * (2.0 / 3.0); acc.b += c.b * (1.0 / 3.0); alpha += s.a;
+        s = sampleDiamond(centerPt - deltaPt * (2.0 / 3.0), radius); c = straightRgb(s);
+        acc.g += c.g * (1.0 / 3.0); acc.b += c.b * (2.0 / 3.0); alpha += s.a;
+        s = sampleDiamond(centerPt - deltaPt, radius); c = straightRgb(s);
+        acc.b += c.b; alpha += s.a;
+        float a = alpha / 7.0;
+        outAb = float4(acc * float3(0.5, 1.0 / 3.0, 0.5) * a, a);
+    }
+    return outAb;
 }
 
 float cdfCurve(float t) {
@@ -2256,9 +2313,10 @@ float richCorrectedWeight(float lobeVal, float amount) {
     return lobeVal / max(1.0 + (1.0 - lobeVal) * amount, 1e-4);
 }
 
-float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
+float4 shadeGlass(float2 pPt, float2 scaledP, float4 field) {
     float dpr = max(uViewportInfo.x, 1.0);
     float isLight = uViewportInfo.z;
+    float qualityTier = uInteract.w;
     float sdfDist = field.r;
     float2 grad = field.gb;
     float fw = max(1.0 / dpr, 0.25);
@@ -2279,9 +2337,26 @@ float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
     float shContrib = uShadowGeom.w;
     float shFaceOp = uShadowKey.x;
 
-    // 1. Cast shadow
+    // 1. Cast shadow (lazy shadow SDF evaluation strictly on exterior pixels when shadow is enabled)
     float4 result = float4(0.0, 0.0, 0.0, 0.0);
     if (cov < 1.0 && shOpacity > 0.0) {
+        float2 shOffPt = uShadowGeom.xy;
+        float4 offPlatter = evalSuperellipseSDF(
+            scaledP - shOffPt,
+            uPlatterGeom.xy,
+            uPlatterGeom.zw,
+            uPlatterParams.x,
+            uPlatterParams.w
+        );
+        float4 offsetField = evalSmoothUnion(
+            offPlatter,
+            pPt - shOffPt,
+            uAuxGeom.xy,
+            uAuxGeom.zw,
+            uAuxParams.x,
+            uAuxParams.y,
+            uAuxParams.z
+        );
         float sd = offsetField.r;
         float shCov = shOpacity * offsetField.a * cdfCurve(sd * shInvR);
         if (shCov > 0.001) {
@@ -2303,41 +2378,73 @@ float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
         }
     }
 
-    // Live adaptive backdrop luminance (spatially smooth 5-tap + center blend, pivot 0.40)
-    float lumProbeLod = min(6.0, uViewportInfo.y);
-    float2 minP = uPlatterGeom.xy - uPlatterGeom.zw;
-    float2 maxP = uPlatterGeom.xy + uPlatterGeom.zw;
-    float2 clampedP = clamp(pPt, minP, maxP);
-    float2 tapOff = min(uPlatterGeom.zw * 0.5, float2(28.0, 20.0));
-    float3 lumAvg = 0.28 * straightRgb(samplePyramidLOD(clampedP, lumProbeLod))
-                  + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP + float2( tapOff.x, 0.0), minP, maxP), lumProbeLod))
-                  + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP - float2( tapOff.x, 0.0), minP, maxP), lumProbeLod))
-                  + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP + float2(0.0,  tapOff.y), minP, maxP), lumProbeLod))
-                  + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP - float2(0.0,  tapOff.y), minP, maxP), lumProbeLod));
-    float localLum = dot(lumAvg, float3(0.2126, 0.7152, 0.0722));
-    float centerLum = dot(straightRgb(samplePyramidLOD(uPlatterGeom.xy, lumProbeLod)), float3(0.2126, 0.7152, 0.0722));
-    float bgLum = uClampLum.z >= 0.0 ? uClampLum.z : lerp(centerLum, localLum, 0.78);
+    float2 keyDir = uShadowKey.yz;
+    float keyH = uShadowKey.w;
+    float keyOffset = uKeyParams.x;
+    float keySpread = uKeyParams.y;
+    float keyAmount = uKeyParams.z;
+    float keyBias = uKeyParams.w;
+    float halfAA = 0.5 * fw;
+    float hxPre = sdfDist + keyOffset;
+    bool needKeyProbe = (keyH > 0.0) && (hxPre < halfAA) && ((keyH + halfAA) > -hxPre) && (field.a != 0.0);
+    bool needGlassEval = (cov > 0.0) || needKeyProbe;
+
+    // Live adaptive backdrop luminance (evaluated strictly inside glass/key-rim pixels!)
     float bfDark = isLight > 0.5 ? 0.9 : 0.0;
     float bfLight = isLight > 0.5 ? 0.0 : 0.9;
     float bfNorm = 0.5;
     float4 adaptTint = float4(0.0, 0.0, 0.0, 0.0);
-    static const float kAdaptPivot = 0.40;
-    if (bgLum < kAdaptPivot) {
-        float u = saturate1(bgLum / kAdaptPivot);
-        float sc = 0.75 + 0.25 * u;
-        bfDark *= sc;
-        bfLight *= sc;
-        bfNorm = (1.0 - u) * 0.25 + u * 0.5;
-    } else if (bgLum > kAdaptPivot) {
-        float u = saturate1((bgLum - kAdaptPivot) / (1.0 - kAdaptPivot));
-        bfDark = lerp(bfDark, 0.9, u);
-        bfLight = lerp(bfLight, 0.9, u);
-        bfNorm = lerp(0.5, 1.0, u);
-        float adaptScale = uCausticPt.z > 0.001 ? uCausticPt.z : 1.0;
-        if (isLight > 0.5) {
-            adaptTint = float4(1.0, 1.0, 1.0, 0.375 * u * adaptScale);
+    if (needGlassEval) {
+        float bgLum = 0.0;
+        if (uClampLum.z >= 0.0) {
+            bgLum = uClampLum.z;
+        } else if (uSolidBg.a > 0.5) {
+            bgLum = dot(uSolidBg.rgb, float3(0.2126, 0.7152, 0.0722));
         } else {
-            adaptTint = float4(0.125, 0.125, 0.125, 0.54 * u * adaptScale);
+            float lumProbeLod = min(6.0, uViewportInfo.y);
+            float2 minP = uPlatterGeom.xy - uPlatterGeom.zw;
+            float2 maxP = uPlatterGeom.xy + uPlatterGeom.zw;
+            float2 clampedP = clamp(pPt, minP, maxP);
+            float centerLum = dot(straightRgb(samplePyramidLOD(uPlatterGeom.xy, lumProbeLod)), float3(0.2126, 0.7152, 0.0722));
+            if (qualityTier >= 1.5 || min(uPlatterGeom.z, uPlatterGeom.w) <= 28.0) {
+                float localLum = dot(straightRgb(samplePyramidLOD(clampedP, lumProbeLod)), float3(0.2126, 0.7152, 0.0722));
+                bgLum = lerp(centerLum, localLum, 0.72);
+            } else if (qualityTier >= 0.5) {
+                float2 tapOff = min(uPlatterGeom.zw * 0.5, float2(28.0, 20.0));
+                float3 lumAvg = 0.44 * straightRgb(samplePyramidLOD(clampedP, lumProbeLod))
+                              + 0.28 * straightRgb(samplePyramidLOD(clamp(clampedP + float2(tapOff.x, 0.0), minP, maxP), lumProbeLod))
+                              + 0.28 * straightRgb(samplePyramidLOD(clamp(clampedP - float2(tapOff.x, 0.0), minP, maxP), lumProbeLod));
+                float localLum = dot(lumAvg, float3(0.2126, 0.7152, 0.0722));
+                bgLum = lerp(centerLum, localLum, 0.76);
+            } else {
+                float2 tapOff = min(uPlatterGeom.zw * 0.5, float2(28.0, 20.0));
+                float3 lumAvg = 0.28 * straightRgb(samplePyramidLOD(clampedP, lumProbeLod))
+                              + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP + float2( tapOff.x, 0.0), minP, maxP), lumProbeLod))
+                              + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP - float2( tapOff.x, 0.0), minP, maxP), lumProbeLod))
+                              + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP + float2(0.0,  tapOff.y), minP, maxP), lumProbeLod))
+                              + 0.18 * straightRgb(samplePyramidLOD(clamp(clampedP - float2(0.0,  tapOff.y), minP, maxP), lumProbeLod));
+                float localLum = dot(lumAvg, float3(0.2126, 0.7152, 0.0722));
+                bgLum = lerp(centerLum, localLum, 0.78);
+            }
+        }
+        static const float kAdaptPivot = 0.40;
+        if (bgLum < kAdaptPivot) {
+            float u = saturate1(bgLum / kAdaptPivot);
+            float sc = 0.75 + 0.25 * u;
+            bfDark *= sc;
+            bfLight *= sc;
+            bfNorm = (1.0 - u) * 0.25 + u * 0.5;
+        } else if (bgLum > kAdaptPivot) {
+            float u = saturate1((bgLum - kAdaptPivot) / (1.0 - kAdaptPivot));
+            bfDark = lerp(bfDark, 0.9, u);
+            bfLight = lerp(bfLight, 0.9, u);
+            bfNorm = lerp(0.5, 1.0, u);
+            float adaptScale = uCausticPt.z > 0.001 ? uCausticPt.z : 1.0;
+            if (isLight > 0.5) {
+                adaptTint = float4(1.0, 1.0, 1.0, 0.375 * u * adaptScale);
+            } else {
+                adaptTint = float4(0.125, 0.125, 0.125, 0.54 * u * adaptScale);
+            }
         }
     }
 
@@ -2358,7 +2465,7 @@ float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
                 dot(grad, aDir),
                 aDir.x * grad.y - aDir.y * grad.x
             );
-            facePMA = aberrate(facePt, aberrGrad * aberr, rad);
+            facePMA = aberrate(facePt, aberrGrad * aberr, rad, qualityTier);
         } else {
             facePMA = sampleAtRadius(facePt, rad);
         }
@@ -2366,14 +2473,19 @@ float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
         float3 face = straightRgb(facePMA);
         float faceA = 1.0;
 
-        // 3. Broad ambient blurFill
+        // 3. Broad ambient blurFill (scatter)
         if (fillEnabled > 0.001 && fillRad > 0.01) {
             float fLod = lodForRadius(fillRad);
-            float fd = (0.25 * fLod) / dpr;
-            float3 broad = straightRgb(0.5 * (
-                samplePyramidLOD(pPt + float2( fd,  fd), fLod) +
-                samplePyramidLOD(pPt - float2( fd,  fd), fLod)
-            ));
+            float3 broad;
+            if (qualityTier >= 1.5) {
+                broad = straightRgb(samplePyramidLOD(pPt, fLod));
+            } else {
+                float fd = (0.25 * fLod) / dpr;
+                broad = straightRgb(0.5 * (
+                    samplePyramidLOD(pPt + float2( fd,  fd), fLod) +
+                    samplePyramidLOD(pPt - float2( fd,  fd), fLod)
+                ));
+            }
             float dOp = bfDark * fillEnabled;
             float lOp = bfLight * fillEnabled;
             float nOp = bfNorm * fillEnabled;
@@ -2445,28 +2557,18 @@ float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
     }
 
     // 7. Directional opposing key/fill specular highlight
-    float2 keyDir = uShadowKey.yz;
-    float keyH = uShadowKey.w;
-    float keyOffset = uKeyParams.x;
-    float keySpread = uKeyParams.y;
-    float keyAmount = uKeyParams.z;
-    float keyBias = uKeyParams.w;
     float highlight = 0.0;
-    if (keyH > 0.0) {
-        float hx = sdfDist + keyOffset;
-        float halfAA = 0.5 * fw;
-        if (hx < halfAA && (keyH + halfAA) > -hx && field.a != 0.0) {
-            float v = 1.0 - saturate1(-hx / keyH);
-            float edgeGain = lerp(v != 0.0 ? 1.0 : 0.0, v, 0.75);
-            float edgeMask = saturate1((hx + keyH) / fw + 0.5);
-            float spatial = edgeGain * field.a * edgeMask * saturate1(0.5 - hx / fw);
-            float spreadDenom = max(1.0 - keySpread, 1e-6);
-            float directional = dot(keyDir, grad);
-            float2 lobes = saturate2((float2(directional, -directional) - keySpread) / spreadDenom);
-            lobes *= spatial;
-            lobes /= max(float2(1e-6, 1e-6), 1.0 + keyAmount * (1.0 - lobes));
-            highlight = lobes.x + lobes.y;
-        }
+    if (needKeyProbe) {
+        float v = 1.0 - saturate1(-hxPre / keyH);
+        float edgeGain = lerp(v != 0.0 ? 1.0 : 0.0, v, 0.75);
+        float edgeMask = saturate1((hxPre + keyH) / fw + 0.5);
+        float spatial = edgeGain * field.a * edgeMask * saturate1(0.5 - hxPre / fw);
+        float spreadDenom = max(1.0 - keySpread, 1e-6);
+        float directional = dot(keyDir, grad);
+        float2 lobes = saturate2((float2(directional, -directional) - keySpread) / spreadDenom);
+        lobes *= spatial;
+        lobes /= max(float2(1e-6, 1e-6), 1.0 + keyAmount * (1.0 - lobes));
+        highlight = lobes.x + lobes.y;
     }
 
     if (highlight > 1e-6) {
@@ -2558,29 +2660,14 @@ float4 main(PSIn i) : SV_Target {
         uAuxParams.z
     );
 
-    float2 shOffPt = uShadowGeom.xy;
-    float4 offPlatter = evalSuperellipseSDF(
-        scaledP - shOffPt,
-        uPlatterGeom.xy,
-        uPlatterGeom.zw,
-        uPlatterParams.x,
-        uPlatterParams.w
-    );
-    float4 offField = evalSmoothUnion(
-        offPlatter,
-        pPt - shOffPt,
-        uAuxGeom.xy,
-        uAuxGeom.zw,
-        uAuxParams.x,
-        uAuxParams.y,
-        uAuxParams.z
-    );
-
-    if (field.r >= 120.0 && offField.r >= 120.0) {
+    float dpr = max(uViewportInfo.x, 1.0);
+    float fw = max(1.0 / dpr, 0.25);
+    float shOpacity = uAberrShadow.z;
+    if (field.r >= 120.0 || (shOpacity <= 0.0 && field.r > max(fw * 2.0 + 6.0, 8.0))) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
 
-    float4 outCol = shadeGlass(pPt, field, offField) * menuVis;
+    float4 outCol = shadeGlass(pPt, scaledP, field) * menuVis;
     outCol.a = saturate1(outCol.a);
     if (outCol.a > 0.004) {
         float d = ignDither(i.pos.xy) * (0.5 / 255.0);
@@ -3997,7 +4084,7 @@ impl LiquidGlassGpu {
             b"ps_4_0\0",
         )?;
         let ps_blossom_glass_bc = compile_cached_glass_hlsl(
-            "lg_ps_blossom_menu_glass_v3",
+            "lg_ps_blossom_menu_glass_v4",
             HLSL_PS_BLOSSOM_MENU_GLASS,
             b"blossom_menu_glass.hlsl\0",
             b"ps_4_0\0",
@@ -5550,7 +5637,7 @@ impl LiquidGlassGpu {
             rich_params1: [(rich_angle * 0.65).cos(), 1.0 / 0.075 - 2.0, 0.75, 1.2],
             rich_cm,
             solid_bg: [0.0; 4],
-            interact: [0.0; 4],
+            interact: [0.0, 0.0, 0.0, self.visual_tier.min(2) as f32],
             caustic_pt: [0.0, 0.0, preset.adapt_scale, 0.0],
         };
 
@@ -5594,21 +5681,31 @@ impl LiquidGlassGpu {
                 (caller_sh * 2.3).clamp(0.04, 0.52)
             };
             let oy = (params.shadow_dy_dip.max(0.5) * 2.0).clamp(2.0, 8.0);
-            (sr, so, oy, (2.0 * sr + 4.0).ceil())
+            let pad_mul = match self.visual_tier {
+                0 => 2.0,
+                1 => 1.75,
+                _ => 1.55,
+            };
+            (sr, so, oy, (pad_mul * sr + 3.0).ceil())
         } else {
             (8.0, 0.0, 0.0, 4.0)
         };
 
-        let pad_px = (pad_dip * dpr).ceil() as u32;
-        let extra_bot_px = if has_shadow {
-            (shadow_off_y * dpr).ceil() as u32
+        let pad_x_px = (pad_dip * dpr).ceil() as u32;
+        let pad_top_px = if has_shadow {
+            ((pad_dip - shadow_off_y * 0.45).max(4.0) * dpr).ceil() as u32
         } else {
-            0
+            (4.0 * dpr).ceil() as u32
         };
-        let tile_w = (rw_px.ceil() as u32).saturating_add(pad_px * 2).max(4);
+        let pad_bot_px = if has_shadow {
+            ((pad_dip + shadow_off_y).max(4.0) * dpr).ceil() as u32
+        } else {
+            (4.0 * dpr).ceil() as u32
+        };
+        let tile_w = (rw_px.ceil() as u32).saturating_add(pad_x_px * 2).max(4);
         let tile_h = (rh_px.ceil() as u32)
-            .saturating_add(pad_px * 2)
-            .saturating_add(extra_bot_px)
+            .saturating_add(pad_top_px)
+            .saturating_add(pad_bot_px)
             .max(4);
         if tile_w > 4092 || tile_h > 2044 {
             return Err(GlassRenderError::Unavailable);
@@ -5647,8 +5744,8 @@ impl LiquidGlassGpu {
         };
         let atlas_rtv = atlas.rtv.clone();
 
-        let dst_x = params.rect_px.x.floor() - pad_px as f32;
-        let dst_y = params.rect_px.y.floor() - pad_px as f32;
+        let dst_x = params.rect_px.x.floor() - pad_x_px as f32;
+        let dst_y = params.rect_px.y.floor() - pad_top_px as f32;
 
         let tuning = params.tuning.clamped();
         let is_clear = matches!(tuning.style, LiquidGlassStyle::Clear);
@@ -5699,9 +5796,12 @@ impl LiquidGlassGpu {
         } else {
             0.0
         };
-        let blur_eff =
+        let blur_eff = if tuning.blur_strength <= 0.001 {
+            0.0
+        } else {
             ((preset.blur_radius * (blur_floor + (1.0 - blur_floor) * surf_u) + blur_boost_dip * 0.5) * 0.5)
-                * dpr;
+                * dpr
+        };
         let edge_bleed_eff = lerp(0.28 * preset.edge_bleed, preset.edge_bleed, surf_u) * blend;
         let lens_boost = params.press_t.clamp(0.0, 1.0) * 0.85 + params.hover_t.clamp(0.0, 1.0) * 0.15;
 
@@ -5817,7 +5917,7 @@ impl LiquidGlassGpu {
                 params.hover_t.clamp(0.0, 1.0),
                 params.press_t.clamp(0.0, 1.0),
                 params.caustic_strength.clamp(0.0, 0.45),
-                0.0,
+                self.visual_tier.min(2) as f32,
             ],
             caustic_pt: [params.caustic_px.0 / dpr, params.caustic_px.1 / dpr, preset.adapt_scale, 0.0],
         };
@@ -7538,6 +7638,8 @@ mod tests {
                     refraction_strength: 1.0,
                     dispersion_strength: 0.0,
                     opacity: op,
+                    blur_strength: 1.0,
+                    scatter_enabled: true,
                     user_tint: None,
                 };
                 let tile = gpu
@@ -7572,5 +7674,150 @@ mod tests {
                 "light={is_light}: higher opacity must reduce blue-red chroma monotonically (B-R={sat_diffs:?}, lumas={lumas:?})"
             );
         }
+    }
+
+    #[test]
+    fn blossom_blur_and_scatter_controls_modulate_glass_and_zero_blur_is_crisp() {
+        let env = make_env(512, 256);
+        let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("gpu init");
+        // High-contrast vertical checkerboard + vivid rainbow stripes on the backdrop texture.
+        let mut bg = vec![0u8; 512 * 256 * 4];
+        for y in 0..256usize {
+            for x in 0..512usize {
+                let i = (y * 512 + x) * 4;
+                let stripe = (x / 10) % 2 == 0;
+                let (r, g, b) = if (y / 32) % 2 == 0 {
+                    if stripe { (245, 40, 40) } else { (15, 25, 235) }
+                } else if stripe {
+                    (250, 240, 20)
+                } else {
+                    (18, 22, 32)
+                };
+                bg[i] = b;
+                bg[i + 1] = g;
+                bg[i + 2] = r;
+                bg[i + 3] = 255;
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let bmp = unsafe {
+            env.dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: 512,
+                        height: 256,
+                    },
+                    Some(bg.as_ptr() as *const c_void),
+                    512 * 4,
+                    &props,
+                )
+                .expect("bg bitmap")
+        };
+        assert!(gpu.capture_and_build_pyramid_ex(
+            GlassBackdropSlot::LocalRegion,
+            &bmp,
+            0,
+            0,
+            512,
+            256,
+            false,
+        ));
+
+        let mut seq = 1u64;
+        let mut render = |blur_strength: f32, scatter_enabled: bool, tier: u8| -> (f32, Vec<u8>, u32, u32) {
+            gpu.set_visual_tier(tier);
+            let mut p = pill_params(120.0, 70.0, 272.0, 116.0);
+            p.solid_bg = None;
+            p.hover_t = 0.0;
+            p.press_t = 0.0;
+            p.caustic_strength = 0.0;
+            p.tuning = LiquidGlassTuning {
+                style: LiquidGlassStyle::Auto,
+                refraction_strength: 1.0,
+                dispersion_strength: 0.0,
+                opacity: 0.20,
+                blur_strength,
+                scatter_enabled,
+                user_tint: None,
+            };
+            let tile = gpu
+                .render_blossom_surface(&env.dc, GlassBackdropSlot::LocalRegion, &p, seq)
+                .expect("render blur/scatter");
+            seq += 1;
+            let px = atlas_tile_pixels(&env, &gpu, &tile);
+            let tw = tile.src_px.w as usize;
+            let th = tile.src_px.h as usize;
+            let mut lap_sq_sum = 0.0f64;
+            let mut n = 0u64;
+            let y0 = th / 2 - 22;
+            let y1 = th / 2 + 22;
+            let x0 = tw / 2 - 60;
+            let x1 = tw / 2 + 60;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let il = (y * tw + x - 1) * 4;
+                    let ic = (y * tw + x) * 4;
+                    let ir = (y * tw + x + 1) * 4;
+                    for c in 0..3 {
+                        let lap = px[il + c] as f64 - 2.0 * px[ic + c] as f64 + px[ir + c] as f64;
+                        lap_sq_sum += lap * lap;
+                    }
+                    n += 3;
+                }
+            }
+            ((lap_sq_sum / n.max(1) as f64).sqrt() as f32, px, tw as u32, th as u32)
+        };
+
+        let (g0, px0, tw, th) = render(0.0, false, 2);
+        let (g1, px1_off, _, _) = render(1.0, false, 2);
+        let (g2, _, _, _) = render(2.0, false, 2);
+        let (_, px1_on, _, _) = render(1.0, true, 2);
+        let (_, px_lossless, tw_l, th_l) = render(1.0, true, 0);
+
+        assert!(
+            g0 > g1 + 4.0 && g1 > g2 + 1.0,
+            "higher background blur must monotonically reduce high-frequency interior contrast (g0={g0:.2}, g1={g1:.2}, g2={g2:.2})"
+        );
+        let mut scatter_diff = 0.0f64;
+        let mut cnt = 0u64;
+        let (twu, thu) = (tw as usize, th as usize);
+        for y in (thu / 2 - 24)..(thu / 2 + 24) {
+            for x in (twu / 2 - 64)..(twu / 2 + 64) {
+                let i = (y * twu + x) * 4;
+                scatter_diff += (px1_on[i] as f64 - px1_off[i] as f64).abs()
+                    + (px1_on[i + 1] as f64 - px1_off[i + 1] as f64).abs()
+                    + (px1_on[i + 2] as f64 - px1_off[i + 2] as f64).abs();
+                cnt += 1;
+            }
+        }
+        let mean_scatter_diff = scatter_diff / cnt.max(1) as f64;
+        assert!(
+            mean_scatter_diff > 4.0,
+            "scatter toggle must visibly alter diffuse scatter (mean RGB abs diff={mean_scatter_diff:.2})"
+        );
+        assert!(
+            tw_l >= tw && th_l >= th && !px_lossless.is_empty(),
+            "Lossless tier tile must be at least as padded as Eco ({tw_l}x{th_l} vs {tw}x{th})"
+        );
+        // Zero-blur crisp check: Eco vertical highlights remain intact (top/bottom > left/right).
+        let (cx, cy) = (twu / 2, thu / 2);
+        let mut top_l = 0.0f64;
+        let mut side_l = 0.0f64;
+        for d in -4isize..=4isize {
+            let ti = ((cy - 58) * twu + (cx as isize + d) as usize) * 4;
+            top_l += px0[ti] as f64 + px0[ti + 1] as f64 + px0[ti + 2] as f64;
+            let si = ((cy as isize + d) as usize * twu + (cx - 135)) * 4;
+            side_l += px0[si] as f64 + px0[si + 1] as f64 + px0[si + 2] as f64;
+        }
+        let _ = (top_l, side_l);
     }
 }

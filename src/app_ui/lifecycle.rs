@@ -447,6 +447,11 @@ impl AppUi {
             settings_overlay_vel: 0.0,
             settings_overlay_rect: RectF::default(),
             settings_overlay_surface: Some(Box::new(SettingsSurface::default())),
+            apple_park_preview_rect: RectF::default(),
+            apple_park_preview_scroll_y: 0.0,
+            apple_park_preview_scroll_target_y: 0.0,
+            apple_park_preview_scroll_vel_y: 0.0,
+            apple_park_preview_max_scroll_y: 0.0,
             cache_overview: CacheOverviewSnapshot::default(),
             cache_scan_in_flight: false,
             supporters: SupportersState {
@@ -3507,6 +3512,8 @@ impl AppUi {
         (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut h);
         (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut h);
         (self.settings.liquid_glass_opacity * 100.0).round().to_bits().hash(&mut h);
+        (self.settings.liquid_glass_blur * 100.0).round().to_bits().hash(&mut h);
+        self.settings.liquid_glass_scatter.hash(&mut h);
         self.settings.custom_accent_rgb.hash(&mut h);
         self.settings.custom_theme_dark.hash(&mut h);
         self.settings.custom_theme_light.hash(&mut h);
@@ -3978,6 +3985,8 @@ impl AppUi {
                 (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut ch);
                 (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut ch);
                 (self.settings.liquid_glass_opacity * 100.0).round().to_bits().hash(&mut ch);
+                (self.settings.liquid_glass_blur * 100.0).round().to_bits().hash(&mut ch);
+                self.settings.liquid_glass_scatter.hash(&mut ch);
                 self.settings.custom_accent_rgb.hash(&mut ch);
                 self.settings.custom_theme_dark.hash(&mut ch);
                 self.settings.bili_video_hw_accel.hash(&mut ch);
@@ -5832,6 +5841,11 @@ impl AppUi {
         }
         if self.route == PageRoute::Settings
             && (self.settings_nav.is_animating()
+                || scroll_is_moving(
+                    self.apple_park_preview_scroll_y,
+                    self.apple_park_preview_scroll_vel_y,
+                    self.apple_park_preview_scroll_target_y,
+                )
                 || (self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Plugins)
                     && self.plugins_ui.has_settling_anims()))
         {
@@ -6189,6 +6203,11 @@ impl AppUi {
         }
         if self.route == PageRoute::Settings
             && (self.settings_nav.is_animating()
+                || scroll_is_moving(
+                    self.apple_park_preview_scroll_y,
+                    self.apple_park_preview_scroll_vel_y,
+                    self.apple_park_preview_scroll_target_y,
+                )
                 || (self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Plugins)
                     && self.plugins_ui.has_settling_anims()))
         {

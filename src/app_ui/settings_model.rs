@@ -227,6 +227,25 @@ pub(in crate::app_ui) fn clamp_liquid_glass_opacity(v: f32) -> f32 {
     }
 }
 
+pub(in crate::app_ui) fn default_liquid_glass_blur() -> f32 {
+    crate::liquid_glass_gpu::DEFAULT_LIQUID_GLASS_BLUR
+}
+
+pub(in crate::app_ui) fn clamp_liquid_glass_blur(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(
+            crate::liquid_glass_gpu::MIN_LIQUID_GLASS_BLUR,
+            crate::liquid_glass_gpu::MAX_LIQUID_GLASS_BLUR,
+        )
+    } else {
+        default_liquid_glass_blur()
+    }
+}
+
+pub(in crate::app_ui) fn default_liquid_glass_scatter() -> bool {
+    crate::liquid_glass_gpu::DEFAULT_LIQUID_GLASS_SCATTER
+}
+
 pub(in crate::app_ui) fn default_liquid_glass_tint_alpha() -> f32 {
     GlassUserTint::DEFAULT_ALPHA
 }
@@ -1152,6 +1171,10 @@ pub struct AppSettings {
     pub liquid_glass_dispersion: f32,
     #[serde(default = "default_liquid_glass_opacity")]
     pub liquid_glass_opacity: f32,
+    #[serde(default = "default_liquid_glass_blur")]
+    pub liquid_glass_blur: f32,
+    #[serde(default = "default_liquid_glass_scatter")]
+    pub liquid_glass_scatter: bool,
     #[serde(default = "default_true")]
     pub page_cache_enabled: bool,
     #[serde(default = "default_true")]
@@ -1626,6 +1649,7 @@ impl<'de> serde::Deserialize<'de> for AppSettings {
         };
         s.frosted_glass_opacity = clamp_frosted_glass_opacity(s.frosted_glass_opacity);
         s.liquid_glass_opacity = clamp_liquid_glass_opacity(s.liquid_glass_opacity);
+        s.liquid_glass_blur = clamp_liquid_glass_blur(s.liquid_glass_blur);
         s.frosted_glass_resolution = clamp_frosted_glass_resolution(s.frosted_glass_resolution);
         s.desktop_lyrics_font_size =
             crate::desktop_lyrics::clamp_font_size(s.desktop_lyrics_font_size);
@@ -1724,6 +1748,8 @@ impl Default for AppSettings {
             liquid_glass_refraction: default_liquid_glass_refraction(),
             liquid_glass_dispersion: default_liquid_glass_dispersion(),
             liquid_glass_opacity: default_liquid_glass_opacity(),
+            liquid_glass_blur: default_liquid_glass_blur(),
+            liquid_glass_scatter: default_liquid_glass_scatter(),
             page_cache_enabled: true,
             lyrics_left_enlarged: true,
             lyrics_center_axis: false,
@@ -2520,6 +2546,7 @@ impl AppSettings {
             default_liquid_glass_dispersion()
         };
         s.liquid_glass_opacity = clamp_liquid_glass_opacity(s.liquid_glass_opacity);
+        s.liquid_glass_blur = clamp_liquid_glass_blur(s.liquid_glass_blur);
         s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
             s.custom_bg_dim.clamp(0.0, 0.85)
         } else {
@@ -2562,6 +2589,7 @@ impl AppSettings {
         s.liquid_glass_tint_alpha = GlassUserTint::clamped_alpha(s.liquid_glass_tint_alpha);
         s.frosted_glass_opacity = clamp_frosted_glass_opacity(s.frosted_glass_opacity);
         s.liquid_glass_opacity = clamp_liquid_glass_opacity(s.liquid_glass_opacity);
+        s.liquid_glass_blur = clamp_liquid_glass_blur(s.liquid_glass_blur);
         s.frosted_glass_resolution = clamp_frosted_glass_resolution(s.frosted_glass_resolution);
         if !s.liquid_glass_v2_migrated {
             if s.ui_surface_style != UiSurfaceStyle::Solid {
@@ -2638,6 +2666,7 @@ impl AppSettings {
             default_liquid_glass_dispersion()
         };
         s.liquid_glass_opacity = clamp_liquid_glass_opacity(s.liquid_glass_opacity);
+        s.liquid_glass_blur = clamp_liquid_glass_blur(s.liquid_glass_blur);
         s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
             s.custom_bg_dim.clamp(0.0, 0.85)
         } else {
@@ -2680,6 +2709,7 @@ impl AppSettings {
         s.liquid_glass_tint_alpha = GlassUserTint::clamped_alpha(s.liquid_glass_tint_alpha);
         s.frosted_glass_opacity = clamp_frosted_glass_opacity(s.frosted_glass_opacity);
         s.liquid_glass_opacity = clamp_liquid_glass_opacity(s.liquid_glass_opacity);
+        s.liquid_glass_blur = clamp_liquid_glass_blur(s.liquid_glass_blur);
         s.frosted_glass_resolution = clamp_frosted_glass_resolution(s.frosted_glass_resolution);
         s.viz_custom_fps = s.viz_custom_fps.clamp(30, 360);
         s.lyrics_custom_fps = s.lyrics_custom_fps.clamp(30, 360);
@@ -2739,6 +2769,7 @@ impl AppSettings {
             default_liquid_glass_dispersion()
         };
         s.liquid_glass_opacity = clamp_liquid_glass_opacity(s.liquid_glass_opacity);
+        s.liquid_glass_blur = clamp_liquid_glass_blur(s.liquid_glass_blur);
         s.custom_bg_dim = if s.custom_bg_dim.is_finite() {
             s.custom_bg_dim.clamp(0.0, 0.85)
         } else {
@@ -2781,6 +2812,7 @@ impl AppSettings {
         s.liquid_glass_tint_alpha = GlassUserTint::clamped_alpha(s.liquid_glass_tint_alpha);
         s.frosted_glass_opacity = clamp_frosted_glass_opacity(s.frosted_glass_opacity);
         s.liquid_glass_opacity = clamp_liquid_glass_opacity(s.liquid_glass_opacity);
+        s.liquid_glass_blur = clamp_liquid_glass_blur(s.liquid_glass_blur);
         s.frosted_glass_resolution = clamp_frosted_glass_resolution(s.frosted_glass_resolution);
         s.viz_custom_fps = s.viz_custom_fps.clamp(30, 360);
         s.lyrics_custom_fps = s.lyrics_custom_fps.clamp(30, 360);

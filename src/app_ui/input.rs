@@ -441,6 +441,30 @@ impl AppUi {
             }
             return;
         }
+        if self.route == PageRoute::Settings
+            && self.apple_park_preview_max_scroll_y > 1.0
+            && self.apple_park_preview_rect.w > 0.0
+            && self.mouse_pos.1 >= self.settings_nav.top_guard_bottom()
+            && self
+                .apple_park_preview_rect
+                .contains(self.mouse_pos.0, self.mouse_pos.1)
+            && self.wheel.goes_to_box(
+                px,
+                self.apple_park_preview_scroll_target_y,
+                self.apple_park_preview_max_scroll_y,
+            )
+        {
+            let next = (self.apple_park_preview_scroll_target_y - px * 0.85)
+                .clamp(0.0, self.apple_park_preview_max_scroll_y);
+            if (next - self.apple_park_preview_scroll_target_y).abs() > 0.01 {
+                self.apple_park_preview_scroll_target_y = next;
+                if self.settings.reduce_motion {
+                    self.apple_park_preview_scroll_y = next;
+                    self.apple_park_preview_scroll_vel_y = 0.0;
+                }
+                return;
+            }
+        }
         if self.route != PageRoute::Visualizer {
             self.wheel.goes_to_page();
             let wanted = self.scroll_target_y - px;
@@ -1556,6 +1580,18 @@ impl AppUi {
                 UiAction::ScrubLiquidGlassOpacity(bar_r) => {
                     self.active_drag = Some(ActiveDrag::LiquidGlassOpacity(bar_r));
                     self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::ScrubLiquidGlassBlur(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LiquidGlassBlur(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
+                UiAction::DragAppleParkPreview(_) => {
+                    self.active_drag = Some(ActiveDrag::AppleParkPreviewScroll {
+                        start_y: y,
+                        start_scroll: self.apple_park_preview_scroll_y,
+                    });
                     return true;
                 }
                 UiAction::ScrubFrostedGlassOpacity(bar_r) => {
@@ -3224,6 +3260,24 @@ impl AppUi {
                 if commit && self.wake_hwnd != 0 {
                     self.save_settings();
                 }
+            }
+            ActiveDrag::LiquidGlassBlur(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let snapped = ((t * 2.0) * 20.0).round() / 20.0;
+                self.settings.liquid_glass_blur = clamp_liquid_glass_blur(snapped);
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::AppleParkPreviewScroll {
+                start_y,
+                start_scroll,
+            } => {
+                let next = (start_scroll - (y - start_y))
+                    .clamp(0.0, self.apple_park_preview_max_scroll_y);
+                self.apple_park_preview_scroll_y = next;
+                self.apple_park_preview_scroll_target_y = next;
+                self.apple_park_preview_scroll_vel_y = 0.0;
             }
             ActiveDrag::CompactTabBar {
                 track,

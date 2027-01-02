@@ -161,16 +161,7 @@ impl AppUi {
             UiSurfaceStyle::FrostedGlass => 1.0,
             UiSurfaceStyle::Solid => 0.0,
         });
-        r.set_liquid_glass_tuning(LiquidGlassTuning {
-            style: self.settings.liquid_glass_style,
-            refraction_strength: self.settings.liquid_glass_refraction,
-            dispersion_strength: self.settings.liquid_glass_dispersion,
-            opacity: self.settings.liquid_glass_opacity,
-            user_tint: self.settings.liquid_glass_tint_rgb.map(|rgb| GlassUserTint {
-                rgb,
-                alpha: self.settings.liquid_glass_tint_alpha,
-            }),
-        });
+        r.set_liquid_glass_tuning(self.liquid_glass_tuning());
         self.last_glass_refraction_blend = r.glass_refraction_blend();
         r.set_glass_shadow_enabled(self.settings.liquid_glass_shadow_enabled);
         r.set_glass_button_hover_enabled(self.settings.liquid_glass_button_hover_enabled);
@@ -2413,6 +2404,24 @@ impl AppUi {
         }
         if diff_finished {
             r.release_row_fx_surfaces();
+        }
+
+        // Pre-bake the scrollable Apple Park preview RT strictly at clip/layer depth == 0
+        // (avoids `PushLayer` / `SetTarget` conflicts and shares 1 pyramid capture across all controls).
+        if !self.show_settings_overlay
+            && self.settings_overlay_open_t <= 0.008
+            && self.route == PageRoute::Settings
+            && self.settings_nav.active_detail == Some(settings_nav::SettingsDetailPage::Material)
+            && self.surface_style() == UiSurfaceStyle::LiquidGlass
+        {
+            let cw = if compact {
+                (win_w - 28.0).max(200.0).min(700.0)
+            } else {
+                (content_area.w - 64.0).max(200.0).min(700.0)
+            };
+            self.prebake_apple_park_preview_if_needed(r, cw, self.mouse_pos, dt);
+        } else if !self.show_settings_overlay && self.settings_overlay_open_t <= 0.008 {
+            r.release_apple_park_preview_rt();
         }
 
         // Smoothly animated sidebar width (`0.0 .. Theme::SIDEBAR_WIDTH`) + floating drawer on narrow windows!
