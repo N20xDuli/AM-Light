@@ -2358,6 +2358,13 @@ mod win_app {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+                if crate::taskbar_preview::show_live_preview(hwnd).is_some() {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
             WM_ERASEBKGND => LRESULT(1),
 
             // Remove OS titlebar & non-client frame completely for custom rounded Liquid Glass window!
@@ -4379,6 +4386,7 @@ mod win_app {
 
             WM_DESTROY => {
                 settings::close();
+                crate::taskbar_preview::shutdown();
                 crate::logger::info("window", "WM_DESTROY received, shutting down");
                 watchdog::stop_ui_watchdog();
                 unregister_all_global_hotkeys(hwnd);
@@ -4440,6 +4448,7 @@ mod win_app {
             _ => {
                 if crate::taskbar_buttons::is_created_message(msg) {
                     crate::taskbar_buttons::on_created();
+                    crate::taskbar_preview::on_taskbar_created(hwnd);
                     return LRESULT(0);
                 }
                 let is_taskbar_created = WIN_CTX.with(|cell| {
@@ -4964,13 +4973,23 @@ mod win_app {
                                 ctx.dirty = true;
                             }
                             animating = !is_minimized && ctx.ui.needs_continuous_animation();
-                            let smtc = &ctx.ui.smtc;
-                            let has_song = !smtc.title.is_empty();
-                            let cover = smtc.artwork_url.as_deref()
-                                .filter(|key| has_song && !key.is_empty())
-                                .and_then(|key| ctx.renderer.get_cached_artwork_bitmap(key))
-                                .map(|bitmap| (ctx.renderer.dc.clone(), bitmap));
-                            playback = Some((smtc.status == "Playing", has_song, cover));
+                            let has_song = !ctx.ui.smtc.title.is_empty();
+                            let playing_now = ctx.ui.smtc.status == "Playing";
+                            let taskbar_art_enabled = ctx.ui.settings.taskbar_album_art_preview;
+                            let art_url = ctx.ui.smtc.artwork_url.clone().filter(|u| !u.is_empty());
+                            if taskbar_art_enabled && has_song && is_minimized {
+                                if let Some(ref url) = art_url {
+                                    if !ctx.renderer.has_artwork(url, false) {
+                                        ctx.ui.request_artwork_sized(&ctx.renderer, url, false, 384);
+                                    }
+                                }
+                            }
+                            let cover = if taskbar_art_enabled && has_song {
+                                ctx.renderer.resolve_active_preview_thumb(art_url.as_deref())
+                            } else {
+                                None
+                            };
+                            playback = Some((playing_now, has_song, taskbar_art_enabled, cover));
                         }
                     } else {
                         crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in main loop tick");
@@ -4981,8 +5000,8 @@ mod win_app {
 
                 // Only transition EcoQoS / timer-resolution guard on visible-animating <-> idle/minimized changes!
                 eco_qos_guard.apply(is_minimized, animating);
-                if let Some((playing, has_song, cover)) = playback {
-                    crate::taskbar_preview::sync(hwnd, cover);
+                if let Some((playing, has_song, taskbar_art_enabled, cover)) = playback {
+                    crate::taskbar_preview::sync(hwnd, taskbar_art_enabled, cover);
                     crate::taskbar_buttons::sync(hwnd, playing, has_song);
                 }
 

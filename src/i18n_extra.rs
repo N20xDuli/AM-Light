@@ -3131,6 +3131,8 @@ static LABEL_ROWS: &[Row] = &[
     ("杜比全景声 · 空间直通", ["杜比全景聲 · 空間直通", "Dolby Atmos · Spatial", "Dolby Atmos · 空間", "Dolby Atmos · 공간 오디오"]),
     ("使用星标替代红心收藏", ["使用星標替代紅心收藏", "Use Star Instead of Heart", "ハートの代わりに星を使う", "하트 대신 별표 아이콘 사용"]),
     ("开启后网易云音乐等平台统一使用 Apple Music 风格的星星图标", ["開啟後網易雲音樂等平台統一使用 Apple Music 風格的星星圖示", "Use Apple Music-style stars on NetEase Cloud Music and other backends.", "オンにすると NetEase Music などでも Apple Music 風の星アイコンを使います。", "켜면 넷이즈 클라우드 등에서도 Apple Music 스타일의 별 아이콘을 사용합니다."]),
+    ("任务栏缩略图显示专辑封面", ["工作列縮圖顯示專輯封面", "Show Album Art in Taskbar Thumbnail", "タスクバーのサムネイルにアルバムアートを表示", "작업 표시줄 썸네일에 앨범 아트 표시"]),
+    ("同时作用于任务栏悬停预览与 Alt+Tab 切换缩略图。", ["同時套用於工作列懸停預覽與 Alt+Tab 切換縮圖。", "Applies to both the taskbar hover preview and the Alt+Tab switcher.", "タスクバーのホバープレビューと Alt+Tab 切替の両方に適用されます。", "작업 표시줄 미리 보기와 Alt+Tab 전환 화면 모두에 적용됩니다."]),
     ("当前曲目不支持 Apple Music 收藏", ["目前曲目不支援 Apple Music 收藏", "This track can't be favorited on Apple Music", "この曲は Apple Music のお気に入りに対応していません", "이 곡은 Apple Music 즐겨찾기를 지원하지 않습니다"]),
     ("历史更新记录（v0.4.1 之后）", ["歷史更新記錄（v0.4.1 之後）", "Changelog History (since v0.4.1)", "更新履歴（v0.4.1 以降）", "업데이트 기록 (v0.4.1 이후)"]),
     ("当前版本", ["目前版本", "Current Version", "現在のバージョン", "현재 버전"]),

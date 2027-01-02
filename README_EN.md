@@ -106,6 +106,7 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Add scrollable version history after v0.4.1 in Settings → About → Changelog.
 - Add in-app local audio metadata editor (title, artist, album, album artist, year, track number, and cover art, with optional rematch after saving).
 - Add official Apple Podcasts source (top charts, show and episode search, RSS feeds, local subscriptions, streaming, and episode downloads).
+- Add album art preview for the Windows taskbar thumbnail and Alt+Tab switcher with a toggle under Settings → Appearance → Material & Window (contributor: @EmoXW).
 - And many more improvements.
 
 ### Bug Fixes
@@ -139,6 +140,7 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix KuGou Music album and artist fetching and click-through navigation, with popular fallbacks for empty library views.
 - Remove forced device Dolby checks blocking Atmos speaker and passthrough output on capable devices.
 - Fix WASAPI exclusive output compatibility and resampling across non-AM-Native backends.
+- Fix WASAPI exclusive mode silence on some devices and end-of-track noise (contributor: @ShiomiMio).
 
 ### Other Changes
 - Align lyrics backdrop colors and timing with Apple Music for macOS (contributor: @ShiomiMio).

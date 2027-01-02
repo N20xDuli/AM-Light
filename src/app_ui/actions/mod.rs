@@ -4959,6 +4959,13 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::ToggleTaskbarAlbumArtPreview => {
+                self.settings.taskbar_album_art_preview =
+                    !self.settings.taskbar_album_art_preview;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::ToggleLyricsAntialiasing => {
                 self.settings.lyrics_antialiasing_enabled =
                     !self.settings.lyrics_antialiasing_enabled;

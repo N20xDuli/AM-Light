@@ -280,6 +280,7 @@ index! {
         "侧栏底部按钮使用胶囊样式", "侧栏 胶囊 圆形 pill capsule" => ToggleSidebarFooterCapsuleButton,
         "窗口圆角", "沉浸式窗口边框圆角 直角" => SetWindowCornerRadius(_),
         "动画速度", "动效速度 过渡速度 弹簧 speed animation" => SetAnimationSpeed(_),
+        "任务栏缩略图显示专辑封面", "任务栏 缩略图 预览 封面 专辑封面 Alt+Tab 切换器 taskbar thumbnail preview cover album art" => ToggleTaskbarAlbumArtPreview,
         "进度条两侧显示时间", "播放控制栏 进度条 时间 播放时间 剩余时间 progress time" => TogglePlayerBarShowProgressTime,
         "音量调节默认展开", "播放控制栏 音量 展开 折叠 浮窗 volume slider popover" => TogglePlayerBarVolumeExpanded,
         "发光", "播放控制栏 开关 样式 白色 发光 glow" => TogglePlayerBarToggleGlow,

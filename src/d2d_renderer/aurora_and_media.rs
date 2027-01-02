@@ -14,6 +14,112 @@ struct MeshCover {
     luma_stats: (f32, f32),
 }
 
+/// Downsamples a top-down BGRA8 pixel buffer with row stride `pitch` so its longest edge is
+/// at most `max_dim`, using an area box filter when shrinking and forcing opaque alpha (`0xFF`).
+#[cfg(feature = "full-app")]
+pub(crate) fn downsample_bgra_pitched(
+    src: &[u8],
+    pitch: usize,
+    sw: u32,
+    sh: u32,
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if sw == 0 || sh == 0 || max_dim == 0 {
+        return None;
+    }
+    let row_bytes = (sw as usize).checked_mul(4)?;
+    if pitch < row_bytes {
+        return None;
+    }
+    let last_row_end = pitch
+        .checked_mul(sh as usize - 1)?
+        .checked_add(row_bytes)?;
+    if src.len() < last_row_end {
+        return None;
+    }
+
+    let (dw, dh) = if sw <= max_dim && sh <= max_dim {
+        (sw, sh)
+    } else if sw >= sh {
+        let h = ((u64::from(sh) * u64::from(max_dim) + u64::from(sw) / 2) / u64::from(sw))
+            .clamp(1, u64::from(max_dim)) as u32;
+        (max_dim, h)
+    } else {
+        let w = ((u64::from(sw) * u64::from(max_dim) + u64::from(sh) / 2) / u64::from(sh))
+            .clamp(1, u64::from(max_dim)) as u32;
+        (w, max_dim)
+    };
+
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    if dw == sw && dh == sh {
+        for y in 0..sh as usize {
+            let src_row = &src[y * pitch..y * pitch + row_bytes];
+            let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+            dst_row.copy_from_slice(src_row);
+            for px in dst_row.chunks_exact_mut(4) {
+                px[3] = 0xFF;
+            }
+        }
+        return Some((dw, dh, out));
+    }
+
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    let dw_u = dw as usize;
+    let dh_u = dh as usize;
+    for dy in 0..dh_u {
+        let y0 = (dy * sh_u) / dh_u;
+        let y1 = (((dy + 1) * sh_u + dh_u - 1) / dh_u).max(y0 + 1).min(sh_u);
+        let dst_row = &mut out[dy * dw_u * 4..(dy + 1) * dw_u * 4];
+        for dx in 0..dw_u {
+            let x0 = (dx * sw_u) / dw_u;
+            let x1 = (((dx + 1) * sw_u + dw_u - 1) / dw_u).max(x0 + 1).min(sw_u);
+            let mut sb = 0u64;
+            let mut sg = 0u64;
+            let mut sr = 0u64;
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                let row = &src[sy * pitch..sy * pitch + row_bytes];
+                for sx in x0..x1 {
+                    let o = sx * 4;
+                    sb += u64::from(row[o]);
+                    sg += u64::from(row[o + 1]);
+                    sr += u64::from(row[o + 2]);
+                    count += 1;
+                }
+            }
+            let half = count / 2;
+            let o = dx * 4;
+            dst_row[o] = ((sb + half) / count) as u8;
+            dst_row[o + 1] = ((sg + half) / count) as u8;
+            dst_row[o + 2] = ((sr + half) / count) as u8;
+            dst_row[o + 3] = 0xFF;
+        }
+    }
+    Some((dw, dh, out))
+}
+
+#[cfg(all(test, feature = "full-app"))]
+mod preview_downsample_tests {
+    use super::downsample_bgra_pitched;
+
+    #[test]
+    fn downsample_bgra_pitched_averages_boxes_and_sets_opaque_alpha() {
+        let mut src = Vec::new();
+        for _y in 0..2 {
+            src.extend_from_slice(&[
+                0, 0, 0, 0, 255, 255, 255, 12, 200, 40, 0, 34, 0, 60, 220, 56,
+            ]);
+            src.extend_from_slice(&[0xAA; 8]);
+        }
+        let (w, h, out) = downsample_bgra_pitched(&src, 24, 4, 2, 2).expect("downsampled");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out.len(), 8);
+        assert_eq!(&out[0..4], &[128, 128, 128, 255]);
+        assert_eq!(&out[4..8], &[100, 50, 110, 255]);
+    }
+}
+
 /// Blend of the lyrics background from one song's cover to the next.
 #[derive(Default)]
 pub(in crate::d2d_renderer) struct MeshCoverFade {
@@ -194,6 +300,82 @@ impl D2DRenderer {
             .or_else(|| self.thumb_cache.get(stem))?;
         self.touch_art_entry(art);
         Some(art.bitmap.clone())
+    }
+
+    /// Resolves a small CPU-side opaque BGRA thumbnail (`<= 256px`) for the currently playing
+    /// track's artwork, performing at most one guarded GPU staging readback when switching to an
+    /// already-cached cover. Must be called outside `BeginDraw`/`EndDraw`.
+    #[cfg(feature = "full-app")]
+    pub fn resolve_active_preview_thumb(
+        &mut self,
+        artwork_key: Option<&str>,
+    ) -> Option<std::sync::Arc<CpuArtworkThumb>> {
+        let Some(key) = artwork_key.filter(|k| !k.is_empty()) else {
+            self.active_preview_art_stem.clear();
+            self.active_preview_art_thumb = None;
+            return None;
+        };
+        let stem = crate::viz_support::artwork_canonical_stem_ref(key);
+        if self.active_preview_art_stem == stem {
+            return self.active_preview_art_thumb.clone();
+        }
+        self.active_preview_art_stem.clear();
+        self.active_preview_art_stem.push_str(stem);
+        self.active_preview_art_thumb = None;
+
+        let (bitmap, palette) = {
+            let art = self
+                .hero_cache
+                .get(stem)
+                .or_else(|| self.thumb_cache.get(stem))?;
+            self.touch_art_entry(art);
+            (art.bitmap.clone(), art.palette)
+        };
+        let thumb = unsafe {
+            use windows::Win32::Graphics::Direct2D::{
+                D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ,
+            };
+            let fmt = bitmap.GetPixelFormat();
+            if fmt.format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                return None;
+            }
+            let size = bitmap.GetPixelSize();
+            if size.width == 0 || size.height == 0 {
+                return None;
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: fmt,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                dpiX: 96.0,
+                dpiY: 96.0,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let _d3d_lock = self.lock_d3d_render();
+            let staging = self.dc.CreateBitmap(size, None, 0, &props).ok()?;
+            if staging.CopyFromBitmap(None, &bitmap, None).is_err() {
+                return None;
+            }
+            let map = staging.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+            let pitch = map.pitch as usize;
+            let needed = pitch.saturating_mul(size.height as usize);
+            let res = if !map.bits.is_null() && needed > 0 {
+                let src = std::slice::from_raw_parts(map.bits, needed);
+                downsample_bgra_pitched(src, pitch, size.width, size.height, 256)
+            } else {
+                None
+            };
+            let _ = staging.Unmap();
+            let (width, height, bgra) = res?;
+            std::sync::Arc::new(CpuArtworkThumb {
+                stem: stem.to_string(),
+                width,
+                height,
+                bgra,
+                palette,
+            })
+        };
+        self.active_preview_art_thumb = Some(std::sync::Arc::clone(&thumb));
+        Some(thumb)
     }
 
     /// Rotates the procedural pinch mesh preset when entering the lyrics overlay.
@@ -1874,6 +2056,24 @@ impl D2DRenderer {
             decoded_cpu.width,
             decoded_cpu.height,
         );
+        #[cfg(feature = "full-app")]
+        if !self.active_preview_art_stem.is_empty() && self.active_preview_art_stem == stem {
+            if let Some((tw, th, bgra)) = downsample_bgra_pitched(
+                &decoded_cpu.pixels,
+                stride as usize,
+                decoded_cpu.width,
+                decoded_cpu.height,
+                256,
+            ) {
+                self.active_preview_art_thumb = Some(std::sync::Arc::new(CpuArtworkThumb {
+                    stem: stem.clone(),
+                    width: tw,
+                    height: th,
+                    bgra,
+                    palette: decoded_cpu.palette,
+                }));
+            }
+        }
         let cached = CachedArtwork {
             bitmap,
             brush,

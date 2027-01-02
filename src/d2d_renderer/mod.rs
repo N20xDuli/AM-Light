@@ -721,6 +721,10 @@ pub struct D2DRenderer {
 
     thumb_cache: HashMap<String, CachedArtwork>,
     hero_cache: HashMap<String, CachedArtwork>,
+    #[cfg(feature = "full-app")]
+    active_preview_art_stem: String,
+    #[cfg(feature = "full-app")]
+    active_preview_art_thumb: Option<std::sync::Arc<CpuArtworkThumb>>,
     art_lru_clock: Cell<u64>,
     art_upload_gen: u64,
     seen_art_stems: std::collections::HashSet<String>,

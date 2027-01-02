@@ -1423,6 +1423,10 @@ impl D2DRenderer {
                 text_width_cache: IndexLru::with_capacity(512),
                 thumb_cache: HashMap::new(),
                 hero_cache: HashMap::new(),
+                #[cfg(feature = "full-app")]
+                active_preview_art_stem: String::new(),
+                #[cfg(feature = "full-app")]
+                active_preview_art_thumb: None,
                 art_lru_clock: Cell::new(0),
                 art_upload_gen: 0,
                 seen_art_stems: std::collections::HashSet::new(),

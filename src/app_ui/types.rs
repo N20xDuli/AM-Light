@@ -2255,6 +2255,7 @@ pub enum UiAction {
     TogglePlayerBarVolumeExpanded,
     TogglePlayerBarToggleGlow,
     ToggleUseStarLikeIcon,
+    ToggleTaskbarAlbumArtPreview,
     ToggleLyricsAntialiasing,
     SetLyricsAntialiasingMode(d2d_renderer::LyricsAntialiasingMode),
     SetBrowseCategoryFilter(u8),

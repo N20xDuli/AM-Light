@@ -27,6 +27,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     AppearancePlayerBarVolumeExpanded = 214,
     AppearancePlayerBarToggleGlow = 215,
     AppearanceUseStarLikeIcon = 216,
+    AppearanceTaskbarAlbumArtPreview = 217,
     AppearanceSearchBarGlass = 208,
     AppearanceSearchBarRecessed = 209,
     AppearanceLiquidGlassButtonHover = 210,

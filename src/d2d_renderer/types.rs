@@ -1783,6 +1783,17 @@ pub struct DecodedArtworkCpu {
     pub palette: [Color; 4],
 }
 
+#[cfg(feature = "full-app")]
+#[derive(Clone, Debug)]
+pub struct CpuArtworkThumb {
+    pub stem: String,
+    pub width: u32,
+    pub height: u32,
+    /// Top-down opaque BGRA8 pixels (`width * height * 4`), downsampled to `<= 256px` on longest edge.
+    pub bgra: Vec<u8>,
+    pub palette: [Color; 4],
+}
+
 pub struct CachedArtwork {
     pub bitmap: ID2D1Bitmap1,
     pub brush: ID2D1BitmapBrush1,

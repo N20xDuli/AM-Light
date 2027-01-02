@@ -1282,6 +1282,9 @@ pub struct AppSettings {
     /// Use Apple Music-style star icon instead of heart icon for likes across platforms (default OFF).
     #[serde(default)]
     pub use_star_like_icon: bool,
+    /// Show the current track's album art in Windows taskbar and Alt+Tab thumbnails (default ON).
+    #[serde(default = "default_true")]
+    pub taskbar_album_art_preview: bool,
     /// Persisted sort mode for Local Music (defaults to alphabetical `TitleAsc`).
     #[serde(default = "default_local_music_sort_mode")]
     pub local_music_sort_mode: LocalMusicSortMode,
@@ -1766,6 +1769,7 @@ impl Default for AppSettings {
             player_bar_volume_expanded: false,
             player_bar_toggle_glow: false,
             use_star_like_icon: false,
+            taskbar_album_art_preview: true,
             local_music_sort_mode: default_local_music_sort_mode(),
             recent_searches: Vec::new(),
             bili_ui_mode: BiliUiMode::Video,

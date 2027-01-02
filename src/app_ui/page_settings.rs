@@ -4662,7 +4662,7 @@ impl AppUi {
 
         let header = "侧栏与窗口";
         let bar_glass_h = if surface == UiSurfaceStyle::Solid { 0.0 } else { ROW_H };
-        let h = ROW_H * 4.0 + bar_glass_h + 54.0 + DEP_H + ROW_H;
+        let h = ROW_H * 4.0 + bar_glass_h + 54.0 + DEP_H + ROW_H + NOTE_H;
         if on_screen(y, group_height(header, h, 0.0), view_h) {
             let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
             self.draw_settings_toggle_row(
@@ -4753,6 +4753,16 @@ impl AppUi {
                     UiAction::SetAnimationSpeed((anim_spd + 0.1).min(2.0)),
                 )),
                 UiAction::ScrubAnimationSpeed,
+            );
+            self.draw_settings_toggle_row(
+                r,
+                next(NOTE_H),
+                RowKind::Next,
+                SettingsToggleId::AppearanceTaskbarAlbumArtPreview,
+                "任务栏缩略图显示专辑封面",
+                "同时作用于任务栏悬停预览与 Alt+Tab 切换缩略图。",
+                self.settings.taskbar_album_art_preview,
+                UiAction::ToggleTaskbarAlbumArtPreview,
             );
         }
         y += group_height(header, h, 0.0);
