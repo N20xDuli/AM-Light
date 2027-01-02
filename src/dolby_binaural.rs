@@ -1582,6 +1582,12 @@ pub struct DolbyBinauralReader {
 
 impl DolbyBinauralReader {
     pub fn open(source_url_or_path: &str) -> Result<Self, String> {
+        Self::open_with_mode(source_url_or_path, dolby_output_mode())
+    }
+
+    /// Opens an E-AC-3 stream using an explicit [`DolbyOutputMode`] without mutating the global
+    /// output mode atomic.
+    pub fn open_with_mode(source_url_or_path: &str, mode: DolbyOutputMode) -> Result<Self, String> {
         clear_dolby_visual();
         reset_dolby_head_orientation();
         clear_dolby_solo_objects();
@@ -1658,7 +1664,7 @@ impl DolbyBinauralReader {
         } else {
             0.0
         };
-        let render_mode = match dolby_output_mode() {
+        let render_mode = match mode {
             DolbyOutputMode::Speaker => RenderModeKind::Speaker,
             DolbyOutputMode::Binaural
             | DolbyOutputMode::Passthrough

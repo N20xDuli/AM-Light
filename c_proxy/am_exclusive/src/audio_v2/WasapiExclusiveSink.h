@@ -127,7 +127,7 @@ private:
 
     HRESULT ActivateClient() noexcept;
     HRESULT InitializeClient() noexcept;
-    HRESULT RenderOneBuffer() noexcept;
+    HRESULT RenderOneBuffer(UINT32 requestedFrames = 0) noexcept;
     HRESULT CheckEndOfStreamDrain() noexcept;
     HRESULT ReadClockPosition(std::uint64_t& position) noexcept;
     bool FramesToClockTicks(std::uint64_t frames, std::uint64_t& ticks) const noexcept;
@@ -156,6 +156,7 @@ private:
     bool drainPositionValid_{};
     bool pausedWithBuffer_{};
     bool silencePrimePending_{};
+    bool timerDriven_{};
     // Device position and committed PCM share the same stream-relative origin.
     // Keep this ledger across Pause; reset it only with the actual client Reset.
     std::uint64_t clockSubmittedFrames_{};

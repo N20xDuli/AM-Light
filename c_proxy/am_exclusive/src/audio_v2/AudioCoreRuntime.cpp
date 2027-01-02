@@ -186,8 +186,16 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
         coordinator_.Phase() != AudioCoreGatePhase::Off;
     if (!hasLiveState) return;
     AdvanceEventEpochLocked();
+    void* prevNativeClient = nativeClient_.load(std::memory_order_acquire);
     RetireCaptureLocked(false);
     registry_.RetireAll();
+    // Restore real Windows shared-mode output on the live client after the
+    // exclusive sink has closed so disabling exclusive mid-track stays audible.
+    if (prevNativeClient && callbacks_.resumeNativeAfterFailedHandoff) {
+        nativeHandoffPending_.store(true, std::memory_order_release);
+        (void)callbacks_.resumeNativeAfterFailedHandoff(callbacks_.context, prevNativeClient);
+        nativeHandoffPending_.store(false, std::memory_order_release);
+    }
     graphUnit_ = nullptr;
     graphOutputUnit_ = nullptr;
     graphConverter_ = nullptr;
@@ -1583,9 +1591,14 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
         {
             ControlScope lock(*this);
             nextDiagnosticTelemetryTick_ = 0;
-            if (graphBound_ && coordinator_.SinkState() == WasapiSinkState::Faulted) {
+            if (graphBound_ && (coordinator_.SinkState() == WasapiSinkState::Faulted ||
+                                coordinator_.Phase() == AudioCoreGatePhase::Faulted)) {
                 const auto sink = coordinator_.Sink().Stats();
                 HRESULT sinkError = sink.lastError;
+                if (SUCCEEDED(sinkError) &&
+                    coordinator_.Phase() == AudioCoreGatePhase::Faulted) {
+                    sinkError = AUDCLNT_E_BUFFER_TOO_LARGE;
+                }
                 const bool terminalDrainTimedOut =
                     sinkError == ammod::audio::kEndpointDrainTimeout &&
                     coordinator_.Phase() == AudioCoreGatePhase::Active &&
@@ -1599,10 +1612,17 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                 }
                 if (!terminalDrainTimedOut || FAILED(sinkError)) {
                     if (SUCCEEDED(sinkError)) sinkError = E_UNEXPECTED;
+                    void* liveClient = nativeClient_.load(std::memory_order_acquire);
                     uiEnabled_.store(false, std::memory_order_release);
                     Emit(AudioCoreRuntimeEvent::Faulted, sinkError);
                     RetireCaptureLocked(false);
                     registry_.RetireAll();
+                    if (liveClient && callbacks_.resumeNativeAfterFailedHandoff) {
+                        nativeHandoffPending_.store(true, std::memory_order_release);
+                        (void)callbacks_.resumeNativeAfterFailedHandoff(
+                            callbacks_.context, liveClient);
+                        nativeHandoffPending_.store(false, std::memory_order_release);
+                    }
                     continue;
                 }
             } else {
@@ -1859,8 +1879,11 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     }
 
     if (pendingCaptureOwner_ && callbacks_.tryAcquireProducer && !pendingProducerLeaseHeld_) {
-        // A native Fill/Dispose may already own the producer. The worker takes
-        // a nonblocking lease before publishing the new queue and moving PCM.
+        // A native Fill/Dispose may already own the producer. Preserve
+        // pendingGraphBind_ so TryBindPendingGraphLocked() on the worker thread
+        // actually retries this bind once the lease is acquired.
+        pendingGraphBind_ = {graphUnit_, graphConverter_, snapshot.registration.observationId,
+                             snapshot.registrationId};
         Wake();
         return;
     }
@@ -2102,33 +2125,14 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
 
     const HRESULT open = coordinator_.OpenEndpoint();
     if (FAILED(open)) {
-        if (!callbacks_.nativeHandoffPreservesScheduling &&
-            callbacks_.resumeNativeAfterFailedHandoff) {
-            nativeHandoffPending_.store(true, std::memory_order_release);
-            const HRESULT resume = callbacks_.resumeNativeAfterFailedHandoff(
-                callbacks_.context, nativeClient);
-            nativeHandoffPending_.store(false, std::memory_order_release);
-            if (SUCCEEDED(resume)) nativeStarted_ = true;
-        }
-        if (!callbacks_.nativeHandoffPreservesScheduling && nativeOutputUnit &&
-            callbacks_.resumeNativeGraphAfterFailedHandoff) {
-            nativeGraphHandoffPending_.store(true, std::memory_order_release);
-            const HRESULT resume = callbacks_.resumeNativeGraphAfterFailedHandoff(
-                callbacks_.context, nativeOutputUnit);
-            nativeGraphHandoffPending_.store(false, std::memory_order_release);
-            if (SUCCEEDED(resume)) graphStarted_ = true;
-        }
         const bool playbackRejected = ammod::audio::IsPlaybackRejection(open);
         if (!playbackRejected) uiEnabled_.store(false, std::memory_order_release);
         Emit(AudioCoreRuntimeEvent::Faulted, open);
         RetireCaptureLocked(playbackRejected);
         if (!playbackRejected) registry_.RetireAll();
-        return;
-    }
-    const HRESULT start = coordinator_.Start();
-    if (FAILED(start)) {
-        if (!callbacks_.nativeHandoffPreservesScheduling &&
-            callbacks_.resumeNativeAfterFailedHandoff) {
+        // Always restore real shared-mode output on the live client after the
+        // failed exclusive open releases any partial endpoint handle.
+        if (callbacks_.resumeNativeAfterFailedHandoff) {
             nativeHandoffPending_.store(true, std::memory_order_release);
             const HRESULT resume = callbacks_.resumeNativeAfterFailedHandoff(
                 callbacks_.context, nativeClient);
@@ -2143,10 +2147,29 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
             nativeGraphHandoffPending_.store(false, std::memory_order_release);
             if (SUCCEEDED(resume)) graphStarted_ = true;
         }
+        return;
+    }
+    const HRESULT start = coordinator_.Start();
+    if (FAILED(start)) {
         uiEnabled_.store(false, std::memory_order_release);
         Emit(AudioCoreRuntimeEvent::Faulted, start);
         RetireCaptureLocked(false);
         registry_.RetireAll();
+        if (callbacks_.resumeNativeAfterFailedHandoff) {
+            nativeHandoffPending_.store(true, std::memory_order_release);
+            const HRESULT resume = callbacks_.resumeNativeAfterFailedHandoff(
+                callbacks_.context, nativeClient);
+            nativeHandoffPending_.store(false, std::memory_order_release);
+            if (SUCCEEDED(resume)) nativeStarted_ = true;
+        }
+        if (!callbacks_.nativeHandoffPreservesScheduling && nativeOutputUnit &&
+            callbacks_.resumeNativeGraphAfterFailedHandoff) {
+            nativeGraphHandoffPending_.store(true, std::memory_order_release);
+            const HRESULT resume = callbacks_.resumeNativeGraphAfterFailedHandoff(
+                callbacks_.context, nativeOutputUnit);
+            nativeGraphHandoffPending_.store(false, std::memory_order_release);
+            if (SUCCEEDED(resume)) graphStarted_ = true;
+        }
         return;
     }
     if (callbacks_.finalizeNativeHandoff) {

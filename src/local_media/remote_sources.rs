@@ -720,7 +720,7 @@ pub(super) fn parse_subsonic_song(source: &LocalNasSource, v: &Value) -> Option<
         .or_else(|| json_str_or_num(v, "albumId"))
         .and_then(|cid| build_subsonic_cover_url(source, &cid));
     let suffix = json_str_or_num(v, "suffix")
-        .unwrap_or_else(|| "mp3".to_string())
+        .unwrap_or_default()
         .to_ascii_lowercase();
     let bitrate_kbps = json_u32(v, "bitRate");
     let sample_rate = json_u32(v, "samplingRate");

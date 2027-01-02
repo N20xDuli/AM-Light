@@ -1349,7 +1349,7 @@ impl AppUi {
     }
 
     pub fn sync_am_exclusive_config(&mut self) {
-        let is_am_native = self.is_am_exclusive_ui_eligible();
+        let is_am_native = self.effective_playing_backend() == PlaybackBackend::AppleMusicNative;
         crate::am_exclusive::sync_config(
             self.settings.am_exclusive_enabled,
             is_am_native,
@@ -1378,7 +1378,10 @@ impl AppUi {
                     } else {
                         "独占输出中".to_string()
                     }
-                } else if st.mode_detail.eq_ignore_ascii_case("compatible") {
+                } else if matches!(
+                    st.mode_detail.to_ascii_lowercase().as_str(),
+                    "compatible" | "converted" | "resampled" | "requantized" | "resampled-requantized"
+                ) {
                     format!("独占输出中 · {fmt}（已转换）")
                 } else {
                     format!("独占输出中 · {fmt}")

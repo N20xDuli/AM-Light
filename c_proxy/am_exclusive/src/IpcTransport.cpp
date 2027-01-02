@@ -69,7 +69,7 @@ bool WriteMessage(HANDLE pipe, const Message& message) {
 PipeSecurity::PipeSecurity() {
     const auto sid = CurrentUserSid();
     if (sid.empty()) return;
-    const auto sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;" + sid + L")";
+    const auto sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;" + sid + L")(A;;GRGW;;;AC)S:(ML;;NW;;;ME)";
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.c_str(), SDDL_REVISION_1, &descriptor_, nullptr)) return;
     attributes_.nLength = sizeof(attributes_);

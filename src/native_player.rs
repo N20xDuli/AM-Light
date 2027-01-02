@@ -21,7 +21,7 @@ use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Media::Audio::{
     eConsole, eMultimedia, eRender, IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::MediaFoundation::{
@@ -119,6 +119,63 @@ pub(super) fn clear_dolby_status(gen: u64) {
         DOLBY_STATUS_REV.fetch_add(1, Ordering::AcqRel);
         wake_ui();
     }
+}
+
+static ACTIVE_EXCLUSIVE_CLIENTS: Lazy<(Mutex<usize>, Condvar)> =
+    Lazy::new(|| (Mutex::new(0), Condvar::new()));
+
+/// RAII token held by every active native WASAPI exclusive stream (`bitperfect::ExclusiveSink`,
+/// `dolby_exclusive::DolbySink` in exclusive tier, and `WasapiRenderSession` when `is_exclusive`).
+/// Dropping the last token wakes waiters in `wait_until_exclusive_released` so cross-backend
+/// handovers (e.g. local/web -> Apple Music Official exclusive) never collide on `AUDCLNT_E_DEVICE_IN_USE`.
+pub(super) struct ExclusiveClientGuard;
+
+impl ExclusiveClientGuard {
+    pub(super) fn acquire() -> Self {
+        let (lock, _) = &*ACTIVE_EXCLUSIVE_CLIENTS;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_add(1);
+        Self
+    }
+}
+
+impl Drop for ExclusiveClientGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*ACTIVE_EXCLUSIVE_CLIENTS;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+pub fn has_active_exclusive_client() -> bool {
+    let (lock, _) = &*ACTIVE_EXCLUSIVE_CLIENTS;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) > 0
+}
+
+/// Blocks until every native exclusive WASAPI client has dropped or `timeout` elapses.
+/// Returns `true` when zero exclusive clients remain active.
+pub fn wait_until_exclusive_released(timeout: Duration) -> bool {
+    let (lock, cvar) = &*ACTIVE_EXCLUSIVE_CLIENTS;
+    let deadline = Instant::now() + timeout;
+    let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *count > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let (next, wait_res) = cvar
+            .wait_timeout(count, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        count = next;
+        if wait_res.timed_out() && *count > 0 {
+            return false;
+        }
+    }
+    true
 }
 
 const WAVE_FORMAT_EXTENSIBLE_TAG: u32 = 0xFFFE;
@@ -8109,6 +8166,7 @@ struct WasapiRenderSession {
     /// Event-driven exclusive stream only: the device wants a buffer and has not been given it.
     asked: bool,
     _viz_lease: Option<audio_viz::SyntheticModeLease>,
+    _exclusive_guard: Option<ExclusiveClientGuard>,
 }
 
 impl WasapiRenderSession {
@@ -8249,6 +8307,9 @@ unsafe fn open_wasapi_render_session_ex(
     prefer_exclusive: bool,
     preferred_sr: u32,
 ) -> Result<WasapiRenderSession, String> {
+    // Wait for Apple Music Official exclusive hook to release the endpoint if switching backends.
+    crate::am_exclusive::wait_until_released(Duration::from_millis(1200));
+
     if prefer_exclusive {
         match bitperfect::open_stereo_exclusive_client(
             enumerator,
@@ -8291,6 +8352,7 @@ unsafe fn open_wasapi_render_session_ex(
                     wake_guard,
                     asked: false,
                     _viz_lease: Some(viz_lease),
+                    _exclusive_guard: Some(ExclusiveClientGuard::acquire()),
                 });
             }
             Err(e) => {
@@ -8334,34 +8396,64 @@ unsafe fn open_wasapi_render_session_ex(
         return Err("默认音频设备混合格式非 32-bit Float，暂不支持输出".to_string());
     }
 
+    // Bounded retry on `AUDCLNT_E_DEVICE_IN_USE` while an outgoing exclusive stream tears down.
+    let shared_retry_start = Instant::now();
+    let shared_retry_limit = Duration::from_millis(1500);
     let evt_guard = CreateEventW(None, false, false, PCWSTR::null())
         .ok()
         .map(|handle| EventHandleGuard { handle });
     let mut use_event_callback = false;
-    if let Some(ref eg) = evt_guard {
-        if client
-            .Initialize(
+    loop {
+        if let Some(ref eg) = evt_guard {
+            match client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                 1_000_000,
                 0,
                 wfx_ptr,
                 None,
-            )
-            .is_ok()
-            && client.SetEventHandle(eg.handle).is_ok()
-        {
-            let _ = register_player_wake_event_for_gen(session_gen, eg.handle.0 as usize);
-            use_event_callback = true;
+            ) {
+                Ok(()) if client.SetEventHandle(eg.handle).is_ok() => {
+                    let _ = register_player_wake_event_for_gen(session_gen, eg.handle.0 as usize);
+                    use_event_callback = true;
+                    break;
+                }
+                Err(e) if e.code() == AUDCLNT_E_DEVICE_IN_USE => {
+                    if shared_retry_start.elapsed() < shared_retry_limit
+                        && PLAY_SESSION_GEN.load(Ordering::Acquire) == session_gen
+                    {
+                        drop(client);
+                        thread::sleep(Duration::from_millis(50));
+                        client = dev
+                            .Activate(CLSCTX_ALL, None)
+                            .map_err(|e| format!("激活 WASAPI 输出设备失败: {e}"))?;
+                        continue;
+                    }
+                    return Err(format!("WASAPI Initialize 失败: {e}"));
+                }
+                _ => {}
+            }
         }
-    }
-    if !use_event_callback {
+        drop(client);
         client = dev
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| format!("激活 WASAPI 输出设备失败: {e}"))?;
-        client
-            .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, wfx_ptr, None)
-            .map_err(|e| format!("WASAPI Initialize 失败: {e}"))?;
+        match client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, wfx_ptr, None) {
+            Ok(()) => break,
+            Err(e)
+                if e.code() == AUDCLNT_E_DEVICE_IN_USE
+                    && shared_retry_start.elapsed() < shared_retry_limit
+                    && PLAY_SESSION_GEN.load(Ordering::Acquire) == session_gen =>
+            {
+                drop(client);
+                thread::sleep(Duration::from_millis(50));
+                client = dev
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(|e| format!("激活 WASAPI 输出设备失败: {e}"))?;
+                continue;
+            }
+            Err(e) => return Err(format!("WASAPI Initialize 失败: {e}")),
+        }
     }
 
     let buf_frames = client
@@ -8396,6 +8488,7 @@ unsafe fn open_wasapi_render_session_ex(
         wake_guard: None,
         asked: false,
         _viz_lease: None,
+        _exclusive_guard: None,
     })
 }
 
@@ -9091,6 +9184,17 @@ fn wait_growing_seek_ready(
     )
 }
 
+fn is_loopback_http_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+fn should_skip_exclusive_for_video_or_rate() -> bool {
+    BILI_VIDEO_STAGE_OPEN.load(Ordering::Acquire) || (get_playback_rate() - 1.0).abs() >= 0.01
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_audio_source_pass(
     source_url_or_path: &str,
@@ -9112,10 +9216,12 @@ fn render_audio_source_pass(
         clear_dolby_status_now();
     }
 
-    // Apple Music Web Dolby speaker (7.1.4 PCM), headphone spatial pass-through (`ISpatialAudioClient`),
-    // and HDMI passthrough (IEC 61937) use their dedicated loops.
+    // Dolby speaker (7.1.4 PCM), headphone spatial pass-through (`ISpatialAudioClient`),
+    // and HDMI passthrough (IEC 61937) use their dedicated loops — supporting both local files
+    // and loopback RangeProxy HTTP streams (NetEase / Bilibili Dolby).
     let dolby_mode = crate::dolby_binaural::dolby_output_mode();
-    let is_local_ec3 = !is_http_media_url(Path::new(source_url_or_path))
+    let is_local_ec3 = (!is_http_media_url(Path::new(source_url_or_path))
+        || is_loopback_http_url(source_url_or_path))
         && stream.codec.trim().eq_ignore_ascii_case("ec-3");
     if is_local_ec3
         && !force_binaural_fallback
@@ -9140,8 +9246,8 @@ fn render_audio_source_pass(
     }
 
     // Bit-perfect path: lossless integer PCM straight to a WASAPI exclusive stream.
-    // Lossy or unreadable sources keep the regular shared-mode path below.
-    if bitperfect::is_enabled() {
+    // Skip when Bilibili video stage or non-1.0x speed is active so A/V sync & tempo OLA keep working.
+    if bitperfect::is_enabled() && !should_skip_exclusive_for_video_or_rate() {
         let probe = match preopened_lossless {
             Some(src) => bitperfect::Probe::Lossless(src),
             None => bitperfect::open_lossless_source(source_url_or_path, stream),
@@ -9313,8 +9419,14 @@ fn render_audio_source_pass(
         let mut cur_preferred_id = chosen_output_id();
         // Unplugged between two songs: this one waits, paused, like one that was already playing.
         let _ = pause_if_chosen_output_lost(&enumerator, gen, seek_base_sec);
-        let want_decoded_excl = bitperfect::is_enabled() && !is_local_ec3;
-        if want_decoded_excl {
+        let initial_paused = PLAYER
+            .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_initial_paused")
+            .map(|g| g.paused)
+            .unwrap_or(false);
+        let want_decoded_excl =
+            bitperfect::is_enabled() && !is_local_ec3 && !should_skip_exclusive_for_video_or_rate();
+        let open_excl_now = want_decoded_excl && !initial_paused;
+        if open_excl_now {
             handover::wait_for_previous_song(gen, stop, false);
         }
         let mut wasapi: Option<WasapiRenderSession> = Some(
@@ -9322,7 +9434,7 @@ fn render_audio_source_pass(
                 &enumerator,
                 cur_preferred_id.as_deref(),
                 gen,
-                want_decoded_excl,
+                open_excl_now,
                 src_sr,
             )
             .map_err(WorkerError::device)?,
@@ -9348,14 +9460,11 @@ fn render_audio_source_pass(
         let init_out_sr = wasapi.as_ref().unwrap().out_sr;
         let mut step_src_per_out = (src_sr as f64) / (init_out_sr as f64);
         let mut resampler = PolyphaseSincResampler::new(src_sr, init_out_sr);
-        let initial_paused = PLAYER
-            .lock_timeout(PLAYER_LOCK_TIMEOUT, "native_player::render_initial_paused")
-            .map(|g| g.paused)
-            .unwrap_or(false);
         let mut client_running = false;
         let mut drain_stall_since: Option<Instant> = None;
         let mut gain_ramp = declick::GainRamp::new(0.0);
-        let mut force_rebind = false;
+        // If we skipped exclusive on startup because the track began paused, rebind on resume.
+        let mut force_rebind = want_decoded_excl && initial_paused;
         let mut need_resume_wake = true;
         let mut awaiting_audible_onset = !initial_paused;
         let mut audible_onset_base_sec = seek_base_sec;
@@ -9739,11 +9848,12 @@ fn render_audio_source_pass(
                 continue;
             }
 
-            // Bit-perfect switched on mid-track: if this track is lossless, hand over the opened
-            // source at the current position without probing a second time.
+            // Bit-perfect toggled mid-track: move lossless tracks to the bit-perfect path, or
+            // rebind decoded tracks between WASAPI Exclusive and Shared mode cleanly.
             if bitperfect::switch_epoch() != bitperfect_seen {
                 bitperfect_seen = bitperfect::switch_epoch();
-                if bitperfect::is_enabled() {
+                let skip_now = should_skip_exclusive_for_video_or_rate();
+                if bitperfect::is_enabled() && !skip_now {
                     match bitperfect::open_lossless_source(source_url_or_path, stream) {
                         bitperfect::Probe::Lossless(src) => {
                             restart_bp = Some((get_playback_state().position_sec.max(0.0), src));
@@ -9752,6 +9862,15 @@ fn render_audio_source_pass(
                         other => bitperfect::note_regular_path(gen, other),
                     }
                 }
+                let want_excl_now = bitperfect::is_enabled() && !is_local_ec3 && !skip_now;
+                if wasapi.as_ref().is_some_and(|s| s.is_exclusive != want_excl_now) {
+                    force_rebind = true;
+                }
+            } else if wasapi.as_ref().is_some_and(|s| s.is_exclusive)
+                && should_skip_exclusive_for_video_or_rate()
+            {
+                // Drop out of exclusive immediately if Bilibili video stage or != 1.0x speed engages.
+                force_rebind = true;
             }
 
             // Live WASAPI output-device rebind when user switches output device / toggles "跟随系统默认"
@@ -9822,7 +9941,9 @@ fn render_audio_source_pass(
                     &enumerator,
                     cur_preferred_id.as_deref(),
                     gen,
-                    bitperfect::is_enabled() && !is_local_ec3,
+                    bitperfect::is_enabled()
+                        && !is_local_ec3
+                        && !should_skip_exclusive_for_video_or_rate(),
                     src_sr,
                 ) {
                     Ok(new_s) => {

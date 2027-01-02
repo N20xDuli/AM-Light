@@ -46,6 +46,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -225,6 +226,10 @@ ammod::audio_v2::AudioCoreGate g_audioCoreGate;
 ammod::ProcessLifetimeOwner<ammod::audio_v2::AudioCoreRuntime> g_runtimeOwner;
 ammod::audio_v2::AudioCoreRuntime& g_audioCoreRuntime = g_runtimeOwner.Get();
 CoCreateInstanceFn g_v2OriginalCoCreateInstance{};
+CoCreateInstanceFn g_v2OriginalCombaseCoCreateInstance{};
+std::mutex g_liveNativeProxiesMutex;
+std::unordered_set<void*> g_liveNativeProxies;
+std::atomic<bool> g_mmDeviceBootstrapInstalled{};
 EnumAudioEndpointsFn g_v2OriginalEnumAudioEndpoints{};
 GetDefaultEndpointFn g_v2OriginalGetDefaultEndpoint{};
 GetDeviceFn g_v2OriginalGetDevice{};
@@ -1622,6 +1627,9 @@ void RefreshConfiguredAudioQuality() {
 }
 
 bool StrictLosslessRequested() {
+    if (!g_ipcEnabled.load(std::memory_order_acquire) || !g_audioCoreRuntime.UiEnabled()) {
+        return false;
+    }
     const auto quality = g_configuredStreamQuality.load(std::memory_order_acquire);
     return g_configuredQualityKnown.load(std::memory_order_acquire) &&
         g_configuredLosslessEnabled.load(std::memory_order_acquire) &&
@@ -1631,12 +1639,14 @@ bool StrictLosslessRequested() {
 void __cdecl HookAVCFSetPreferredMaximumSampleRate(void* playerItem, double sampleRate) {
     if (ammod::ProcessExiting()) { if (g_originalAVCFSetPreferredMaximumSampleRate) g_originalAVCFSetPreferredMaximumSampleRate(playerItem, sampleRate); return; }
     RefreshConfiguredAudioQuality();
-    const auto ceiling = ammod::quality::ProfileCeiling(true,
+    const bool exclusiveActive =
+        g_ipcEnabled.load(std::memory_order_acquire) && g_audioCoreRuntime.UiEnabled();
+    const auto ceiling = ammod::quality::ProfileCeiling(exclusiveActive,
         g_configuredQualityKnown.load(), g_configuredLosslessEnabled.load(),
         g_configuredStreamQuality.load());
-    // Only highest-tier locking is changed here; ordinary lossless/AAC retain
-    // Apple's existing selection policy. This ceiling alone is not the lock.
-    const double effectiveRate = ceiling == 192000 ? 192000.0 : sampleRate;
+    // Only highest-tier locking is changed here when exclusive mode is armed;
+    // ordinary lossless/AAC/Dolby retain Apple's existing selection policy.
+    const double effectiveRate = (exclusiveActive && ceiling == 192000) ? 192000.0 : sampleRate;
     Log(L"AVCFPlayerItemSetPreferredMaximumAudioSampleRate playerItem=" +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(playerItem)) +
         L" requestedRate=" + std::to_wstring(sampleRate) +
@@ -1704,9 +1714,10 @@ AppleOSStatus __cdecl HookFigAlternateEligibleLosslessFilterCreate(
         if (alacNumber) g_cfRelease(alacNumber);
         if (qlacNumber) g_cfRelease(qlacNumber);
     }
-    // Never fall back to Apple's adaptive eligible-lossless filter for a strict
-    // request: that path may emit an AAC prefix. Failure is intentionally silent.
-    if (!strictRequested) {
+    // Fall back cleanly to Apple's original eligible-lossless filter when not
+    // strictly requested OR if strict filter creation is not yet ready/failed,
+    // so startup races never leave playback silently broken.
+    if (!strictRequested || !strictSubtypeFilter) {
         result = g_originalFigAlternateEligibleLosslessFilterCreate(
             allocator, options, outFilter);
     }
@@ -1957,8 +1968,8 @@ DWORD WINAPI QualityLockHookLoop(void*) {
         }
         Sleep(250);
     }
-    ammod::quality::SetEnabled(true);
-    Log(L"Quality lock enabled after Agent installation; UI intent does not gate quality policy");
+    ammod::quality::SetEnabled(g_ipcEnabled.load(std::memory_order_acquire));
+    Log(L"Quality lock hooks installed; dynamically gated by exclusive mode intent");
     return 0;
 }
 
@@ -1979,6 +1990,7 @@ std::wstring DeviceFriendlyName(IMMDevice* device) {
 }
 
 void LogDefaultEndpointEnvironment(ERole role, const wchar_t* roleName) {
+    ammod::audio_v2::ScopedNativeProxyBypass bypass;
     IMMDeviceEnumerator* enumerator{};
     IMMDevice* endpoint{};
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -3838,10 +3850,25 @@ bool V2ShouldSuppress(void* context, void* client) noexcept {
     return static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->ShouldSuppressNative(client);
 }
 
-HRESULT V2PrepareNativeHandoff(void*, void* client) noexcept {
+ammod::audio_v2::NativeAudioClientProxy* AcquireLiveNativeProxy(void* client) noexcept {
+    if (!client) return nullptr;
+    std::lock_guard lock(g_liveNativeProxiesMutex);
+    if (g_liveNativeProxies.find(client) == g_liveNativeProxies.end()) return nullptr;
     auto* proxy = static_cast<ammod::audio_v2::NativeAudioClientProxy*>(client);
+    proxy->AddRef();
+    return proxy;
+}
+
+void V2OnNativeDestroy(void*, void* client) noexcept {
+    std::lock_guard lock(g_liveNativeProxiesMutex);
+    g_liveNativeProxies.erase(client);
+}
+
+HRESULT V2PrepareNativeHandoff(void*, void* client) noexcept {
+    auto* proxy = AcquireLiveNativeProxy(client);
     const auto result = proxy ? proxy->PrepareForExclusiveHandoff()
                               : AUDCLNT_E_NOT_INITIALIZED;
+    if (proxy) proxy->Release();
     Log(L"v2 native client prepare exclusive handoff client=" +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
         L" result=" + HResultText(result) + L" qpc=" +
@@ -3850,17 +3877,22 @@ HRESULT V2PrepareNativeHandoff(void*, void* client) noexcept {
 }
 
 void V2FinalizeNativeHandoff(void*, void* client) noexcept {
-    auto* proxy = static_cast<ammod::audio_v2::NativeAudioClientProxy*>(client);
-    if (proxy) proxy->FinalizeExclusiveHandoff();
+    auto* proxy = AcquireLiveNativeProxy(client);
+    if (proxy) {
+        proxy->FinalizeExclusiveHandoff();
+        proxy->Release();
+    }
     Log(L"v2 native client finalized exclusive handoff client=" +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
         L" qpc=" + std::to_wstring(CurrentQpc()));
 }
 
 HRESULT V2ResumeNativeAfterFailedHandoff(void*, void* client) noexcept {
-    auto* proxy = static_cast<ammod::audio_v2::NativeAudioClientProxy*>(client);
-    const auto result = proxy ? proxy->Start() : AUDCLNT_E_NOT_INITIALIZED;
-    Log(L"v2 native client resume after failed handoff client=" +
+    auto* proxy = AcquireLiveNativeProxy(client);
+    const auto result = proxy ? proxy->RestoreNativeSharedMode()
+                              : AUDCLNT_E_NOT_INITIALIZED;
+    if (proxy) proxy->Release();
+    Log(L"v2 native client restore shared mode client=" +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
         L" result=" + HResultText(result) + L" qpc=" +
         std::to_wstring(CurrentQpc()));
@@ -3906,7 +3938,8 @@ ammod::audio_v2::NativeAudioCallbacks V2NativeCallbacks() noexcept {
     return {&g_audioCoreRuntime, &V2OnNativeInitialize, &V2OnNativeStart,
             &V2BeforeNativeStop, &V2OnNativeStop, &V2OnNativeReset, &V2ShouldSuppress,
             &V2OnNativeGetBuffer, &V2OnNativeReleaseBuffer, &V2OnNativeMethod,
-            &V2OnNativeService, &V2NativePumpPeriodMs, &V2NativeClockFeed};
+            &V2OnNativeService, &V2NativePumpPeriodMs, &V2NativeClockFeed,
+            &V2OnNativeDestroy};
 }
 
 void HookV2Device(IMMDevice* device);
@@ -3916,8 +3949,11 @@ HRESULT STDMETHODCALLTYPE HookV2DeviceActivate(IMMDevice* self, REFIID iid, DWOR
     if (ammod::ProcessExiting()) return g_v2OriginalDeviceActivate ? g_v2OriginalDeviceActivate(self, iid, context, params, object) : E_UNEXPECTED;
     const auto result = g_v2OriginalDeviceActivate
         ? g_v2OriginalDeviceActivate(self, iid, context, params, object) : E_UNEXPECTED;
+    // Wrap unconditionally (even when Exclusive is currently OFF) because
+    // NativeAudioClientProxy now passes through to real Windows shared mode
+    // until PrepareForExclusiveHandoff() runs. That allows toggling Exclusive
+    // ON mid-session on already-activated clients without silent hijacking.
     if (FAILED(result) || !object || !*object || ammod::audio_v2::NativeProxyBypassed() ||
-        !g_audioCoreRuntime.UiEnabled() ||
         (iid != __uuidof(IAudioClient) && iid != __uuidof(IAudioClient2) &&
          iid != __uuidof(IAudioClient3))) {
         return result;
@@ -3929,10 +3965,14 @@ HRESULT STDMETHODCALLTYPE HookV2DeviceActivate(IMMDevice* self, REFIID iid, DWOR
         __uuidof(IAudioClient), reinterpret_cast<void**>(&client));
     if (FAILED(query) || !client) return result;
     auto* proxy = new (std::nothrow) ammod::audio_v2::NativeAudioClientProxy(
-        client, V2NativeCallbacks(), DeviceId(self));
+        client, self, V2NativeCallbacks(), DeviceId(self));
     if (!proxy) {
         client->Release();
         return result;
+    }
+    {
+        std::lock_guard lock(g_liveNativeProxiesMutex);
+        g_liveNativeProxies.insert(proxy);
     }
     void* replacement{};
     const auto wrapped = proxy->QueryInterface(iid, &replacement);
@@ -4010,6 +4050,59 @@ HRESULT WINAPI HookV2CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD con
         HookV2Enumerator(static_cast<IMMDeviceEnumerator*>(*object));
     }
     return result;
+}
+
+HRESULT WINAPI HookV2CombaseCoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD context,
+                                             REFIID iid, LPVOID* object) {
+    if (ammod::ProcessExiting()) return g_v2OriginalCombaseCoCreateInstance ? g_v2OriginalCombaseCoCreateInstance(clsid, outer, context, iid, object) : E_UNEXPECTED;
+    const auto result = g_v2OriginalCombaseCoCreateInstance
+        ? g_v2OriginalCombaseCoCreateInstance(clsid, outer, context, iid, object) : E_UNEXPECTED;
+    if (SUCCEEDED(result) && object && *object && iid == __uuidof(IMMDeviceEnumerator)) {
+        HookV2Enumerator(static_cast<IMMDeviceEnumerator*>(*object));
+    }
+    return result;
+}
+
+// Immediately hooks ole32/combase CoCreateInstance AND bootstraps the MMDevApi
+// IMMDeviceEnumerator + IMMDevice::Activate vtables without waiting for
+// CoreAudioToolbox.dll, so even a pre-existing enumerator in AMPLibraryAgent
+// routes IAudioClient activation through HookV2DeviceActivate.
+void InstallMMDeviceBootstrapHooks() {
+    if (g_mmDeviceBootstrapInstalled.exchange(true, std::memory_order_acq_rel)) return;
+    auto* ole32 = GetModuleHandleW(L"ole32.dll");
+    void* oleTarget = ole32
+        ? reinterpret_cast<void*>(GetProcAddress(ole32, "CoCreateInstance")) : nullptr;
+    if (oleTarget) {
+        (void)HookAddress(oleTarget, reinterpret_cast<void*>(&HookV2CoCreateInstance),
+                          g_v2OriginalCoCreateInstance,
+                          L"ole32!CoCreateInstance [v2 bootstrap]");
+    }
+    auto* combase = GetModuleHandleW(L"combase.dll");
+    void* combaseTarget = combase
+        ? reinterpret_cast<void*>(GetProcAddress(combase, "CoCreateInstance")) : nullptr;
+    if (combaseTarget && combaseTarget != oleTarget) {
+        (void)HookAddress(combaseTarget, reinterpret_cast<void*>(&HookV2CombaseCoCreateInstance),
+                          g_v2OriginalCombaseCoCreateInstance,
+                          L"combase!CoCreateInstance [v2 bootstrap]");
+    }
+    ammod::audio_v2::ScopedNativeProxyBypass bypass;
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* enumerator{};
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                   __uuidof(IMMDeviceEnumerator),
+                                   reinterpret_cast<void**>(&enumerator))) && enumerator) {
+        HookV2Enumerator(enumerator);
+        IMMDevice* dev{};
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev)) && dev) {
+            HookV2Device(dev);
+            dev->Release();
+        } else if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev) {
+            HookV2Device(dev);
+            dev->Release();
+        }
+        enumerator->Release();
+    }
+    if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
 }
 
 bool InstallAudioCoreV2Hooks() {
@@ -4104,26 +4197,23 @@ bool InstallAudioCoreV2Hooks() {
         reinterpret_cast<void*>(&HookV2AudioQueueDeviceGetCurrentTime),
         g_v2OriginalAudioQueueDeviceGetCurrentTime, L"AudioQueueDeviceGetCurrentTime [v2]");
 
-    auto* ole32 = GetModuleHandleW(L"ole32.dll");
-    void* coCreateTarget = ole32
-        ? reinterpret_cast<void*>(GetProcAddress(ole32, "CoCreateInstance")) : nullptr;
-    const bool coCreate = coCreateTarget && HookAddress(
-        coCreateTarget,
-        reinterpret_cast<void*>(&HookV2CoCreateInstance), g_v2OriginalCoCreateInstance,
-        L"CoCreateInstance [v2 audio-client gate]");
+    InstallMMDeviceBootstrapHooks();
+    const bool coCreate = g_v2OriginalCoCreateInstance != nullptr ||
+                          g_v2OriginalCombaseCoCreateInstance != nullptr ||
+                          g_v2OriginalDeviceActivate != nullptr;
     const bool ready = converterNew && converterSpecific && converterProperty &&
                        converterGetProperty && converterFill &&
                        converterReset && converterDispose && unitSetProperty && unitRender && unitStart &&
                        unitStop && unitInitialize && unitUninitialize && coCreate;
     if (ready) {
         g_audioCoreV2HooksInstalled.store(true, std::memory_order_release);
-        Log(L"audio core v2 production hooks ready: native P0 callback handoff + Mod-owned Fill + native render gate");
+        Log(L"audio core v2 production hooks ready: native P0 callback handoff + pass-through native render gate");
     }
     return ready;
 }
 
 DWORD WINAPI AudioCoreV2HookLoop(void*) {
-    while (!InstallAudioCoreV2Hooks()) Sleep(250);
+    while (!InstallAudioCoreV2Hooks()) Sleep(25);
     return 0;
 }
 
@@ -4146,17 +4236,24 @@ DWORD WINAPI PipeClientLoop(void*) {
     using namespace ammod::ipc;
     const auto name = PipeName();
     if (name.empty()) return 1;
+    DWORD lastCreateErr = 0;
     for (;;) {
         if (!WaitNamedPipeW(name.c_str(), 2000)) {
-            Sleep(1000);
+            Sleep(500);
             continue;
         }
         HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                   OPEN_EXISTING, 0, nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
-            Sleep(1000);
+            const DWORD gle = GetLastError();
+            if (gle != lastCreateErr) {
+                lastCreateErr = gle;
+                Log(L"broker IPC CreateFileW failed gle=" + std::to_wstring(gle));
+            }
+            Sleep(500);
             continue;
         }
+        lastCreateErr = 0;
         RetireEventConnection();
         DWORD mode = PIPE_READMODE_MESSAGE;
         if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
@@ -4214,6 +4311,7 @@ DWORD WINAPI PipeClientLoop(void*) {
                 g_audioCoreRuntime.SetAllowResampling(incoming.allowResampling != 0);
                 g_audioCoreRuntime.SetOutputOverrides(incoming.outputOverrides);
                 g_ipcEnabled.store(enabled, std::memory_order_release);
+                ammod::quality::SetEnabled(enabled);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);
                 g_audioCoreRuntime.SetUiEnabled(enabled);
@@ -4265,6 +4363,7 @@ DWORD WINAPI PipeClientLoop(void*) {
             std::lock_guard lock(g_pipeMutex);
             g_ipcConnected.store(false);
             g_ipcEnabled.store(false);
+            ammod::quality::SetEnabled(false);
             g_audioCoreGate.SetUiEnabled(false);
             g_nativeP0Puller.DisableForUiOff();
             g_audioCoreRuntime.SetUiEnabled(false);
@@ -4285,14 +4384,9 @@ DWORD WINAPI InitializeHooks(void*) {
     const auto directory = std::filesystem::path(modulePath).parent_path();
     g_iniPath = directory / L"am-exclusive.ini";
     g_logPath = directory / L"am-exclusive.log";
-    LogEnvironmentSnapshot();
     g_nativeTraceEnabled.store(ReadBool(L"native_trace", false), std::memory_order_release);
     ammod::quality::SetEnabled(false);
     g_audioCoreGate.SetUiEnabled(false);
-    // Current production keeps Apple's acquisition scheduler alive on the
-    // software render pump while ACv2 owns only the P0 mirror and physical
-    // exclusive endpoint. The runtime must therefore preserve native/graph
-    // started bookkeeping across the endpoint handoff.
     const ammod::audio_v2::AudioCoreRuntimeCallbacks runtimeCallbacks{
         &g_audioCoreRuntime, nullptr, &V2OnSinkLifecycle,
         &V2PrepareNativeHandoff, &V2FinalizeNativeHandoff,
@@ -4308,32 +4402,36 @@ DWORD WINAPI InitializeHooks(void*) {
         if (!g_nativeP0Puller.Start()) {
             Log(L"audio core v2 Mod-owned P0 pull worker failed to start; native line remains fail-closed");
         }
-    } else {
-        Log(L"audio core v2 Mod-owned P0 pull worker intentionally disabled; native acquisition passthrough enabled");
     }
     g_audioCoreRuntime.SetUiEnabled(false);
-    Log(L"hook DLL loaded; audio core v2 runtime staged with native acquisition passthrough A/B; quality lock installs independently of UI intent");
-    Log(L"native acquisition trace=" +
-        std::wstring(g_nativeTraceEnabled.load(std::memory_order_acquire) ? L"enabled" : L"disabled"));
     if (MH_Initialize() != MH_OK) {
         Log(L"MH_Initialize failed");
         return 1;
     }
-    if (HANDLE qualityThread = CreateThread(nullptr, 0, QualityLockHookLoop, nullptr, 0, nullptr)) {
-        CloseHandle(qualityThread);
+    // Bootstrap MMDeviceEnumerator / IMMDevice::Activate hooks immediately
+    // BEFORE logging environment or waiting for CoreAudioToolbox.dll so we
+    // never miss Apple Music's first IAudioClient activation.
+    InstallMMDeviceBootstrapHooks();
+    if (HANDLE pipeThread = CreateThread(nullptr, 0, PipeClientLoop, nullptr, 0, nullptr)) {
+        CloseHandle(pipeThread);
     } else {
-        Log(L"failed to start quality-lock hook thread");
+        Log(L"failed to start broker IPC thread");
     }
     if (HANDLE audioCoreThread = CreateThread(nullptr, 0, AudioCoreV2HookLoop, nullptr, 0, nullptr)) {
         CloseHandle(audioCoreThread);
     } else {
         Log(L"failed to start audio core v2 hook thread");
     }
-    if (HANDLE pipeThread = CreateThread(nullptr, 0, PipeClientLoop, nullptr, 0, nullptr)) {
-        CloseHandle(pipeThread);
+    if (HANDLE qualityThread = CreateThread(nullptr, 0, QualityLockHookLoop, nullptr, 0, nullptr)) {
+        CloseHandle(qualityThread);
     } else {
-        Log(L"failed to start broker IPC thread");
+        Log(L"failed to start quality-lock hook thread");
     }
+    // Defer COM/endpoint diagnostic snapshot until after hooks & IPC are live.
+    LogEnvironmentSnapshot();
+    Log(L"hook DLL loaded; audio core v2 runtime active with pass-through shared fallback; quality lock gated on exclusive intent");
+    Log(L"native acquisition trace=" +
+        std::wstring(g_nativeTraceEnabled.load(std::memory_order_acquire) ? L"enabled" : L"disabled"));
     return 0;
 }
 

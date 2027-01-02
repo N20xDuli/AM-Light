@@ -4054,6 +4054,26 @@ static SYNTHETIC_MODE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static SYNTHETIC_MODE_MANUAL: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_MODE_LEASES: AtomicUsize = AtomicUsize::new(0);
 static SYNTHETIC_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOOPBACK_CAPTURE_OPEN: Lazy<(Mutex<bool>, Condvar)> =
+    Lazy::new(|| (Mutex::new(false), Condvar::new()));
+
+fn set_loopback_capture_open(open: bool) {
+    let (lock, cvar) = &*LOOPBACK_CAPTURE_OPEN;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *g != open {
+        *g = open;
+        cvar.notify_all();
+    }
+}
+
+/// Returns whether the background WASAPI loopback capture client is currently open.
+#[inline]
+pub fn is_loopback_capture_open() -> bool {
+    *LOOPBACK_CAPTURE_OPEN
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 fn sync_synthetic_mode_locked() {
     let next = SYNTHETIC_MODE_MANUAL.load(Ordering::Acquire)
@@ -4063,6 +4083,10 @@ fn sync_synthetic_mode_locked() {
         if !next {
             FORCE_REBIND_CAPTURE.store(true, Ordering::Release);
         }
+        notify_worker_wake();
+    } else if next {
+        // Ensure a sleeping loopback worker wakes immediately even if an earlier lease
+        // transitioned SYNTHETIC_MODE_ACTIVE while the worker was closing.
         notify_worker_wake();
     }
 }
@@ -4087,6 +4111,29 @@ pub fn acquire_synthetic_mode_lease() -> SyntheticModeLease {
     SYNTHETIC_MODE_LEASES.fetch_add(1, Ordering::AcqRel);
     sync_synthetic_mode_locked();
     SyntheticModeLease { _priv: () }
+}
+
+/// Acquires a synthetic-mode lease AND waits (bounded by `timeout`) until the background
+/// WASAPI loopback worker has actually closed its `IAudioClient` capture stream.
+/// Eliminates `AUDCLNT_E_DEVICE_IN_USE` races when opening WASAPI Exclusive streams.
+pub fn acquire_synthetic_mode_lease_synced(timeout: Duration) -> SyntheticModeLease {
+    let lease = acquire_synthetic_mode_lease();
+    let deadline = Instant::now() + timeout;
+    let (lock, cvar) = &*LOOPBACK_CAPTURE_OPEN;
+    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *open {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        notify_worker_wake();
+        let wait_for = deadline.saturating_duration_since(now).min(Duration::from_millis(40));
+        let (next, _) = cvar
+            .wait_timeout(open, wait_for)
+            .unwrap_or_else(|e| e.into_inner());
+        open = next;
+    }
+    lease
 }
 
 impl Drop for SyntheticModeLease {
@@ -6269,7 +6316,26 @@ mod win {
             }
             release_com(self.capture_client);
             release_com(self.audio_client);
+            set_loopback_capture_open(false);
         }
+    }
+
+    /// Sleeps up to `dur` while waking immediately if `SYNTHETIC_MODE_ACTIVE` or
+    /// `notify_worker_wake()` fires, so exclusive audio openers never wait out a 55-450ms sleep.
+    fn sleep_worker_interruptible(dur: Duration) {
+        if SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let (_, cvar) = &*WAKE_COND;
+        let mut g = lock_wake_cond();
+        if *g || SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+            *g = false;
+            return;
+        }
+        let (mut next_g, _) = cvar
+            .wait_timeout(g, dur)
+            .unwrap_or_else(|e| e.into_inner());
+        *next_g = false;
     }
 
     static WORKER_STARTED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
@@ -6277,6 +6343,7 @@ mod win {
     struct LoopbackWorkerExitGuard;
     impl Drop for LoopbackWorkerExitGuard {
         fn drop(&mut self) {
+            set_loopback_capture_open(false);
             let mut started = WORKER_STARTED.lock().unwrap_or_else(|e| {
                 crate::logger::error(
                     "audio_viz",
@@ -6436,13 +6503,13 @@ mod win {
                             }
                         }
                         if !viz_sub {
-                            std::thread::sleep(Duration::from_millis(25));
+                            sleep_worker_interruptible(Duration::from_millis(25));
                             continue;
                         }
                     }
 
                     if inspector_pause_holds_capture() {
-                        std::thread::sleep(Duration::from_millis(80));
+                        sleep_worker_interruptible(Duration::from_millis(80));
                         continue;
                     }
 
@@ -6471,9 +6538,19 @@ mod win {
                     }
 
                     if cap.is_none() {
+                        if SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let ovr = effective_capture_target_id();
                         cap = LoopbackCapture::open_target(ovr.as_deref());
+                        if SYNTHETIC_MODE_ACTIVE.load(Ordering::Acquire) {
+                            if let Some(old) = cap.take() {
+                                old.close();
+                            }
+                            continue;
+                        }
                         if let Some(ref c) = cap {
+                            set_loopback_capture_open(true);
                             accum = ForensicAccumulator::new(c.sample_rate);
                             detectors.reset();
                             fft_win_buf.resize(accum.fft_len(), 0.0);
@@ -6502,7 +6579,7 @@ mod win {
                         } else {
                             clear_live_signal();
                             was_live_prev = false;
-                            std::thread::sleep(Duration::from_millis(450));
+                            sleep_worker_interruptible(Duration::from_millis(450));
                             continue;
                         }
                     }
@@ -6621,7 +6698,7 @@ mod win {
                         if let Some(old) = cap.take() {
                             old.close();
                         }
-                        std::thread::sleep(Duration::from_millis(200));
+                        sleep_worker_interruptible(Duration::from_millis(200));
                         continue;
                     }
 
@@ -6930,13 +7007,13 @@ mod win {
                     if is_live {
                         // ~10ms (~100Hz) for FullVisualizer, ~33ms (~30Hz) aligned for lightweight MiniBars5 mode!
                         let live_sleep = if full_viz { 10 } else { 33 };
-                        std::thread::sleep(Duration::from_millis(live_sleep));
+                        sleep_worker_interruptible(Duration::from_millis(live_sleep));
                     } else if awaiting_onset {
                         // 25ms cadence while awaiting AMPLibraryAgent audio onset
-                        std::thread::sleep(Duration::from_millis(25));
+                        sleep_worker_interruptible(Duration::from_millis(25));
                     } else {
                         // Deep sleep during silence (~0.02% CPU) while waking within ~55ms of audio start
-                        std::thread::sleep(Duration::from_millis(55));
+                        sleep_worker_interruptible(Duration::from_millis(55));
                     }
                 }
                 }

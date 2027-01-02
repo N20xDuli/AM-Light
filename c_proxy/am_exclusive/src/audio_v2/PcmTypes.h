@@ -178,9 +178,10 @@ inline bool PackCanonicalPcm32(const std::int32_t* source,
 }
 
 // The settings probe and the renderer must offer the same declarations.
-// Legacy WAVEFORMATEX cannot express a distinct valid-bit count.
+// Allow dwChannelMask=0 and legacy WAVEFORMATEX (when validBits == containerBits)
+// even in strict bit-perfect mode: the integer PCM sample contract is identical.
 constexpr unsigned WasapiDeclarationCount(const PcmFormat& format, bool allowConversion) noexcept {
-    if (!allowConversion) return 1;
+    (void)allowConversion;
     return format.validBits == format.containerBits ? 3 : 2;
 }
 
