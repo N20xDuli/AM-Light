@@ -548,6 +548,11 @@ impl AppUi {
         } else {
             RectF::new(pop.right() - 28.0, pop.bottom() + 18.0, 32.0, 32.0)
         };
+        let dots_icon = if self.more_popover_artists_only.is_empty() {
+            Some((SfIcon::MoreDots, Theme::text_primary().with_alpha(0.92)))
+        } else {
+            None
+        };
         let Some((morph_guard, settled_open)) = self.begin_unified_menu_popover(
             r,
             BlossomMenuId::More,
@@ -558,7 +563,7 @@ impl AppUi {
             open_t,
             is_closing,
             self.menu_turns.more,
-            None,
+            dots_icon,
         ) else {
             if is_closing {
                 self.hit_regions.truncate(hit_mark);

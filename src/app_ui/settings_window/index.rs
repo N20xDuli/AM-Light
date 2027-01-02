@@ -264,6 +264,7 @@ index! {
         "材质与窗口", "高级显示与动效",
         "视觉渲染档位", "画质 节能 渲染质量 省电 GPU" [GLASS] => SetVisualRenderTier(_),
         "液态玻璃风格", "清透 磨砂 清澈通透 柔和磨砂" [GLASS] => SetLiquidGlassStyle(_),
+        "液态玻璃不透明度", "透明度 不透明度 通透 着色 液态玻璃 Apple Park opacity transparency" [GLASS] => ScrubLiquidGlassOpacity(_),
         "折射强度", "光学折射强度 液态玻璃" [GLASS] => ScrubLiquidGlassRefraction(_),
         "色散强度", "边缘色散强度 液态玻璃" [GLASS] => ScrubLiquidGlassDispersion(_),
         "液态玻璃底色", "底色浓度 染色" [GLASS] => ToggleThemeColorRgb(ThemeColorTarget::GlassTint),

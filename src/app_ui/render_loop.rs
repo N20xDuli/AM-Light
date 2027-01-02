@@ -165,6 +165,7 @@ impl AppUi {
             style: self.settings.liquid_glass_style,
             refraction_strength: self.settings.liquid_glass_refraction,
             dispersion_strength: self.settings.liquid_glass_dispersion,
+            opacity: self.settings.liquid_glass_opacity,
             user_tint: self.settings.liquid_glass_tint_rgb.map(|rgb| GlassUserTint {
                 rgb,
                 alpha: self.settings.liquid_glass_tint_alpha,

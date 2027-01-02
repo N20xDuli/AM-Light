@@ -3436,6 +3436,20 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::SetLiquidGlassOpacity(opacity) => {
+                self.settings.liquid_glass_opacity = clamp_liquid_glass_opacity(opacity);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ScrubLiquidGlassOpacity(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let snapped = (t * 100.0).round() / 100.0;
+                self.settings.liquid_glass_opacity = clamp_liquid_glass_opacity(snapped);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::SetCustomBgMode(mode) => {
                 self.settings.custom_bg_mode = mode;
                 if self.wake_hwnd != 0 {

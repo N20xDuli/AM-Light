@@ -4468,6 +4468,222 @@ impl AppUi {
         y + group_height("", h, 0.0)
     }
 
+    fn draw_liquid_glass_apple_park_preview(&mut self, r: &mut D2DRenderer, row: RectF) {
+        let card = RectF::new(
+            row.x + 16.0,
+            row.y + 14.0,
+            (row.w - 32.0).max(200.0),
+            252.0,
+        );
+        let card_rad = 18.0;
+        let photo_h = 152.0;
+        let photo_rect = RectF::new(card.x, card.y, card.w, photo_h);
+        let body_rect = RectF::new(card.x, card.y + photo_h, card.w, (card.h - photo_h).max(40.0));
+        let is_light = Theme::is_light();
+        let body_bg = if is_light {
+            Color::rgb(255, 255, 255)
+        } else {
+            Color::rgb(24, 25, 30)
+        };
+        let glass_ink = if is_light {
+            Color::rgb(29, 29, 31)
+        } else {
+            Color::rgb(255, 255, 255)
+        };
+
+        let clipped = r.push_rounded_clip(card, card_rad);
+        r.fill_rect(card, body_bg);
+        if !r.draw_apple_park_preview_photo(photo_rect) {
+            r.fill_linear_gradient_rect(
+                photo_rect,
+                0.0,
+                photo_rect.x,
+                photo_rect.y,
+                photo_rect.x,
+                photo_rect.bottom(),
+                Color::rgb(68, 148, 228),
+                Color::rgb(46, 98, 72),
+            );
+        }
+        // Soft seam feather from sunlit photo into the editorial introduction surface.
+        r.fill_linear_gradient_rect(
+            RectF::new(card.x, body_rect.y - 28.0, card.w, 29.0),
+            0.0,
+            card.x,
+            body_rect.y - 28.0,
+            card.x,
+            body_rect.y,
+            body_bg.with_alpha(0.0),
+            body_bg,
+        );
+
+        // Editorial Apple Park introduction card below the floating glass bar.
+        let tx = card.x + 16.0;
+        let tw = (card.w - 32.0).max(120.0);
+        r.draw_text(
+            "Apple Park",
+            RectF::new(tx, card.y + 174.0, tw - 110.0, 22.0),
+            16.5,
+            700,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text(
+            "Cupertino, CA",
+            RectF::new(tx + tw - 110.0, card.y + 176.0, 110.0, 18.0),
+            11.2,
+            500,
+            Theme::text_secondary(),
+            TextAlign::Right,
+            true,
+            false,
+        );
+        r.draw_text(
+            "加利福尼亚州库比蒂诺 · 环形生态园区",
+            RectF::new(tx, card.y + 196.0, tw, 18.0),
+            11.6,
+            600,
+            Theme::accent(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text(
+            "环形曲面玻璃与大片原生橡树林融为一体，自然日光穿透通透立面，展现层次丰富的折射与模糊质感。",
+            RectF::new(tx, card.y + 216.0, tw, 32.0),
+            11.0,
+            400,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            false,
+            true,
+        );
+
+        // Live floating Blossom Liquid Glass controls (refract actual Apple Park pixels below).
+        let back_r = RectF::new(card.x + 14.0, card.y + 12.0, 34.0, 34.0);
+        let search_top_r = RectF::new(card.right() - 88.0, card.y + 12.0, 34.0, 34.0);
+        let more_top_r = RectF::new(card.right() - 48.0, card.y + 12.0, 34.0, 34.0);
+        for (btn_r, ic, inset) in [
+            (back_r, SfIcon::ChevronLeft, 9.0),
+            (search_top_r, SfIcon::Search, 9.0),
+            (more_top_r, SfIcon::MoreDots, 8.5),
+        ] {
+            r.draw_liquid_glass_floating_button(
+                btn_r,
+                btn_r.h * 0.5,
+                GlassBtnVariant::Regular,
+                false,
+                false,
+                self.mouse_pos,
+                false,
+            );
+            r.draw_icon(ic, btn_r.inset(inset, inset), glass_ink);
+        }
+
+        // Bottom floating pill bar + companion search orb straddling the photo/editorial seam.
+        let bar_h = 42.0;
+        let bar_w = (card.w * 0.62).clamp(220.0, 340.0);
+        let group_w = bar_w + 10.0 + bar_h;
+        let bar_x = card.center_x() - group_w * 0.5;
+        let bar_y = card.y + 126.0;
+        let bar_r = RectF::new(bar_x, bar_y, bar_w, bar_h);
+        let orb_r = RectF::new(bar_r.right() + 10.0, bar_y, bar_h, bar_h);
+
+        r.draw_liquid_glass(
+            bar_r,
+            bar_h * 0.5,
+            18.0,
+            Theme::glass_bar_fill(),
+            Theme::glass_rim_light(),
+            false,
+        );
+        let live_lbl = format!(
+            "{} · {:.0}%",
+            crate::i18n::translate_ui_text("液态玻璃"),
+            clamp_liquid_glass_opacity(self.settings.liquid_glass_opacity) * 100.0
+        );
+        r.draw_icon(
+            SfIcon::House,
+            RectF::new(bar_r.x + 18.0, bar_r.center_y() - 8.5, 17.0, 17.0),
+            glass_ink.with_alpha(0.86),
+        );
+        r.draw_text(
+            &live_lbl,
+            RectF::new(bar_r.x + 42.0, bar_r.y, (bar_r.w - 84.0).max(80.0), bar_r.h),
+            12.2,
+            600,
+            glass_ink,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        r.draw_icon(
+            SfIcon::Albums,
+            RectF::new(bar_r.right() - 35.0, bar_r.center_y() - 8.5, 17.0, 17.0),
+            glass_ink.with_alpha(0.86),
+        );
+
+        r.draw_liquid_glass_floating_button(
+            orb_r,
+            bar_h * 0.5,
+            GlassBtnVariant::Regular,
+            false,
+            false,
+            self.mouse_pos,
+            false,
+        );
+        r.draw_icon(SfIcon::Search, orb_r.inset(12.5, 12.5), glass_ink);
+
+        if clipped {
+            r.pop_layer();
+        }
+        r.stroke_rounded_rect_inset(
+            card,
+            card_rad,
+            if is_light {
+                Color::rgba(0, 0, 0, 0.08)
+            } else {
+                Color::rgba(255, 255, 255, 0.14)
+            },
+            1.0,
+        );
+
+        // Endpoint caption strip sitting cleanly between the preview card and the opacity slider.
+        let cap_y = card.bottom() + 6.0;
+        r.draw_text(
+            "清透",
+            RectF::new(card.x + 2.0, cap_y, 56.0, 16.0),
+            10.8,
+            500,
+            Theme::text_muted(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.draw_text(
+            "实时预览液态玻璃在明亮天空、建筑与文字上的折射和通透表现",
+            RectF::new(card.x + 60.0, cap_y, (card.w - 120.0).max(100.0), 16.0),
+            10.8,
+            400,
+            Theme::text_muted(),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        r.draw_text(
+            "厚实",
+            RectF::new(card.right() - 58.0, cap_y, 56.0, 16.0),
+            10.8,
+            500,
+            Theme::text_muted(),
+            TextAlign::Right,
+            true,
+            false,
+        );
+    }
+
     fn draw_settings_material(
         &mut self,
         r: &mut D2DRenderer,
@@ -4479,13 +4695,33 @@ impl AppUi {
         let surface = self.surface_style();
         let percent = |v: f32| format!("{:.0}%", v * 100.0);
         if surface == UiSurfaceStyle::LiquidGlass {
+            const PREVIEW_H: f32 = 294.0;
             let header = UiSurfaceStyle::LiquidGlass.label();
             let tint_alpha = self.settings.liquid_glass_tint_rgb.is_some();
             let tint_h = Self::theme_color_block_height(tint_alpha, self.glass_tint_rgb_expanded);
-            let h = NOTE_H + 54.0 + ROW_H * 4.0 + tint_h;
+            let h = PREVIEW_H + ROW_H + NOTE_H + 54.0 + ROW_H * 4.0 + tint_h;
             if on_screen(y, group_height(header, h, 0.0), view_h) {
                 let mut next =
                     row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
+                let prev_row = next(PREVIEW_H);
+                self.draw_liquid_glass_apple_park_preview(r, prev_row);
+                let opacity = clamp_liquid_glass_opacity(self.settings.liquid_glass_opacity);
+                let op_step = |d: f32| {
+                    UiAction::SetLiquidGlassOpacity(clamp_liquid_glass_opacity(
+                        ((opacity * 20.0).round() + d) / 20.0,
+                    ))
+                };
+                self.draw_settings_slider_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    "液态玻璃不透明度",
+                    &percent(opacity),
+                    opacity,
+                    matches!(self.active_drag, Some(ActiveDrag::LiquidGlassOpacity(_))),
+                    Some((op_step(-1.0), op_step(1.0))),
+                    UiAction::ScrubLiquidGlassOpacity,
+                );
                 let tier = self.settings.visual_render_tier;
                 let row = next(NOTE_H);
                 let seg_w = 240.0f32.min(cw * 0.42);

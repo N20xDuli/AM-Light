@@ -594,6 +594,7 @@ fn is_stepper(action: &UiAction) -> bool {
     matches!(
         action,
         UiAction::SetAnimationSpeed(_)
+            | UiAction::SetLiquidGlassOpacity(_)
             | UiAction::SetFrostedGlassOpacity(_)
             | UiAction::SetFrostedGlassResolution(_)
             | UiAction::SetLyricsFontScale(_)

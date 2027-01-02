@@ -476,6 +476,7 @@ pub struct D2DRenderer {
     platform_icon_kugou_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
     #[cfg(feature = "full-app")]
     platform_icon_netease_bmp: std::cell::RefCell<Option<ID2D1Bitmap1>>,
+    apple_park_preview_bmp: std::cell::RefCell<Option<(ID2D1Bitmap1, u32, u32)>>,
     pub wic: IWICImagingFactory,
     pub solid_brush: ID2D1SolidColorBrush,
     pub round_stroke: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,

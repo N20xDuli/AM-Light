@@ -84,6 +84,10 @@ impl LiquidGlassStyle {
     }
 }
 
+pub const MIN_LIQUID_GLASS_OPACITY: f32 = 0.0;
+pub const MAX_LIQUID_GLASS_OPACITY: f32 = 1.0;
+pub const DEFAULT_LIQUID_GLASS_OPACITY: f32 = 0.20;
+
 /// Global user-tunable optical parameters passed from `AppSettings` into `D2DRenderer`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiquidGlassTuning {
@@ -92,6 +96,8 @@ pub struct LiquidGlassTuning {
     pub refraction_strength: f32,
     /// RGB chromatic dispersion multiplier (`0.0..=2.0`, default `1.0`).
     pub dispersion_strength: f32,
+    /// Liquid Glass opacity / frost density (`0.0..=1.0`, default `0.20` = 1:1 Blossom Regular v2).
+    pub opacity: f32,
     /// Optional user glass base color glazed over every component tint (`None` = Auto neutral).
     pub user_tint: Option<GlassUserTint>,
 }
@@ -146,6 +152,7 @@ impl Default for LiquidGlassTuning {
             style: LiquidGlassStyle::Auto,
             refraction_strength: 1.0,
             dispersion_strength: 1.0,
+            opacity: DEFAULT_LIQUID_GLASS_OPACITY,
             user_tint: None,
         }
     }
@@ -164,6 +171,11 @@ impl LiquidGlassTuning {
                 self.dispersion_strength.clamp(0.0, 2.0)
             } else {
                 1.0
+            },
+            opacity: if self.opacity.is_finite() {
+                self.opacity.clamp(MIN_LIQUID_GLASS_OPACITY, MAX_LIQUID_GLASS_OPACITY)
+            } else {
+                DEFAULT_LIQUID_GLASS_OPACITY
             },
             user_tint: self.user_tint.map(|t| GlassUserTint {
                 rgb: t.rgb,
@@ -1735,6 +1747,7 @@ struct BlossomPreset {
     edr_gain: f32,
     key_spread_deg: f32,
     shadow_opacity_base: f32,
+    adapt_scale: f32,
 }
 
 fn resolve_blossom_preset(tuning: LiquidGlassTuning, is_light: bool) -> BlossomPreset {
@@ -1767,6 +1780,7 @@ fn resolve_blossom_preset(tuning: LiquidGlassTuning, is_light: bool) -> BlossomP
             edr_gain: 1.3,
             key_spread_deg: if is_light { 106.0 } else { 75.0 },
             shadow_opacity_base: 0.55,
+            adapt_scale: 1.0,
         },
         LiquidGlassStyle::Auto => BlossomPreset {
             blur_radius: 4.0,
@@ -1796,6 +1810,7 @@ fn resolve_blossom_preset(tuning: LiquidGlassTuning, is_light: bool) -> BlossomP
             edr_gain: 1.2,
             key_spread_deg: if is_light { 106.0 } else { 75.0 },
             shadow_opacity_base: 0.6,
+            adapt_scale: 1.0,
         },
         LiquidGlassStyle::Frosted => BlossomPreset {
             blur_radius: 6.0,
@@ -1825,9 +1840,47 @@ fn resolve_blossom_preset(tuning: LiquidGlassTuning, is_light: bool) -> BlossomP
             edr_gain: 1.2,
             key_spread_deg: if is_light { 106.0 } else { 75.0 },
             shadow_opacity_base: 0.6,
+            adapt_scale: 1.0,
         },
     };
     p.inner_ref *= tuning.refraction_strength;
+
+    // Opacity calibration: 0.20 is the exact 1:1 Blossom Regular v2 identity point.
+    let op = if tuning.opacity.is_finite() {
+        tuning.opacity.clamp(MIN_LIQUID_GLASS_OPACITY, MAX_LIQUID_GLASS_OPACITY)
+    } else {
+        DEFAULT_LIQUID_GLASS_OPACITY
+    };
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    if op < DEFAULT_LIQUID_GLASS_OPACITY {
+        let lo = (op / DEFAULT_LIQUID_GLASS_OPACITY).clamp(0.0, 1.0);
+        p.blur_radius = lerp(p.blur_radius * 0.45, p.blur_radius, lo);
+        p.blur_fill_scale = lerp(p.blur_fill_scale * 0.45, p.blur_fill_scale, lo);
+        p.luma_min = lerp(if is_light { 0.28 } else { 0.06 }, p.luma_min, lo);
+        p.base_tint[3] = lerp(if is_light { 0.06 } else { 0.0 }, p.base_tint[3], lo);
+        p.adapt_scale = lerp(0.72, 1.0, lo);
+    } else if op > DEFAULT_LIQUID_GLASS_OPACITY {
+        let hi = ((op - DEFAULT_LIQUID_GLASS_OPACITY) / (1.0 - DEFAULT_LIQUID_GLASS_OPACITY))
+            .clamp(0.0, 1.0);
+        p.blur_radius += 4.5 * hi;
+        p.blur_fill_radius += 8.0 * hi;
+        let (tint_col, tint_a) = if is_light {
+            ([1.0f32, 1.0, 1.0], 0.58 * hi)
+        } else {
+            ([0.11f32, 0.115, 0.13], 0.56 * hi)
+        };
+        let inv = 1.0 - tint_a;
+        let out_a = tint_a + p.base_tint[3] * inv;
+        if out_a > 1e-4 {
+            p.base_tint = [
+                (tint_col[0] * tint_a + p.base_tint[0] * p.base_tint[3] * inv) / out_a,
+                (tint_col[1] * tint_a + p.base_tint[1] * p.base_tint[3] * inv) / out_a,
+                (tint_col[2] * tint_a + p.base_tint[2] * p.base_tint[3] * inv) / out_a,
+                out_a,
+            ];
+        }
+        p.adapt_scale = 1.0 + 0.18 * hi;
+    }
     p
 }
 
@@ -2280,10 +2333,11 @@ float4 shadeGlass(float2 pPt, float4 field, float4 offsetField) {
         bfDark = lerp(bfDark, 0.9, u);
         bfLight = lerp(bfLight, 0.9, u);
         bfNorm = lerp(0.5, 1.0, u);
+        float adaptScale = uCausticPt.z > 0.001 ? uCausticPt.z : 1.0;
         if (isLight > 0.5) {
-            adaptTint = float4(1.0, 1.0, 1.0, 0.375 * u);
+            adaptTint = float4(1.0, 1.0, 1.0, 0.375 * u * adaptScale);
         } else {
-            adaptTint = float4(0.125, 0.125, 0.125, 0.54 * u);
+            adaptTint = float4(0.125, 0.125, 0.125, 0.54 * u * adaptScale);
         }
     }
 
@@ -3943,7 +3997,7 @@ impl LiquidGlassGpu {
             b"ps_4_0\0",
         )?;
         let ps_blossom_glass_bc = compile_cached_glass_hlsl(
-            "lg_ps_blossom_menu_glass_v2",
+            "lg_ps_blossom_menu_glass_v3",
             HLSL_PS_BLOSSOM_MENU_GLASS,
             b"blossom_menu_glass.hlsl\0",
             b"ps_4_0\0",
@@ -5406,7 +5460,6 @@ impl LiquidGlassGpu {
         let kf_h = if inv_scale < 0.5 { 1.6 * inv_scale } else { inv_scale };
         let kf_bias = if inv_scale < 0.5 { -0.3 } else { -0.25 };
         let rich_angle = lerp(1.3962634, 1.5707963, ((min_dim_raw - 96.0) / 96.0).clamp(0.0, 1.0));
-        let k_diag = std::f32::consts::FRAC_1_SQRT_2;
 
         let cb = BlossomGlassCB {
             tile_rect_pt: [
@@ -5473,8 +5526,8 @@ impl LiquidGlassGpu {
                 -0.5,
             ],
             aberr_shadow: [
-                k_diag,
-                k_diag,
+                1.0,
+                0.0,
                 (preset.shadow_opacity_base / 0.6) * (0.56 * size_u + 0.04) * params.shadow_scale.clamp(0.0, 1.5),
                 shadow_rad * 0.5 * dpr,
             ],
@@ -5485,7 +5538,7 @@ impl LiquidGlassGpu {
                 (min_dim_raw / 160.0).clamp(0.0, 1.0),
             ],
             shadow_cm,
-            shadow_key: [0.0, -k_diag, -k_diag, kf_h],
+            shadow_key: [0.0, 0.0, -1.0, kf_h],
             key_params: [
                 -kf_h,
                 (preset.key_spread_deg * (std::f32::consts::PI / 180.0)).cos(),
@@ -5498,7 +5551,7 @@ impl LiquidGlassGpu {
             rich_cm,
             solid_bg: [0.0; 4],
             interact: [0.0; 4],
-            caustic_pt: [0.0; 4],
+            caustic_pt: [0.0, 0.0, preset.adapt_scale, 0.0],
         };
 
         self.dispatch_blossom_glass_tile(atlas_rtv, Some(pyr_srv), tx, ty, tile_w, tile_h, dst_x, dst_y, &cb)
@@ -5680,7 +5733,6 @@ impl LiquidGlassGpu {
         let kf_h = if inv_scale < 0.5 { 1.6 * inv_scale } else { inv_scale };
         let kf_bias = if inv_scale < 0.5 { -0.3 } else { -0.25 };
         let rich_angle = lerp(1.3962634, 1.5707963, ((min_dim - 96.0) / 96.0).clamp(0.0, 1.0));
-        let k_diag = std::f32::consts::FRAC_1_SQRT_2;
 
         let cb = BlossomGlassCB {
             tile_rect_pt: [
@@ -5737,8 +5789,8 @@ impl LiquidGlassGpu {
                 -0.5,
             ],
             aberr_shadow: [
-                k_diag,
-                k_diag,
+                1.0,
+                0.0,
                 shadow_opacity,
                 shadow_rad * 0.5 * dpr,
             ],
@@ -5749,7 +5801,7 @@ impl LiquidGlassGpu {
                 (min_dim / 160.0).clamp(0.55, 1.0),
             ],
             shadow_cm,
-            shadow_key: [0.0, -k_diag, -k_diag, kf_h],
+            shadow_key: [0.0, 0.0, -1.0, kf_h],
             key_params: [
                 -kf_h,
                 (preset.key_spread_deg * (std::f32::consts::PI / 180.0)).cos(),
@@ -5767,7 +5819,7 @@ impl LiquidGlassGpu {
                 params.caustic_strength.clamp(0.0, 0.45),
                 0.0,
             ],
-            caustic_pt: [params.caustic_px.0 / dpr, params.caustic_px.1 / dpr, 0.0, 0.0],
+            caustic_pt: [params.caustic_px.0 / dpr, params.caustic_px.1 / dpr, preset.adapt_scale, 0.0],
         };
 
         self.dispatch_blossom_glass_tile(atlas_rtv, pyr_srv, tx, ty, tile_w, tile_h, dst_x, dst_y, &cb)
@@ -7464,5 +7516,61 @@ mod tests {
             (luma_hover - luma_mid_bright).abs() > 3.0 && (luma_press - luma_mid_bright).abs() > 2.0,
             "hover_t/press_t must visibly alter rendered pixels (base={luma_mid_bright:.1}, hover={luma_hover:.1}, press={luma_press:.1})"
         );
+    }
+
+    #[test]
+    fn blossom_opacity_slider_monotonically_modulates_glass() {
+        let env = make_env(640, 320);
+        let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).expect("gpu init");
+        let mut seq = 1u64;
+        for is_light in [false, true] {
+            let mut lumas = Vec::new();
+            let mut sat_diffs = Vec::new();
+            for &op in &[0.0f32, 0.20, 1.0] {
+                let mut p = pill_params(80.0, 80.0, 260.0, 62.0);
+                p.light_mode = is_light;
+                p.solid_bg = Some(Color::rgb(28, 132, 246)); // vivid blue makes tint glaze unmistakable
+                p.hover_t = 0.0;
+                p.press_t = 0.0;
+                p.caustic_strength = 0.0;
+                p.tuning = LiquidGlassTuning {
+                    style: LiquidGlassStyle::Auto,
+                    refraction_strength: 1.0,
+                    dispersion_strength: 0.0,
+                    opacity: op,
+                    user_tint: None,
+                };
+                let tile = gpu
+                    .render_blossom_surface(&env.dc, GlassBackdropSlot::SolidColor, &p, seq)
+                    .expect("render opacity");
+                seq += 1;
+                let px = atlas_tile_pixels(&env, &gpu, &tile);
+                let tw = tile.src_px.w as usize;
+                let th = tile.src_px.h as usize;
+                let cx = tw / 2;
+                let cy = th / 2;
+                let mut sr = 0.0f64;
+                let mut sb = 0.0f64;
+                let mut sl = 0.0f64;
+                let mut n = 0u64;
+                for y in (cy - 6)..(cy + 6) {
+                    for x in (cx - 20)..(cx + 20) {
+                        let i = (y * tw + x) * 4;
+                        sb += px[i] as f64;
+                        sl += 0.0722 * px[i] as f64 + 0.7152 * px[i + 1] as f64 + 0.2126 * px[i + 2] as f64;
+                        sr += px[i + 2] as f64;
+                        n += 1;
+                    }
+                }
+                let d = n.max(1) as f64;
+                lumas.push((sl / d) as f32);
+                sat_diffs.push(((sb - sr) / d) as f32);
+            }
+            // Increasing opacity pulls vivid blue toward neutral Tinted glaze monotonically!
+            assert!(
+                sat_diffs[0] > sat_diffs[1] + 5.0 && sat_diffs[1] > sat_diffs[2] + 35.0,
+                "light={is_light}: higher opacity must reduce blue-red chroma monotonically (B-R={sat_diffs:?}, lumas={lumas:?})"
+            );
+        }
     }
 }

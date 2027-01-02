@@ -4,6 +4,7 @@ use super::*;
 const KUGOU_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/kugou_logo.png");
 #[cfg(feature = "full-app")]
 const NETEASE_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/netease_logo.png");
+const APPLE_PARK_PREVIEW_JPG: &[u8] = include_bytes!("../../assets/ui/apple_park_preview.jpg");
 
 /// Cover that colours the lyrics background.
 #[derive(Clone)]
@@ -4879,6 +4880,78 @@ impl D2DRenderer {
         self.stroke_circle(cx, cy, (r - ring_sw * 0.5).max(1.0), fg, ring_sw);
         self.fill_circle(cx, cy, r_in, fg);
         self.pop_clip();
+    }
+
+    /// Lazily decodes and draws the embedded sunlit Apple Park hero photograph center-cropped
+    /// (`object-fit: cover`) into `dest` for the live Liquid Glass opacity preview card.
+    pub fn draw_apple_park_preview_photo(&self, dest: RectF) -> bool {
+        if dest.w <= 1.0 || dest.h <= 1.0 {
+            return false;
+        }
+        let cached = self.apple_park_preview_bmp.borrow().clone();
+        let (bmp, bw, bh) = if let Some(hit) = cached {
+            hit
+        } else {
+            let Some(mut decoded) = Self::decode_artwork_pixels_cpu(APPLE_PARK_PREVIEW_JPG, 960)
+            else {
+                return false;
+            };
+            for px in decoded.pixels.chunks_exact_mut(4) {
+                let a = px[3] as u32;
+                if a < 255 {
+                    px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+                    px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+                    px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+                }
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(bmp) = (unsafe {
+                self.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: decoded.width,
+                        height: decoded.height,
+                    },
+                    Some(decoded.pixels.as_ptr() as *const c_void),
+                    decoded.width * 4,
+                    &props,
+                )
+            }) else {
+                return false;
+            };
+            let entry = (bmp, decoded.width, decoded.height);
+            *self.apple_park_preview_bmp.borrow_mut() = Some(entry.clone());
+            entry
+        };
+        let src_aspect = bw.max(1) as f32 / bh.max(1) as f32;
+        let dst_aspect = dest.w / dest.h.max(1.0);
+        let (sx, sy, sw, sh) = if src_aspect > dst_aspect {
+            let sw = bh as f32 * dst_aspect;
+            ((bw as f32 - sw) * 0.5, 0.0, sw, bh as f32)
+        } else {
+            let sh = bw as f32 / dst_aspect.max(0.01);
+            (0.0, (bh as f32 - sh) * 0.5, bw as f32, sh)
+        };
+        let src_rc = RectF::new(sx, sy, sw, sh);
+        unsafe {
+            self.dc.DrawBitmap(
+                &bmp,
+                Some(&to_d2d_rect(dest)),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                Some(&to_d2d_rect(src_rc)),
+                None,
+            );
+        }
+        true
     }
 
     #[cfg(feature = "full-app")]

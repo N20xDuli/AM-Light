@@ -2878,6 +2878,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: 0.0,
             dispersion_strength: 0.0,
             user_tint: None,
+            ..Default::default()
         },
         false,
     );
@@ -2888,6 +2889,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: 1.4,
             dispersion_strength: 0.0,
             user_tint: None,
+            ..Default::default()
         },
         false,
     );
@@ -2898,6 +2900,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: 1.4,
             dispersion_strength: 1.8,
             user_tint: None,
+            ..Default::default()
         },
         false,
     );
@@ -2908,6 +2911,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: 1.4,
             dispersion_strength: 1.2,
             user_tint: None,
+            ..Default::default()
         },
         true,
     );
@@ -2961,6 +2965,7 @@ fn test_liquid_glass_rework_hlsl_optics_settings_and_visual_qa() {
             refraction_strength: *refr,
             dispersion_strength: *disp,
             user_tint: None,
+            ..Default::default()
         });
         let pill = RectF::new(110.0, y, 680.0, 74.0);
         r.draw_liquid_glass(pill, 37.0, 18.0, Theme::GLASS_REGULAR_FILL, Theme::GLASS_RIM_LIGHT, false);
@@ -3395,7 +3400,7 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
     };
 
     // --------------------------------------------------------------------
-    // PART C (Category 5a): Unified Blossom CASDFGlass Opposing Diagonal Specular Highlights
+    // PART C (Category 5a): Strictly VERTICAL Top & Bottom Specular Highlights
     // --------------------------------------------------------------------
     {
         r.set_liquid_glass_tuning(LiquidGlassTuning::default());
@@ -3407,10 +3412,10 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
         r.begin_glass_backdrop_snapshot_strips_ex(false, 880.0, 0.0, None, BACKDROP_DIRTY_ALL);
         let pill = RectF::new(140.0, 120.0, 620.0, 74.0);
         r.draw_liquid_glass(pill, 37.0, 18.0, Theme::GLASS_REGULAR_FILL, Theme::GLASS_RIM_LIGHT, false);
-        r.draw_text("Unified Blossom Opposing Diagonal Specular Pill", pill.inset(24.0, 0.0), 17.0, 600, Theme::TEXT_PRIMARY, TextAlign::Left, true, false);
+        r.draw_text("Strictly Vertical Top & Bottom Specular Pill", pill.inset(24.0, 0.0), 17.0, 600, Theme::TEXT_PRIMARY, TextAlign::Left, true, false);
         let card = RectF::new(140.0, 260.0, 420.0, 340.0);
         r.draw_liquid_glass(card, 22.0, 20.0, Color::rgba(22, 24, 30, 0.44), Theme::GLASS_RIM_LIGHT, false);
-        r.draw_text("Unified Blossom Card — Opposing TL/BR Arcs", RectF::new(168.0, 390.0, 364.0, 28.0), 16.0, 600, Theme::TEXT_PRIMARY, TextAlign::Center, true, false);
+        r.draw_text("Popover Card — Quiet Vertical Sides", RectF::new(168.0, 390.0, 364.0, 28.0), 16.0, 600, Theme::TEXT_PRIMARY, TextAlign::Center, true, false);
         let btn = RectF::new(860.0, 126.0, 62.0, 62.0);
         r.draw_liquid_glass_floating_button(btn, 31.0, GlassBtnVariant::Regular, false, false, (0.0, 0.0), false);
         r.end_glass_backdrop_snapshot();
@@ -3426,33 +3431,34 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
             }
             m
         };
-        let tl_corner = max_luma_box(138, 258, 174, 294);
-        let br_corner = max_luma_box(526, 566, 562, 602);
-        let tr_corner = max_luma_box(526, 258, 562, 294);
-        let bl_corner = max_luma_box(138, 566, 174, 602);
-        let card_interior = max_luma_box(300, 420, 400, 480);
-        let pill_tl = max_luma_box(138, 118, 162, 152);
-        let pill_br = max_luma_box(738, 162, 762, 196);
-        let pill_tr = max_luma_box(738, 118, 762, 152);
-        let pill_bl = max_luma_box(138, 162, 162, 196);
+        let top_rim = max_luma_box(330, 258, 370, 266);
+        let bot_rim = max_luma_box(330, 594, 370, 602);
+        let left_rim = max_luma_box(138, 410, 146, 450);
+        let right_rim = max_luma_box(554, 410, 562, 450);
+        let tl_corner = max_luma_box(144, 260, 168, 284);
+        let tr_corner = max_luma_box(532, 260, 556, 284);
+        let pill_top = max_luma_box(430, 118, 470, 125);
+        let pill_bot = max_luma_box(430, 189, 470, 196);
+        let pill_left = max_luma_box(138, 150, 146, 164);
+        let pill_right = max_luma_box(754, 150, 762, 164);
         println!(
-            "[QA-5A-SPECULAR] card(TL={tl_corner:.1}, BR={br_corner:.1}, TR={tr_corner:.1}, BL={bl_corner:.1}, int={card_interior:.1}) pill(TL={pill_tl:.1}, BR={pill_br:.1}, TR={pill_tr:.1}, BL={pill_bl:.1})"
+            "[QA-5A-SPECULAR] card(top={top_rim:.1}, bot={bot_rim:.1}, left={left_rim:.1}, right={right_rim:.1}, TL={tl_corner:.1}, TR={tr_corner:.1}) pill(top={pill_top:.1}, bot={pill_bot:.1}, left={pill_left:.1}, right={pill_right:.1})"
         );
         assert!(
-            tl_corner > tr_corner + 12.0 && tl_corner > bl_corner + 12.0 && tl_corner > card_interior + 15.0,
-            "Card TL specular arc ({tl_corner:.1}) must exceed off-diagonal TR ({tr_corner:.1}), BL ({bl_corner:.1}), and interior ({card_interior:.1})"
+            top_rim > left_rim + 15.0 && top_rim > right_rim + 15.0,
+            "Card top rim ({top_rim:.1}) must be strongly brighter than quiet left ({left_rim:.1}) & right ({right_rim:.1}) sides"
         );
         assert!(
-            br_corner > tr_corner + 12.0 && br_corner > bl_corner + 12.0 && br_corner > card_interior + 15.0,
-            "Card BR opposing specular arc ({br_corner:.1}) must exceed off-diagonal TR ({tr_corner:.1}), BL ({bl_corner:.1}), and interior ({card_interior:.1})"
+            bot_rim > left_rim + 12.0 && bot_rim > right_rim + 12.0,
+            "Card bottom rim ({bot_rim:.1}) must be strongly brighter than quiet left ({left_rim:.1}) & right ({right_rim:.1}) sides"
         );
         assert!(
-            (tl_corner - br_corner).abs() < 8.0,
-            "Opposing Blossom specular arcs must be balanced: TL={tl_corner:.1}, BR={br_corner:.1}"
+            (tl_corner - tr_corner).abs() < 6.0,
+            "Specular highlight must be horizontally symmetric (NOT 45-deg diagonal): TL={tl_corner:.1}, TR={tr_corner:.1}"
         );
         assert!(
-            pill_tl > pill_tr + 10.0 && pill_br > pill_bl + 10.0,
-            "Pill opposing TL/BR specular arcs must exceed off-diagonal TR/BL corners"
+            pill_top > pill_left + 12.0 && pill_bot > pill_right + 12.0,
+            "Pill top/bottom rims must strongly exceed quiet left/right caps"
         );
     }
 
@@ -5253,6 +5259,68 @@ fn test_blossom_liquid_glass_menus_visual_qa() {
             ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
         }
         save(&mut ui, &mut r, "14_home_light_unified_glass.png");
+    }
+
+    // 14. Settings Material page: Apple Park live Liquid Glass preview + opacity slider (0% / 20% / 85%)
+    {
+        use am_light_lib::app_ui::settings_nav::SettingsDetailPage;
+        ui.show_more_popover = false;
+        ui.show_queue_popover = false;
+        ui.route = PageRoute::Settings;
+        ui.execute_action(UiAction::OpenSettingsDetail(SettingsDetailPage::Material));
+        ui.scroll_y = 0.0;
+        ui.scroll_target_y = 0.0;
+
+        for (name, light, op) in [
+            ("15_settings_apple_park_opacity_00_dark.png", false, 0.0f32),
+            ("16_settings_apple_park_opacity_20_dark.png", false, 0.20),
+            ("17_settings_apple_park_opacity_85_dark.png", false, 0.85),
+            ("18_settings_apple_park_opacity_20_light.png", true, 0.20),
+            ("19_settings_apple_park_opacity_85_light.png", true, 0.85),
+        ] {
+            ui.settings.theme_mode = if light { AppThemeMode::Light } else { AppThemeMode::Dark };
+            Theme::set_light_mode(light);
+            r.set_light_mode(light);
+            ui.settings.liquid_glass_opacity = op;
+            for _ in 0..6 {
+                ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+            }
+            save(&mut ui, &mut r, name);
+        }
+        ui.settings.liquid_glass_opacity = 0.20;
+    }
+
+    // 15. Player-bar "..." button floating upward morph (t=45ms, t=110ms, mid-close t=240ms)
+    {
+        ui.route = PageRoute::Home;
+        ui.settings.theme_mode = AppThemeMode::Dark;
+        Theme::set_light_mode(false);
+        r.set_light_mode(false);
+        ui.show_more_popover = false;
+        ui.show_queue_popover = false;
+        for _ in 0..20 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        ui.execute_action(UiAction::ToggleMorePopover);
+        ui.step_and_render_ex(&mut r, 0.005, false);
+        ui.step_and_render_ex(&mut r, 0.015, false);
+        ui.step_and_render_ex(&mut r, 0.015, false);
+        ui.step_and_render_ex(&mut r, 0.010, false);
+        save(&mut ui, &mut r, "20_playerbar_more_open_t45ms.png");
+
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        save(&mut ui, &mut r, "21_playerbar_more_open_t110ms.png");
+
+        for _ in 0..45 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        ui.execute_action(UiAction::ToggleMorePopover);
+        for _ in 0..14 {
+            ui.step_and_render_ex(&mut r, 1.0 / 60.0, false);
+        }
+        save(&mut ui, &mut r, "22_playerbar_more_close_t240ms.png");
     }
 
     assert_eq!(

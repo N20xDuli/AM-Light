@@ -624,6 +624,27 @@ static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|
         ("沉浸式窗口边框圆角", ["沉浸式視窗邊框圓角", "Window Corner Radius", "ウィンドウ角丸半径", "창 모서리 둥글기"]),
         ("液态玻璃材质", ["液態玻璃材質", "Liquid Glass Material", "リキッドガラス質感", "리퀴드 글래스 재질"]),
         ("液态玻璃风格", ["液態玻璃風格", "Liquid Glass Style", "Liquid Glass のスタイル", "리퀴드 글래스 스타일"]),
+        ("液态玻璃不透明度", ["液態玻璃不透明度", "Liquid Glass Opacity", "Liquid Glass の不透明度", "리퀴드 글래스 불투명도"]),
+        ("清透", ["清透", "Clear", "クリア", "투명"]),
+        ("厚实", ["厚實", "Tinted", "濃密", "불투명"]),
+        ("实时预览液态玻璃在明亮天空、建筑与文字上的折射和通透表现", [
+            "即時預覽液態玻璃在明亮天空、建築與文字上的折射與通透表現",
+            "Live preview of Liquid Glass refraction and clarity across sky, architecture, and text",
+            "明るい空・建築・テキスト越しに Liquid Glass の屈折と透明度をリアルタイム表示",
+            "밝은 하늘, 건축물, 텍스트 위에서 리퀴드 글래스 굴절과 투명도를 실시간 미리 보기"
+        ]),
+        ("加利福尼亚州库比蒂诺 · 环形生态园区", [
+            "加利福尼亞州庫比蒂諾 · 環形生態園區",
+            "Cupertino, California · Circular Campus",
+            "カリフォルニア州クパチーノ · 環状キャンパス",
+            "캘리포니아주 쿠퍼티노 · 원형 캠퍼스"
+        ]),
+        ("环形曲面玻璃与大片原生橡树林融为一体，自然日光穿透通透立面，展现层次丰富的折射与模糊质感。", [
+            "環形曲面玻璃與大片原生橡樹林融為一體，自然日光穿透通透立面，展現層次豐富的折射與模糊質感。",
+            "Curved glass canopies meet native California oaks, letting natural daylight reveal layered refraction and frosted depth.",
+            "湾曲したガラスファサードとカリフォルニアのオーク林が調和し、自然光が豊かな屈折と柔らかなぼかしを映し出します。",
+            "곡면 유리 캐노피와 캘리포니아 참나무 숲이 어우러져 자연광 속에서 다층적인 굴절과 블러 질감을 보여줍니다."
+        ]),
         ("自适应", ["自適應", "Adaptive", "自動", "자동"]),
         ("清澈通透", ["清澈通透", "Clear", "クリア", "투명"]),
         ("柔和磨砂", ["柔和磨砂", "Frosted", "フロスト", "반투명"]),

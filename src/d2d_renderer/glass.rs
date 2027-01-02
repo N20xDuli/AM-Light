@@ -569,6 +569,7 @@ impl D2DRenderer {
                     style: crate::liquid_glass_gpu::LiquidGlassStyle::Clear,
                     refraction_strength: refr,
                     dispersion_strength: disp,
+                    opacity: self.glass_tuning.opacity,
                     user_tint: None,
                 },
                 light_mode: self.light_mode,

@@ -3506,6 +3506,7 @@ impl AppUi {
         self.settings.liquid_glass_style.as_u8().hash(&mut h);
         (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut h);
         (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut h);
+        (self.settings.liquid_glass_opacity * 100.0).round().to_bits().hash(&mut h);
         self.settings.custom_accent_rgb.hash(&mut h);
         self.settings.custom_theme_dark.hash(&mut h);
         self.settings.custom_theme_light.hash(&mut h);
@@ -3976,6 +3977,7 @@ impl AppUi {
                 self.settings.liquid_glass_style.as_u8().hash(&mut ch);
                 (self.settings.liquid_glass_refraction * 100.0).round().to_bits().hash(&mut ch);
                 (self.settings.liquid_glass_dispersion * 100.0).round().to_bits().hash(&mut ch);
+                (self.settings.liquid_glass_opacity * 100.0).round().to_bits().hash(&mut ch);
                 self.settings.custom_accent_rgb.hash(&mut ch);
                 self.settings.custom_theme_dark.hash(&mut ch);
                 self.settings.bili_video_hw_accel.hash(&mut ch);

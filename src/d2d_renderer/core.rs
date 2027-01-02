@@ -1179,6 +1179,7 @@ impl D2DRenderer {
                 platform_icon_kugou_bmp: std::cell::RefCell::new(None),
                 #[cfg(feature = "full-app")]
                 platform_icon_netease_bmp: std::cell::RefCell::new(None),
+                apple_park_preview_bmp: std::cell::RefCell::new(None),
                 wic,
                 solid_brush,
                 round_stroke,

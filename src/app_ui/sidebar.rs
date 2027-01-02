@@ -5972,21 +5972,28 @@ impl AppUi {
                     } else if *id == "queue" {
                         self.queue_popover_anchor = br;
                     }
-                    let hov_t = self.draw_bar_button_plate(
-                        r,
-                        br,
-                        btn_key,
-                        GlassBtnVariant::Subtle,
-                        0.0,
-                    );
-                    self.draw_bar_toggle_icon(
-                        r,
-                        icon,
-                        br.inset(7.5, 7.5),
-                        f32::from(active),
-                        hov_t,
-                        1.0,
-                    );
+                    let more_blossom_owns_dots = *id == "more"
+                        && !self.glass_off()
+                        && !self.settings.reduce_motion
+                        && self.more_popover_artists_only.is_empty()
+                        && (self.show_more_popover || self.blossom_menus.more.is_active());
+                    if !more_blossom_owns_dots {
+                        let hov_t = self.draw_bar_button_plate(
+                            r,
+                            br,
+                            btn_key,
+                            GlassBtnVariant::Subtle,
+                            0.0,
+                        );
+                        self.draw_bar_toggle_icon(
+                            r,
+                            icon,
+                            br.inset(7.5, 7.5),
+                            f32::from(active),
+                            hov_t,
+                            1.0,
+                        );
+                    }
                     if *id == "desktop_lyrics" && active && self.settings.desktop_lyrics_locked {
                         r.fill_circle(br.right() - 6.0, br.y + 6.0, 2.8, Color::rgb(255, 159, 10));
                     }

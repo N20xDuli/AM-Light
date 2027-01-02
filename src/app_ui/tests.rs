@@ -11185,6 +11185,7 @@ fn theme_glass_porcelain_custom_tint_and_hires_badges_real_d2d_proof() {
             refraction_strength: 1.0,
             dispersion_strength: 1.0,
             user_tint,
+            ..Default::default()
         });
         r.begin_draw(if light { Theme::LIGHT_BG_PRIMARY } else { Theme::BG_PRIMARY });
         r.fill_rect(RectF::new(0.0, 0.0, 1280.0, 820.0), if light { Theme::LIGHT_BG_PRIMARY } else { Theme::BG_PRIMARY });
@@ -11249,6 +11250,7 @@ fn theme_glass_porcelain_custom_tint_and_hires_badges_real_d2d_proof() {
             refraction_strength: 1.0,
             dispersion_strength: 1.0,
             user_tint: ut,
+            ..Default::default()
         });
         let pr = RectF::new(330.0 + idx as f32 * 296.0, 260.0, 276.0, 64.0);
         renderer.draw_liquid_glass(pr, 32.0, 16.0, Color::rgba(255, 255, 255, 0.66), Color::rgba(255, 255, 255, 0.86), false);
@@ -11283,6 +11285,7 @@ fn theme_glass_porcelain_custom_tint_and_hires_badges_real_d2d_proof() {
             refraction_strength: 1.0,
             dispersion_strength: 1.0,
             user_tint: ut,
+            ..Default::default()
         });
         let pr = RectF::new(330.0 + idx as f32 * 296.0, 670.0, 276.0, 64.0);
         renderer.draw_liquid_glass(pr, 32.0, 16.0, Theme::GLASS_REGULAR_FILL, Theme::GLASS_RIM_LIGHT, false);
@@ -25602,4 +25605,62 @@ fn a_playlist_is_read_again_after_a_song_was_added() {
     assert!(ui.get_detail_history_cache(&key("12")).is_none());
     assert!(ui.get_detail_history_cache(&key("112")).is_some());
     assert!(ui.playlist_cache.details.keys().eq(["112"]));
+}
+
+#[test]
+fn liquid_glass_opacity_serde_clamp_actions_and_apple_park_preview() {
+    use crate::app_ui::settings_nav::SettingsDetailPage;
+    let default_s = AppSettings::default();
+    assert!(
+        (default_s.liquid_glass_opacity - 0.20).abs() < 1e-5,
+        "default liquid_glass_opacity should be 0.20, got {}",
+        default_s.liquid_glass_opacity
+    );
+    let legacy_s: AppSettings = serde_json::from_str("{}").expect("parse legacy");
+    assert!((legacy_s.liquid_glass_opacity - 0.20).abs() < 1e-5);
+    let low_s: AppSettings =
+        serde_json::from_str(r#"{"liquid_glass_opacity": -0.4}"#).expect("parse low");
+    assert!((low_s.liquid_glass_opacity - 0.0).abs() < 1e-5);
+    let high_s: AppSettings =
+        serde_json::from_str(r#"{"liquid_glass_opacity": 1.8}"#).expect("parse high");
+    assert!((high_s.liquid_glass_opacity - 1.0).abs() < 1e-5);
+
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightLGOpacityPreview"));
+    renderer.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(0);
+    ui.execute_action(UiAction::SetLiquidGlassOpacity(0.65));
+    assert!((ui.settings.liquid_glass_opacity - 0.65).abs() < 1e-5);
+    let rt: AppSettings =
+        serde_json::from_str(&serde_json::to_string(&ui.settings).unwrap()).unwrap();
+    assert!((rt.liquid_glass_opacity - 0.65).abs() < 1e-5);
+
+    ui.execute_action(UiAction::SetLiquidGlassOpacity(f32::NAN));
+    assert!((ui.settings.liquid_glass_opacity - 0.20).abs() < 1e-5);
+    ui.execute_action(UiAction::SetLiquidGlassOpacity(-1.0));
+    assert!((ui.settings.liquid_glass_opacity - 0.0).abs() < 1e-5);
+    ui.execute_action(UiAction::SetLiquidGlassOpacity(2.5));
+    assert!((ui.settings.liquid_glass_opacity - 1.0).abs() < 1e-5);
+
+    let bar = RectF::new(100.0, 200.0, 200.0, 4.0);
+    ui.mouse_pos = (180.0, 202.0);
+    ui.execute_action(UiAction::ScrubLiquidGlassOpacity(bar));
+    assert!((ui.settings.liquid_glass_opacity - 0.40).abs() < 0.015);
+
+    ui.route = PageRoute::Settings;
+    ui.settings.set_surface_style(UiSurfaceStyle::LiquidGlass);
+    ui.execute_action(UiAction::OpenSettingsDetail(SettingsDetailPage::Material));
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ScrubLiquidGlassOpacity(_))),
+        "Material settings page must expose ScrubLiquidGlassOpacity hit region"
+    );
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
 }
